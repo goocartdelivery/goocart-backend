@@ -1,0 +1,276 @@
+import { Router } from "express";
+import { Banner, Coupon, FoodItem, Restaurant } from "../models.js";
+import { ok, fail, escapeRegex } from "../lib/http.js";
+import { getPricingSettings } from "../lib/pricingSettings.js";
+
+export const catalogRouter = Router();
+
+// Shapes below match the DTOs the mobile app already consumes, so switching
+// the backend from D1 to MongoDB needs no client changes.
+function toRestaurantDTO(r: any) {
+  return {
+    id: String(r._id),
+    name: r.name,
+    imageUrl: r.imageUrl,
+    rating: r.rating,
+    ratingCount: r.ratingCount,
+    cuisines: r.cuisines ?? [],
+    deliveryTimeMin: r.deliveryTimeMin,
+    deliveryTimeMax: r.deliveryTimeMax,
+    distanceKm: r.distanceKm,
+    priceForOne: r.priceForOne,
+    priceForTwo: r.priceForTwo,
+    vegOnly: r.vegOnly,
+    isOpen: r.isOpen,
+    area: r.area,
+    address: r.address ?? "",
+    latitude: r.latitude,
+    longitude: r.longitude,
+    offers: (r.offers ?? []).map((o: any) => ({ id: String(o._id), title: o.title, description: o.description ?? null })),
+    manualOrderAcceptance: r.manualOrderAcceptance !== false,
+    autoAcceptanceMode: r.autoAcceptanceMode ?? (r.manualOrderAcceptance === false ? "AUTOMATIC" : "MANUAL"),
+    temporaryBusyMode: Boolean(r.temporaryBusyMode),
+    maxSimultaneousOrders: r.maxSimultaneousOrders ?? 12,
+    averagePreparationMinutes: r.averagePreparationMinutes ?? 25,
+    maximumQueue: r.maximumQueue ?? 20,
+    status: r.status ?? "ACTIVE",
+  };
+}
+
+function toFoodItemDTO(f: any) {
+  return {
+    id: String(f._id),
+    restaurantId: String(f.restaurantId),
+    categoryId: f.categoryKey,
+    name: f.name,
+    description: f.description,
+    imageUrl: f.imageUrl,
+    price: f.price,
+    discountPercent: f.discountPercent || 0,
+    veg: f.veg,
+    rating: f.rating || null,
+    ratingCount: f.ratingCount || null,
+    bestseller: f.bestseller,
+    available: f.available,
+    variants: (f.variants ?? []).map((v: any) => ({ id: v.key, name: v.name, price: v.price })),
+    addonGroups: (f.addonGroups ?? []).map((g: any) => ({
+      id: g.key,
+      name: g.name,
+      required: g.required,
+      multiSelect: g.multiSelect,
+      max: g.maxSelect ?? null,
+      options: (g.options ?? []).map((o: any) => ({ id: o.key, name: o.name, price: o.price })),
+    })),
+  };
+}
+
+catalogRouter.get("/restaurants", async (req, res) => {
+  try {
+    const q = String(req.query.q ?? "").trim();
+    const filter: Record<string, unknown> = {};
+
+    if (q) filter.$or = [{ name: { $regex: escapeRegex(q), $options: "i" } }, { cuisines: { $regex: escapeRegex(q), $options: "i" } }];
+    if (req.query.minRating) filter.rating = { $gte: Number(req.query.minRating) };
+    if (req.query.maxDeliveryMinutes) filter.deliveryTimeMax = { $lte: Number(req.query.maxDeliveryMinutes) };
+    if (req.query.vegOnly === "true") filter.vegOnly = true;
+    if (req.query.cuisine) filter.cuisines = { $regex: escapeRegex(String(req.query.cuisine)), $options: "i" };
+    if (req.query.withOffers === "true") filter["offers.0"] = { $exists: true };
+
+    const rows = await Restaurant.find(filter).sort({ isOpen: -1, rating: -1 }).lean();
+    res.json(ok({ restaurants: rows.map(toRestaurantDTO) }));
+  } catch (e) {
+    res.status(500).json(fail("CATALOG_UNAVAILABLE", e instanceof Error ? e.message : "Unable to load restaurants"));
+  }
+});
+
+catalogRouter.get("/restaurants/:id", async (req, res) => {
+  try {
+    const restaurant = await Restaurant.findById(req.params.id).lean().catch(() => null);
+    if (!restaurant) return res.status(404).json(fail("RESTAURANT_NOT_FOUND", "Restaurant not found"));
+
+    const items = await FoodItem.find({ restaurantId: restaurant._id }).sort({ bestseller: -1, name: 1 }).lean();
+    const categories = (restaurant.categories ?? [])
+      .slice()
+      .sort((a: any, b: any) => a.sortOrder - b.sortOrder)
+      .map((c: any) => ({ id: c.key, name: c.name }));
+
+    res.json(ok({ restaurant: toRestaurantDTO(restaurant), categories, items: items.map(toFoodItemDTO) }));
+  } catch (e) {
+    res.status(500).json(fail("CATALOG_UNAVAILABLE", e instanceof Error ? e.message : "Unable to load restaurant"));
+  }
+});
+
+catalogRouter.get("/search", async (req, res) => {
+  try {
+    const q = String(req.query.q ?? "").trim();
+    if (!q) return res.json(ok({ restaurants: [], items: [] }));
+
+    // Cap query time so a slow/unreachable MongoDB fails fast instead of
+    // hanging until the mobile client aborts with a TIMEOUT redbox.
+    const [restaurants, items] = await Promise.all([
+      Restaurant.find({ $or: [{ name: { $regex: escapeRegex(q), $options: "i" } }, { cuisines: { $regex: escapeRegex(q), $options: "i" } }] })
+        .sort({ rating: -1 })
+        .limit(24)
+        .maxTimeMS(8000)
+        .lean(),
+      FoodItem.find({ name: { $regex: escapeRegex(q), $options: "i" } }).sort({ bestseller: -1 }).limit(40).maxTimeMS(8000).lean(),
+    ]);
+
+    // One lookup for the restaurant names the matched dishes belong to.
+    const names = new Map<string, string>();
+    if (items.length) {
+      const owners = await Restaurant.find({ _id: { $in: items.map((i: any) => i.restaurantId) } }, { name: 1 }).lean();
+      owners.forEach((o: any) => names.set(String(o._id), o.name));
+    }
+
+    res.json(
+      ok({
+        restaurants: restaurants.map(toRestaurantDTO),
+        items: items.map((i: any) => ({
+          id: String(i._id),
+          restaurantId: String(i.restaurantId),
+          restaurantName: names.get(String(i.restaurantId)) ?? "",
+          name: i.name,
+          price: i.price,
+          veg: i.veg,
+          imageUrl: i.imageUrl,
+        })),
+      }),
+    );
+  } catch (e) {
+    res.status(500).json(fail("SEARCH_UNAVAILABLE", e instanceof Error ? e.message : "Search failed"));
+  }
+});
+
+// Dishes scoped to a food subcategory. Feed it the subcategory's keyword list
+// (e.g. "biryani rice mandi dum") and it returns the real, available dishes
+// that match those keywords by name/description OR belong to a restaurant
+// whose name/cuisines match — i.e. the "Food + Biryani" query the app's
+// subcategory grid needs, driven entirely from database data.
+catalogRouter.get("/dishes", async (req, res) => {
+  try {
+    const raw = String(req.query.q ?? "").trim();
+    if (!raw) return res.json(ok({ items: [] }));
+    const terms = raw.split(/\s+/).filter(Boolean);
+    const regex = new RegExp(terms.map(escapeRegex).join("|"), "i");
+
+    const [restaurants, items] = await Promise.all([
+      Restaurant.find({ $or: [{ name: regex }, { cuisines: regex }] }).sort({ rating: -1 }).lean(),
+      FoodItem.find({ $or: [{ name: regex }, { description: regex }], available: true }).sort({ bestseller: -1, rating: -1 }).limit(80).lean(),
+    ]);
+
+    const names = new Map<string, string>();
+    const restaurantIds = [...new Set([...restaurants.map((r: any) => String(r._id)), ...items.map((i: any) => String(i.restaurantId))])];
+    if (restaurantIds.length) {
+      const owners = await Restaurant.find({ _id: { $in: restaurantIds } }, { name: 1 }).lean();
+      owners.forEach((o: any) => names.set(String(o._id), o.name));
+    }
+
+    const matchingRestaurantIds = new Set(restaurants.map((r: any) => String(r._id)));
+    const dishes = items
+      .filter((i: any) => matchingRestaurantIds.has(String(i.restaurantId)) || regex.test(i.name))
+      .slice(0, 48)
+      .map((i: any) => ({
+        id: String(i._id),
+        restaurantId: String(i.restaurantId),
+        restaurantName: names.get(String(i.restaurantId)) ?? "",
+        categoryId: i.categoryKey,
+        name: i.name,
+        description: i.description,
+        imageUrl: i.imageUrl,
+        price: i.price,
+        discountPercent: i.discountPercent || 0,
+        veg: i.veg,
+        bestseller: i.bestseller,
+        rating: i.rating || null,
+      }));
+
+    res.json(ok({ items: dishes }));
+  } catch (e) {
+    res.status(500).json(fail("DISHES_UNAVAILABLE", e instanceof Error ? e.message : "Unable to load dishes"));
+  }
+});
+
+catalogRouter.get("/coupons", async (_req, res) => {
+  try {
+    const rows = await Coupon.find({ active: true }).lean();
+    const restaurantIds = [...new Set(rows.flatMap((c: any) => (c.targetRestaurantIds ?? []).map(String)))];
+    const foodItemIds = [...new Set(rows.flatMap((c: any) => (c.targetFoodItemIds ?? []).map(String)))];
+    const foodItems = foodItemIds.length ? await FoodItem.find({ _id: { $in: foodItemIds } }, { restaurantId: 1, name: 1, price: 1, veg: 1, imageUrl: 1 }).lean() : [];
+    const foodRestaurantIds = foodItems.map((f: any) => String(f.restaurantId));
+    const restaurants = [...new Set([...restaurantIds, ...foodRestaurantIds])].length
+      ? await Restaurant.find({ _id: { $in: [...new Set([...restaurantIds, ...foodRestaurantIds])] } }, { name: 1 }).lean()
+      : [];
+    const restaurantNames = new Map(restaurants.map((r: any) => [String(r._id), r.name]));
+    const foodItemNames = new Map(foodItems.map((f: any) => [String(f._id), f.name]));
+    const foodItemsById = new Map(foodItems.map((f: any) => [String(f._id), f]));
+    res.json(
+      ok({
+        coupons: rows.map((c: any) => ({
+          code: c.code,
+          title: c.title,
+          description: c.description,
+          type: c.type,
+          value: c.value,
+          minOrder: c.minOrder,
+          maxDiscount: c.maxDiscount ?? null,
+          targetRestaurantIds: (c.targetRestaurantIds ?? []).map(String),
+          targetRestaurantNames: (c.targetRestaurantIds ?? []).map((id: unknown) => restaurantNames.get(String(id))).filter(Boolean),
+          targetFoodItemIds: (c.targetFoodItemIds ?? []).map(String),
+          targetFoodItemNames: (c.targetFoodItemIds ?? []).map((id: unknown) => foodItemNames.get(String(id))).filter(Boolean),
+          targetFoodItems: (c.targetFoodItemIds ?? [])
+            .map((id: unknown) => foodItemsById.get(String(id)))
+            .filter(Boolean)
+            .map((f: any) => ({
+              id: String(f._id),
+              restaurantId: String(f.restaurantId),
+              restaurantName: restaurantNames.get(String(f.restaurantId)) ?? "",
+              name: f.name,
+              price: f.price,
+              veg: f.veg,
+              imageUrl: f.imageUrl,
+            })),
+          showOnHome: c.showOnHome !== false,
+        })),
+      }),
+    );
+  } catch (e) {
+    res.status(500).json(fail("COUPONS_UNAVAILABLE", e instanceof Error ? e.message : "Unable to load coupons"));
+  }
+});
+
+// Read-only, public: the home-screen promo carousel, admin-managed (see
+// admin.ts's /banners) rather than baked into the client.
+catalogRouter.get("/banners", async (_req, res) => {
+  try {
+    const rows = await Banner.find({ active: true }).sort({ sortOrder: 1, createdAt: 1 }).lean();
+    res.json(
+      ok({
+        banners: rows.map((b: any) => ({
+          id: String(b._id),
+          imageUrl: b.imageUrl,
+          title: b.title,
+          subtitle: b.subtitle,
+          linkType: b.linkType,
+          linkTargetId: b.linkTargetId,
+        })),
+      }),
+    );
+  } catch (e) {
+    res.status(500).json(fail("BANNERS_UNAVAILABLE", e instanceof Error ? e.message : "Unable to load banners"));
+  }
+});
+
+// Read-only, public: so the app can show the customer the fees/discount
+// rule that will actually be charged (admin-controlled — see
+// admin.ts's /pricing-settings) instead of a value baked into the client.
+catalogRouter.get("/pricing-settings", async (_req, res) => {
+  try {
+    const settings = await getPricingSettings();
+    res.json(ok({ pricing: settings }));
+  } catch (e) {
+    res.status(500).json(fail("PRICING_UNAVAILABLE", e instanceof Error ? e.message : "Unable to load pricing"));
+  }
+});
+
+export { toRestaurantDTO, toFoodItemDTO };
