@@ -18,6 +18,14 @@ import {
 } from "../lib/auth.js";
 import { ok, fail, EMAIL_RE, PHONE_RE, normalizePhoneNumber } from "../lib/http.js";
 import { verifyFirebaseIdToken } from "../lib/firebase.js";
+import {
+  mintMsg91PhoneProof,
+  retryMsg91Otp,
+  sendMsg91Otp,
+  verifyMsg91AccessToken,
+  verifyMsg91Otp,
+  verifyMsg91PhoneProof,
+} from "../lib/msg91.js";
 
 export const authRouter = Router();
 
@@ -31,6 +39,22 @@ const otpVerifyLimiter = rateLimit({ windowMs: 15 * 60_000, limit: 40, standardH
 const passwordResetLimiter = rateLimit({ windowMs: 15 * 60_000, limit: 10, standardHeaders: true, legacyHeaders: false });
 const authAttemptLimiter = rateLimit({ windowMs: 15 * 60_000, limit: 30, standardHeaders: true, legacyHeaders: false });
 const firebaseAuthLimiter = rateLimit({ windowMs: 15 * 60_000, limit: 30, standardHeaders: true, legacyHeaders: false });
+const msg91AuthLimiter = rateLimit({ windowMs: 15 * 60_000, limit: 30, standardHeaders: true, legacyHeaders: false });
+
+const VENDOR_ROLES = new Set(["VENDOR_OWNER", "VENDOR_MANAGER", "VENDOR_STAFF"]);
+type Msg91App = "customer" | "vendor" | "partner";
+
+function parseMsg91App(raw: unknown): Msg91App {
+  const value = String(raw ?? "customer").trim().toLowerCase();
+  if (value === "vendor" || value === "partner" || value === "customer") return value;
+  return "customer";
+}
+
+function roleAllowedForApp(role: string, app: Msg91App): boolean {
+  if (app === "customer") return role === "CUSTOMER";
+  if (app === "vendor") return VENDOR_ROLES.has(role);
+  return role === "DELIVERY_PARTNER";
+}
 
 const publicUser = (u: any) => ({
   id: String(u._id),
@@ -410,6 +434,233 @@ authRouter.post("/firebase/register", firebaseAuthLimiter, async (req, res) => {
   }
 });
 
+
+// --- MSG91 Phone OTP (classic API, server-proxied) -------------------------
+// Clients never hold MSG91 credentials. Send/verify go through MSG91's classic
+// OTP API with the server authkey. Customer apps may create accounts; vendor
+// and partner apps only sign in existing admin-provisioned accounts.
+// Widget verifyAccessToken remains on POST /msg91 for SDK-based clients.
+
+authRouter.post("/msg91/send", msg91AuthLimiter, async (req, res) => {
+  try {
+    const norm = normalizePhoneNumber(String(req.body?.phone ?? req.body?.identifier ?? ""));
+    if (!norm.valid) return res.status(400).json(fail("INVALID_PHONE", norm.error));
+
+    const { reqId } = await sendMsg91Otp(norm.normalized);
+    res.json(ok({ reqId, phone: norm.normalized }, "Verification code sent"));
+  } catch (e) {
+    const message = e instanceof Error ? e.message : "Could not send code";
+    if (/MSG91_AUTH_KEY is not configured/.test(message)) {
+      return res.status(503).json(fail("MSG91_NOT_CONFIGURED", "Phone OTP is not configured on the server"));
+    }
+    res.status(502).json(fail("MSG91_SEND_FAILED", message));
+  }
+});
+
+authRouter.post("/msg91/retry", msg91AuthLimiter, async (req, res) => {
+  try {
+    const reqId = String(req.body?.reqId ?? "").trim();
+    if (!reqId) return res.status(400).json(fail("INVALID_REQ_ID", "Missing OTP request id"));
+    await retryMsg91Otp(reqId);
+    res.json(ok({ reqId }, "Verification code resent"));
+  } catch (e) {
+    const message = e instanceof Error ? e.message : "Could not resend code";
+    if (/MSG91_AUTH_KEY is not configured/.test(message)) {
+      return res.status(503).json(fail("MSG91_NOT_CONFIGURED", "Phone OTP is not configured on the server"));
+    }
+    res.status(502).json(fail("MSG91_RETRY_FAILED", message));
+  }
+});
+
+authRouter.post("/msg91/verify", msg91AuthLimiter, async (req, res) => {
+  try {
+    const otp = String(req.body?.otp ?? req.body?.code ?? "").trim();
+    const app = parseMsg91App(req.body?.app);
+    const name = String(req.body?.name ?? "").trim();
+    const phoneNorm = normalizePhoneNumber(String(req.body?.phone ?? req.body?.identifier ?? ""));
+    if (!phoneNorm.valid) return res.status(400).json(fail("INVALID_PHONE", phoneNorm.error));
+    if (!/^[0-9]{4,8}$/.test(otp)) return res.status(400).json(fail("INVALID_CODE", "Enter the verification code"));
+
+    await verifyMsg91Otp(phoneNorm.normalized, otp);
+    const phone = phoneNorm.normalized;
+
+    let user: any = await User.findOne({ phone });
+
+    if (!user) {
+      if (app !== "customer") {
+        return res.status(404).json(fail("ACCOUNT_NOT_FOUND", "No account found for this mobile number. Ask your admin to set up your account."));
+      }
+      // New customer — either create now (name provided) or ask the client for a name.
+      if (name.length >= 2) {
+        user = await User.create({
+          email: `msg91-${phone.replace(/\D/g, "")}@goocart.local`,
+          phone,
+          name,
+          role: "CUSTOMER",
+          status: "ACTIVE",
+          phoneVerifiedAt: new Date(),
+        });
+      } else {
+        const accessToken = mintMsg91PhoneProof(phone);
+        return res.json(ok({ newUser: true, phone, accessToken }, "Complete your profile to continue"));
+      }
+    }
+
+    if (user.status !== "ACTIVE") {
+      return res.status(403).json(fail("ACCOUNT_DISABLED", "This account is not active"));
+    }
+    if (!roleAllowedForApp(String(user.role), app)) {
+      const hint =
+        app === "vendor"
+          ? "This account doesn't have Vendor access."
+          : app === "partner"
+            ? "This app is for delivery partners."
+            : "This account cannot sign in to the customer app.";
+      return res.status(403).json(fail("WRONG_ROLE", hint));
+    }
+
+    user.phoneVerifiedAt = user.phoneVerifiedAt ?? new Date();
+    user.lastLoginAt = new Date();
+    await user.save();
+
+    const token = await createSession(user._id, { ip: req.ip, userAgent: req.header("user-agent") });
+    setSessionCookie(res, token);
+    res.json(ok({ user: publicUser(user), token }, "Signed in"));
+  } catch (e) {
+    const message = e instanceof Error ? e.message : "Could not verify code";
+    if (/MSG91_AUTH_KEY is not configured/.test(message)) {
+      return res.status(503).json(fail("MSG91_NOT_CONFIGURED", "Phone OTP is not configured on the server"));
+    }
+    if (e instanceof Error && (e as any).code === 11000) {
+      return res.status(409).json(fail("ACCOUNT_EXISTS", "An account already exists — sign in instead"));
+    }
+    res.status(401).json(fail("MSG91_VERIFY_FAILED", message));
+  }
+});
+
+authRouter.post("/msg91/register", msg91AuthLimiter, async (req, res) => {
+  try {
+    const authHeader = req.header("authorization");
+    const bodyToken = String(req.body?.accessToken ?? req.body?.["access-token"] ?? "").trim();
+    const accessToken = authHeader?.toLowerCase().startsWith("bearer ")
+      ? authHeader.slice(7).trim()
+      : bodyToken;
+    if (!accessToken) {
+      return res.status(401).json(fail("MISSING_TOKEN", "Provide the phone verification token"));
+    }
+
+    const name = String(req.body?.name ?? "").trim();
+    if (name.length < 2) {
+      return res.status(400).json(fail("INVALID_NAME", "Enter your full name"));
+    }
+
+    // Prefer our short-lived phone proof from classic OTP verify; fall back to
+    // MSG91 widget access-token verification for SDK clients.
+    let phone: string;
+    try {
+      phone = verifyMsg91PhoneProof(accessToken);
+    } catch {
+      const verified = await verifyMsg91AccessToken(accessToken);
+      if (!verified.phone) {
+        return res.status(400).json(fail("INVALID_IDENTIFIER", "OTP must be verified with a mobile number"));
+      }
+      const norm = normalizePhoneNumber(verified.phone);
+      phone = norm.valid ? norm.normalized : verified.phone;
+    }
+
+    if (await User.findOne({ phone })) {
+      return res.status(409).json(fail("PHONE_TAKEN", "An account with this mobile number already exists"));
+    }
+
+    const user = await User.create({
+      email: `msg91-${phone.replace(/\D/g, "")}@goocart.local`,
+      phone,
+      name,
+      role: "CUSTOMER",
+      status: "ACTIVE",
+      phoneVerifiedAt: new Date(),
+    });
+
+    const token = await createSession(user._id, { ip: req.ip, userAgent: req.header("user-agent") });
+    setSessionCookie(res, token);
+    res.json(ok({ user: publicUser(user), token }, "Account created"));
+  } catch (e: any) {
+    if (e?.code === 11000) {
+      return res.status(409).json(fail("ACCOUNT_EXISTS", "An account already exists — sign in instead"));
+    }
+    const message = e instanceof Error ? e.message : "Registration failed";
+    if (/MSG91_AUTH_KEY is not configured/.test(message)) {
+      return res.status(503).json(fail("MSG91_NOT_CONFIGURED", "Phone OTP is not configured on the server"));
+    }
+    res.status(401).json(fail("MSG91_REGISTER_FAILED", message));
+  }
+});
+
+// Exchange a client-obtained MSG91 widget access-token for a Goocart session
+// (used when the app verifies OTP through the MSG91 widget SDK directly).
+authRouter.post("/msg91", msg91AuthLimiter, async (req, res) => {
+  try {
+    const authHeader = req.header("authorization");
+    const bodyToken = String(req.body?.accessToken ?? req.body?.["access-token"] ?? "").trim();
+    const accessToken = authHeader?.toLowerCase().startsWith("bearer ")
+      ? authHeader.slice(7).trim()
+      : bodyToken;
+    if (!accessToken) {
+      return res.status(401).json(fail("MISSING_TOKEN", "Provide the MSG91 access token"));
+    }
+
+    const app = parseMsg91App(req.body?.app);
+    const name = String(req.body?.name ?? "").trim();
+
+    const verified = await verifyMsg91AccessToken(accessToken);
+    if (!verified.phone) {
+      return res.status(400).json(fail("INVALID_IDENTIFIER", "OTP must be verified with a mobile number"));
+    }
+
+    const norm = normalizePhoneNumber(verified.phone);
+    const phone = norm.valid ? norm.normalized : verified.phone;
+
+    let user: any = await User.findOne({ phone });
+    if (!user) {
+      if (app !== "customer") {
+        return res.status(404).json(fail("ACCOUNT_NOT_FOUND", "No account found for this mobile number. Ask your admin to set up your account."));
+      }
+      if (name.length >= 2) {
+        user = await User.create({
+          email: `msg91-${phone.replace(/\D/g, "")}@goocart.local`,
+          phone,
+          name,
+          role: "CUSTOMER",
+          status: "ACTIVE",
+          phoneVerifiedAt: new Date(),
+        });
+      } else {
+        return res.json(ok({ newUser: true, phone, accessToken }, "Complete your profile to continue"));
+      }
+    }
+
+    if (user.status !== "ACTIVE") {
+      return res.status(403).json(fail("ACCOUNT_DISABLED", "This account is not active"));
+    }
+    if (!roleAllowedForApp(String(user.role), app)) {
+      return res.status(403).json(fail("WRONG_ROLE", "This account cannot sign in to this app."));
+    }
+
+    user.phoneVerifiedAt = user.phoneVerifiedAt ?? new Date();
+    user.lastLoginAt = new Date();
+    await user.save();
+
+    const token = await createSession(user._id, { ip: req.ip, userAgent: req.header("user-agent") });
+    setSessionCookie(res, token);
+    res.json(ok({ user: publicUser(user), token }, "Signed in"));
+  } catch (e) {
+    const message = e instanceof Error ? e.message : "Authentication failed";
+    if (/MSG91_AUTH_KEY is not configured/.test(message)) {
+      return res.status(503).json(fail("MSG91_NOT_CONFIGURED", "Phone OTP is not configured on the server"));
+    }
+    res.status(401).json(fail("MSG91_AUTH_FAILED", message));
+  }
+});
 
 // The mobile client uses a single token endpoint with a `mode` discriminator
 // rather than separate /signup and /login paths. Kept as a thin adapter so the
