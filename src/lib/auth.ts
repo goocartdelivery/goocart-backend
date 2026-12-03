@@ -109,8 +109,18 @@ export async function revokeSession(token: string): Promise<void> {
   await Session.updateOne({ tokenHash: sha256(token), revokedAt: null }, { $set: { revokedAt: new Date() } });
 }
 
+function sessionCookieSecureFlag(): string {
+  // Production defaults to Secure, but HTTP-only hosts (raw EC2 IP / S3 website
+  // fronted without TLS) must opt out via COOKIE_SECURE=false or browsers
+  // silently drop the session cookie.
+  const explicit = process.env.COOKIE_SECURE?.trim().toLowerCase();
+  if (explicit === "false" || explicit === "0") return "";
+  if (explicit === "true" || explicit === "1") return "; Secure";
+  return process.env.NODE_ENV === "production" ? "; Secure" : "";
+}
+
 export function setSessionCookie(res: Response, token: string): void {
-  const secure = process.env.NODE_ENV === "production" ? "; Secure" : "";
+  const secure = sessionCookieSecureFlag();
   res.append(
     "set-cookie",
     `goocart_session=${encodeURIComponent(token)}; HttpOnly; SameSite=Lax; Path=/; Max-Age=${SESSION_TTL_DAYS * 86400}${secure}`,
@@ -118,7 +128,7 @@ export function setSessionCookie(res: Response, token: string): void {
 }
 
 export function clearSessionCookie(res: Response): void {
-  const secure = process.env.NODE_ENV === "production" ? "; Secure" : "";
+  const secure = sessionCookieSecureFlag();
   res.append("set-cookie", `goocart_session=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0${secure}`);
 }
 
