@@ -1,0 +1,76 @@
+import { randomUUID } from "node:crypto";
+import { PutObjectCommand, S3Client } from "@aws-sdk/client-s3";
+
+const BANNER_SERVICES = ["FOOD", "GROCERY", "VEGETABLES", "MART", "MEDICINE", "BIKE_TAXI", "PARCEL"] as const;
+export type BannerServiceKey = (typeof BANNER_SERVICES)[number];
+
+const EXT_BY_MIME: Record<string, string> = {
+  "image/jpeg": "jpg",
+  "image/jpg": "jpg",
+  "image/png": "png",
+  "image/webp": "webp",
+  "image/gif": "gif",
+};
+
+let client: S3Client | null = null;
+
+function requireEnv(name: string): string {
+  const value = process.env[name]?.trim();
+  if (!value) throw new Error(`${name} is not set.`);
+  return value;
+}
+
+function s3Client(): S3Client {
+  if (client) return client;
+  client = new S3Client({
+    region: requireEnv("AWS_REGION"),
+    credentials: {
+      accessKeyId: requireEnv("AWS_ACCESS_KEY_ID"),
+      secretAccessKey: requireEnv("AWS_SECRET_ACCESS_KEY"),
+    },
+    // If AWS_REGION is wrong for the bucket, retry against the region AWS returns
+    // instead of failing with PermanentRedirect / "must be addressed using…".
+    followRegionRedirects: true,
+  });
+  return client;
+}
+
+export function isBannerService(value: string): value is BannerServiceKey {
+  return BANNER_SERVICES.includes(value as BannerServiceKey);
+}
+
+export function publicObjectUrl(key: string): string {
+  const bucket = requireEnv("AWS_BUCKET");
+  const region = requireEnv("AWS_REGION");
+  return `https://${bucket}.s3.${region}.amazonaws.com/${key}`;
+}
+
+/**
+ * Uploads a banner image buffer to S3 under banners/{service}/{uuid}.{ext}
+ * and returns the public HTTPS URL stored on the Banner document.
+ */
+export async function uploadBannerImage(
+  buffer: Buffer,
+  contentType: string,
+  service: BannerServiceKey,
+): Promise<{ imageUrl: string; key: string }> {
+  const mime = contentType.toLowerCase().split(";")[0]?.trim() || "";
+  const ext = EXT_BY_MIME[mime];
+  if (!ext) throw new Error("Unsupported image type. Use JPEG, PNG, WebP, or GIF.");
+
+  const bucket = requireEnv("AWS_BUCKET");
+  const key = `banners/${service}/${randomUUID()}.${ext}`;
+
+  // No object ACL — many buckets use "Bucket owner enforced". Public read for
+  // banners/* must come from the bucket policy (or CloudFront).
+  await s3Client().send(
+    new PutObjectCommand({
+      Bucket: bucket,
+      Key: key,
+      Body: buffer,
+      ContentType: mime,
+    }),
+  );
+
+  return { imageUrl: publicObjectUrl(key), key };
+}

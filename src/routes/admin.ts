@@ -1,7 +1,10 @@
 import { Router } from "express";
+import multer from "multer";
 import { AuditLog, Banner, Coupon, FoodItem, Order, PricingRule, Product, Restaurant, ServiceOrder, Session, SupportTicket, User } from "../models.js";
 import { requireRole, canAdmin, hashPassword, type AuthedRequest } from "../lib/auth.js";
 import { ok, fail } from "../lib/http.js";
+import { isBannerService, uploadBannerImage } from "../lib/s3.js";
+import { bannerDealLabel, parseBannerDeal } from "../lib/bannerOffers.js";
 import { toFoodItemDTO, toRestaurantDTO } from "./catalog.js";
 import { toOrderDTO } from "./orders.js";
 import { VENDOR_PERMISSIONS, TERMINAL_STATUSES } from "../lib/orderState.js";
@@ -1404,6 +1407,34 @@ adminRouter.get("/products", async (req, res) => {
   }
 });
 
+// Flat food-item list for banner offer pickers (FOOD service PRODUCTS banners).
+adminRouter.get("/food-items", async (_req, res) => {
+  try {
+    const items = await FoodItem.find({ available: true }).sort({ name: 1 }).limit(500).lean();
+    const restaurantIds = [...new Set(items.map((i: any) => String(i.restaurantId)))];
+    const restaurants = restaurantIds.length
+      ? await Restaurant.find({ _id: { $in: restaurantIds } }, { name: 1 }).lean()
+      : [];
+    const names = new Map(restaurants.map((r: any) => [String(r._id), r.name as string]));
+    res.json(
+      ok({
+        items: items.map((i: any) => ({
+          id: String(i._id),
+          name: i.name,
+          price: i.price,
+          restaurantId: String(i.restaurantId),
+          restaurantName: names.get(String(i.restaurantId)) ?? "Restaurant",
+          imageUrl: i.imageUrl ?? null,
+          veg: Boolean(i.veg),
+          available: i.available !== false,
+        })),
+      }),
+    );
+  } catch (e) {
+    res.status(500).json(fail("FOOD_ITEMS_UNAVAILABLE", e instanceof Error ? e.message : "Unable to load food items"));
+  }
+});
+
 adminRouter.post("/products", async (req: AuthedRequest, res) => {
   try {
     const body = req.body ?? {};
@@ -1492,22 +1523,123 @@ adminRouter.delete("/products/:id", async (req: AuthedRequest, res) => {
 // --- Home banners -----------------------------------------------------------
 // Admin-managed promo carousel shown on the customer home screen, right below
 // the search bar. Distinct from Coupon: banners are image-first display
-// content, not functional discount codes.
+// content, not functional discount codes. Each banner belongs to one service
+// tab (FOOD / GROCERY / …) so the customer app can show the right carousel.
 
-const bannerDTO = (b: any) => ({
-  id: String(b._id),
-  imageUrl: b.imageUrl,
-  title: b.title,
-  subtitle: b.subtitle,
-  linkType: b.linkType,
-  linkTargetId: b.linkTargetId,
-  active: b.active,
-  sortOrder: b.sortOrder,
+const BANNER_SERVICES = ["FOOD", "GROCERY", "VEGETABLES", "MART", "MEDICINE", "BIKE_TAXI", "PARCEL"] as const;
+type BannerService = (typeof BANNER_SERVICES)[number];
+
+function parseBannerService(raw: unknown): BannerService | null {
+  const value = String(raw ?? "").trim().toUpperCase();
+  return BANNER_SERVICES.includes(value as BannerService) ? (value as BannerService) : null;
+}
+
+function isHttpImageUrl(url: string): boolean {
+  if (!url || url.startsWith("data:")) return false;
+  try {
+    const parsed = new URL(url);
+    return parsed.protocol === "http:" || parsed.protocol === "https:";
+  } catch {
+    return false;
+  }
+}
+
+const bannerDTO = (b: any) => {
+  const maxCustomers = Number(b.maxCustomers ?? 0);
+  const claimsCount = Number(b.claimsCount ?? 0);
+  const remaining = maxCustomers > 0 ? Math.max(0, maxCustomers - claimsCount) : null;
+  const ended = Boolean(b.endsAt && new Date(b.endsAt).getTime() <= Date.now());
+  const exhausted = maxCustomers > 0 && claimsCount >= maxCustomers;
+  const deal = {
+    dealType: b.dealType ?? "NONE",
+    dealValue: Number(b.dealValue ?? 0),
+    buyQty: Number(b.buyQty ?? 1),
+    getQty: Number(b.getQty ?? 1),
+  };
+  return {
+    id: String(b._id),
+    service: b.service,
+    imageUrl: b.imageUrl,
+    title: b.title,
+    subtitle: b.subtitle,
+    linkType: b.linkType,
+    linkTargetId: b.linkTargetId,
+    productIds: (b.productIds ?? []).map(String),
+    ...deal,
+    dealLabel: bannerDealLabel(deal),
+    maxCustomers,
+    claimsCount,
+    remainingCustomers: remaining,
+    endsAt: b.endsAt ? new Date(b.endsAt).toISOString() : null,
+    offerOpen: Boolean(b.active) && !ended && !exhausted,
+    active: b.active,
+    sortOrder: b.sortOrder,
+  };
+};
+
+function parseBannerProductIds(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  return [...new Set(raw.map((id) => String(id ?? "").trim()).filter(Boolean))];
+}
+
+function parseMaxCustomers(raw: unknown): number {
+  const n = Math.floor(Number(raw));
+  if (!Number.isFinite(n) || n < 0) return 0;
+  return Math.min(n, 10_000);
+}
+
+function parseEndsAt(raw: unknown): Date | null {
+  if (raw === null || raw === undefined || raw === "") return null;
+  const d = new Date(String(raw));
+  return Number.isNaN(d.getTime()) ? null : d;
+}
+
+const bannerUpload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 5 * 1024 * 1024 },
+  fileFilter: (_req, file, cb) => {
+    if (/^image\/(jpeg|jpg|png|webp|gif)$/i.test(file.mimetype)) cb(null, true);
+    else cb(new Error("Only JPEG, PNG, WebP, or GIF images are allowed."));
+  },
 });
 
-adminRouter.get("/banners", async (_req, res) => {
+// Multipart upload → S3. Returns { imageUrl } for BannerForm to save on the Banner doc.
+adminRouter.post("/uploads/banner", (req, res, next) => {
+  bannerUpload.single("file")(req as never, res as never, (err: unknown) => {
+    if (err) {
+      const message = err instanceof Error ? err.message : "Upload failed";
+      return res.status(400).json(fail("UPLOAD_FAILED", message));
+    }
+    next();
+  });
+}, async (req: AuthedRequest, res) => {
   try {
-    const banners = await Banner.find({}).sort({ sortOrder: 1, createdAt: 1 }).lean();
+    const file = (req as AuthedRequest & { file?: Express.Multer.File }).file;
+    if (!file?.buffer?.length) {
+      return res.status(400).json(fail("INVALID_IMAGE", "Choose an image file to upload."));
+    }
+    const serviceRaw = String((req.body as { service?: string })?.service ?? req.query.service ?? "")
+      .trim()
+      .toUpperCase();
+    if (!isBannerService(serviceRaw)) {
+      return res.status(400).json(fail("INVALID_SERVICE", "Pass service (FOOD, GROCERY, …) with the upload."));
+    }
+    const { imageUrl, key } = await uploadBannerImage(file.buffer, file.mimetype, serviceRaw);
+    await audit(req, "banner.upload", "banner", key, null, { imageUrl, service: serviceRaw });
+    res.json(ok({ imageUrl }, "Banner image uploaded"));
+  } catch (e) {
+    const message = e instanceof Error ? e.message : "Could not upload banner image";
+    const status = /Unsupported image|Only JPEG/i.test(message) ? 400 : 500;
+    res.status(status).json(fail("UPLOAD_FAILED", message));
+  }
+});
+
+adminRouter.get("/banners", async (req, res) => {
+  try {
+    const filter: Record<string, unknown> = {};
+    const service = parseBannerService(req.query.service);
+    if (service) filter.service = service;
+    const banners = await Banner.find(filter).sort({ sortOrder: 1, createdAt: 1 }).lean();
     res.json(ok({ banners: banners.map(bannerDTO) }));
   } catch (e) {
     res.status(500).json(fail("BANNERS_UNAVAILABLE", e instanceof Error ? e.message : "Unable to load banners"));
@@ -1519,19 +1651,54 @@ adminRouter.post("/banners", async (req: AuthedRequest, res) => {
     const body = req.body ?? {};
     const imageUrl = String(body.imageUrl ?? "").trim();
     if (!imageUrl) return res.status(400).json(fail("INVALID_IMAGE", "Upload a banner image."));
-    const linkType = ["NONE", "RESTAURANT", "SERVICE"].includes(body.linkType) ? body.linkType : "NONE";
+    if (!isHttpImageUrl(imageUrl)) {
+      return res.status(400).json(fail("INVALID_IMAGE", "Banner image must be an http(s) URL (upload to S3 first)."));
+    }
+    const service = parseBannerService(body.service);
+    if (!service) return res.status(400).json(fail("INVALID_SERVICE", "Pick a service category for this banner."));
+    const linkType = ["NONE", "RESTAURANT", "SERVICE", "PRODUCTS"].includes(body.linkType) ? body.linkType : "NONE";
+    const productIds = linkType === "PRODUCTS" ? parseBannerProductIds(body.productIds) : [];
+    if (linkType === "PRODUCTS" && !productIds.length) {
+      return res.status(400).json(fail("INVALID_PRODUCTS", "Select at least one product for this offer banner."));
+    }
+    if (linkType === "PRODUCTS" && productIds.length) {
+      if (service === "FOOD") {
+        const found = await FoodItem.countDocuments({ _id: { $in: productIds } });
+        if (found !== productIds.length) {
+          return res.status(400).json(fail("INVALID_PRODUCTS", "One or more selected food items no longer exist."));
+        }
+      } else {
+        const found = await Product.countDocuments({ _id: { $in: productIds } });
+        if (found !== productIds.length) {
+          return res.status(400).json(fail("INVALID_PRODUCTS", "One or more selected products no longer exist."));
+        }
+      }
+    }
+
+    const deal = linkType === "PRODUCTS" ? parseBannerDeal(body) : parseBannerDeal({ dealType: "NONE" });
+    if ("error" in deal) return res.status(400).json(fail("INVALID_DEAL", deal.error));
 
     const banner = await Banner.create({
       imageUrl,
+      service,
       title: body.title || "",
       subtitle: body.subtitle || "",
       linkType,
-      linkTargetId: linkType === "NONE" ? null : String(body.linkTargetId ?? "").trim() || null,
+      linkTargetId: linkType === "NONE" || linkType === "PRODUCTS" ? null : String(body.linkTargetId ?? "").trim() || null,
+      productIds,
+      dealType: deal.dealType,
+      dealValue: deal.dealValue,
+      buyQty: deal.buyQty,
+      getQty: deal.getQty,
+      maxCustomers: parseMaxCustomers(body.maxCustomers),
+      claimsCount: 0,
+      claimedBy: [],
+      endsAt: parseEndsAt(body.endsAt),
       active: body.active !== false,
       sortOrder: Number.isFinite(Number(body.sortOrder)) ? Number(body.sortOrder) : 0,
     });
 
-    await audit(req, "banner.create", "banner", String(banner._id), null, { title: banner.title });
+    await audit(req, "banner.create", "banner", String(banner._id), null, { title: banner.title, service: banner.service, productIds, dealType: deal.dealType });
     res.json(ok({ banner: bannerDTO(banner.toObject()) }, "Banner created"));
   } catch (e) {
     res.status(500).json(fail("BANNER_CREATE_FAILED", e instanceof Error ? e.message : "Could not create banner"));
@@ -1548,14 +1715,75 @@ adminRouter.patch("/banners/:id", async (req: AuthedRequest, res) => {
     if (body.imageUrl !== undefined) {
       const imageUrl = String(body.imageUrl).trim();
       if (!imageUrl) return res.status(400).json(fail("INVALID_IMAGE", "Banner image cannot be empty."));
+      if (!isHttpImageUrl(imageUrl)) {
+        return res.status(400).json(fail("INVALID_IMAGE", "Banner image must be an http(s) URL (upload to S3 first)."));
+      }
       banner.imageUrl = imageUrl;
+    }
+    if (body.service !== undefined) {
+      const service = parseBannerService(body.service);
+      if (!service) return res.status(400).json(fail("INVALID_SERVICE", "Pick a valid service category."));
+      banner.service = service;
     }
     if (body.title !== undefined) banner.title = String(body.title);
     if (body.subtitle !== undefined) banner.subtitle = String(body.subtitle);
-    if (body.linkType !== undefined && ["NONE", "RESTAURANT", "SERVICE"].includes(body.linkType)) banner.linkType = body.linkType;
-    if (body.linkTargetId !== undefined) banner.linkTargetId = String(body.linkTargetId ?? "").trim() || null;
+    if (body.linkType !== undefined && ["NONE", "RESTAURANT", "SERVICE", "PRODUCTS"].includes(body.linkType)) {
+      banner.linkType = body.linkType;
+    }
+    if (body.linkTargetId !== undefined) {
+      banner.linkTargetId = banner.linkType === "NONE" || banner.linkType === "PRODUCTS"
+        ? null
+        : String(body.linkTargetId ?? "").trim() || null;
+    }
+    if (body.productIds !== undefined || body.linkType === "PRODUCTS") {
+      const productIds = parseBannerProductIds(body.productIds ?? banner.productIds);
+      if (banner.linkType === "PRODUCTS" && !productIds.length) {
+        return res.status(400).json(fail("INVALID_PRODUCTS", "Select at least one product for this offer banner."));
+      }
+      if (productIds.length) {
+        const serviceKey = String(banner.service);
+        if (serviceKey === "FOOD") {
+          const found = await FoodItem.countDocuments({ _id: { $in: productIds } });
+          if (found !== productIds.length) {
+            return res.status(400).json(fail("INVALID_PRODUCTS", "One or more selected food items no longer exist."));
+          }
+        } else {
+          const found = await Product.countDocuments({ _id: { $in: productIds } });
+          if (found !== productIds.length) {
+            return res.status(400).json(fail("INVALID_PRODUCTS", "One or more selected products no longer exist."));
+          }
+        }
+      }
+      banner.productIds = productIds as any;
+    }
+    if (body.maxCustomers !== undefined) banner.maxCustomers = parseMaxCustomers(body.maxCustomers);
+    if (body.endsAt !== undefined) banner.endsAt = parseEndsAt(body.endsAt) as any;
     if (body.active !== undefined) banner.active = Boolean(body.active);
     if (body.sortOrder !== undefined && Number.isFinite(Number(body.sortOrder))) banner.sortOrder = Number(body.sortOrder);
+    if (banner.linkType !== "PRODUCTS") {
+      banner.productIds = [] as any;
+      banner.dealType = "NONE";
+      banner.dealValue = 0;
+      banner.buyQty = 1;
+      banner.getQty = 1;
+    } else if (
+      body.dealType !== undefined ||
+      body.dealValue !== undefined ||
+      body.buyQty !== undefined ||
+      body.getQty !== undefined
+    ) {
+      const deal = parseBannerDeal({
+        dealType: body.dealType ?? banner.dealType,
+        dealValue: body.dealValue ?? banner.dealValue,
+        buyQty: body.buyQty ?? banner.buyQty,
+        getQty: body.getQty ?? banner.getQty,
+      });
+      if ("error" in deal) return res.status(400).json(fail("INVALID_DEAL", deal.error));
+      banner.dealType = deal.dealType;
+      banner.dealValue = deal.dealValue;
+      banner.buyQty = deal.buyQty;
+      banner.getQty = deal.getQty;
+    }
 
     await banner.save();
     await audit(req, "banner.edit", "banner", req.params.id, before, banner.toObject());

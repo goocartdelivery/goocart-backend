@@ -2,6 +2,7 @@ import { Order, User } from "../models.js";
 import { emitOrderUpdate, emitToAdmin, emitToVendor } from "./realtime.js";
 import { notifyUser, notifyUsers } from "./push.js";
 import { clearOrderTimers } from "./delivery.js";
+import { connectDb, isDbReady, logDbSkip } from "./db.js";
 
 const CHECK_INTERVAL_MS = 30_000;
 
@@ -15,10 +16,19 @@ const CHECK_INTERVAL_MS = 30_000;
  * same window, and the events guard makes the sweep idempotent.
  */
 export function startAcceptanceWatchdog(): NodeJS.Timeout {
-  return setInterval(() => void sweep().catch((e) => console.error("Acceptance watchdog failed:", e)), CHECK_INTERVAL_MS);
+  return setInterval(() => void sweep().catch((e) => logDbSkip("Acceptance watchdog", e)), CHECK_INTERVAL_MS);
 }
 
 async function sweep(): Promise<void> {
+  if (!isDbReady()) {
+    try {
+      await connectDb();
+    } catch (e) {
+      logDbSkip("Acceptance watchdog", e);
+      return;
+    }
+  }
+
   const overdue = await Order.find({
     status: "PLACED",
     manualAcceptanceRequired: true,

@@ -1,7 +1,6 @@
 import { Router } from "express";
 import mongoose from "mongoose";
 import {
-  AuditLog,
   Order,
   PricingRule,
   Product,
@@ -93,11 +92,34 @@ async function ownedRestaurantIds(user: any): Promise<mongoose.Types.ObjectId[]>
   return rows.map((r: any) => r._id);
 }
 
-async function buildSnapshot(user: any) {
+type SnapshotPageOpts = {
+  ordersPage?: number;
+  ordersLimit?: number;
+  productsPage?: number;
+  productsLimit?: number;
+};
+
+function clampPage(value: unknown, fallback: number): number {
+  const n = Math.floor(Number(value));
+  return Number.isFinite(n) && n >= 1 ? n : fallback;
+}
+
+function clampLimit(value: unknown, fallback: number, max = 100): number {
+  const n = Math.floor(Number(value));
+  if (!Number.isFinite(n) || n < 1) return fallback;
+  return Math.min(n, max);
+}
+
+async function buildSnapshot(user: any, opts: SnapshotPageOpts = {}) {
   const admin = canAdmin(user);
   const vendor = canVendor(user);
   const partner = canPartner(user);
   const owned = await ownedRestaurantIds(user);
+
+  const ordersPage = clampPage(opts.ordersPage, 1);
+  const ordersLimit = clampLimit(opts.ordersLimit, 40);
+  const productsPage = clampPage(opts.productsPage, 1);
+  const productsLimit = clampLimit(opts.productsLimit, 40);
 
   // Partners see only work already assigned to them plus food delivery offers
   // explicitly broadcast to them. Knowing an order id must never be enough to
@@ -120,25 +142,75 @@ async function buildSnapshot(user: any) {
 
   const productFilter = admin ? {} : vendor ? { vendorId: user._id } : { stock: { $gt: 0 } };
 
-  const [foodOrders, serviceOrders, products, offers, services, pricing, settings, users, audits] = await Promise.all([
-    Order.find(foodFilter).sort({ createdAt: -1 }).limit(200).lean(),
-    ServiceOrder.find(serviceFilter).sort({ createdAt: -1 }).limit(200).lean(),
-    Product.find(productFilter).sort({ service: 1, name: 1 }).lean(),
-    vendor ? VendorOffer.find({ vendorId: user._id }).sort({ createdAt: -1 }).lean() : admin ? VendorOffer.find().sort({ createdAt: -1 }).lean() : [],
-    ServiceConfig.find().lean(),
-    PricingRule.find().lean(),
-    Setting.find({ _id: { $in: [`partner_online:${user._id}`, `vendor_open:${user._id}`] } }).lean(),
-    admin ? User.find({}, { email: 1, name: 1, role: 1, status: 1, createdAt: 1 }).sort({ createdAt: -1 }).limit(200).lean() : [],
-    admin ? AuditLog.find().sort({ createdAt: -1 }).limit(100).lean() : [],
-  ]);
+  // Slim projections + short maxTimeMS. The previous 9-way parallel full-doc
+  // load hung Atlas sockets until socketTimeoutMS×2 (~90s) and returned 500.
+  // Users/audit logs are omitted here — admin directory pages use /api/v1/admin.
+  const QUERY_MS = 12_000;
+  const foodProjection = {
+    orderNumber: 1,
+    restaurantName: 1,
+    restaurantId: 1,
+    customerName: 1,
+    customerId: 1,
+    partnerName: 1,
+    partnerId: 1,
+    status: 1,
+    bill: 1,
+    items: 1,
+    deliveryAddress: 1,
+    deliveryOtp: 1,
+    createdAt: 1,
+    updatedAt: 1,
+    deliveryOfferStatus: 1,
+    deliveryOfferedPartnerIds: 1,
+    deliveryOfferExpiresAt: 1,
+  };
 
-  const orders = [...foodOrders.map((o) => foodOrderToLegacy(o, user)), ...serviceOrders.map((o) => serviceOrderToLegacy(o, user))].sort(
-    (a, b) => new Date(b.created_at as any).getTime() - new Date(a.created_at as any).getTime(),
-  );
+  // Merge two order collections, then page in memory over a bounded window.
+  const orderWindow = ordersPage * ordersLimit;
+  const productSkip = (productsPage - 1) * productsLimit;
+
+  const [foodOrders, serviceOrders, foodCount, serviceCount, products, productTotal, offers, services, pricing, settings] =
+    await Promise.all([
+      Order.find(foodFilter).select(foodProjection).sort({ createdAt: -1 }).limit(orderWindow).maxTimeMS(QUERY_MS).lean(),
+      ServiceOrder.find(serviceFilter).sort({ createdAt: -1 }).limit(orderWindow).maxTimeMS(QUERY_MS).lean(),
+      Order.countDocuments(foodFilter).maxTimeMS(QUERY_MS),
+      ServiceOrder.countDocuments(serviceFilter).maxTimeMS(QUERY_MS),
+      Product.find(productFilter)
+        .sort({ service: 1, name: 1 })
+        .skip(productSkip)
+        .limit(productsLimit)
+        .maxTimeMS(QUERY_MS)
+        .lean(),
+      Product.countDocuments(productFilter).maxTimeMS(QUERY_MS),
+      vendor
+        ? VendorOffer.find({ vendorId: user._id }).sort({ createdAt: -1 }).limit(50).maxTimeMS(QUERY_MS).lean()
+        : admin
+          ? VendorOffer.find().sort({ createdAt: -1 }).limit(50).maxTimeMS(QUERY_MS).lean()
+          : Promise.resolve([]),
+      ServiceConfig.find().maxTimeMS(QUERY_MS).lean(),
+      PricingRule.find().maxTimeMS(QUERY_MS).lean(),
+      Setting.find({ _id: { $in: [`partner_online:${user._id}`, `vendor_open:${user._id}`] } })
+        .maxTimeMS(QUERY_MS)
+        .lean(),
+    ]);
+
+  const mergedOrders = [
+    ...foodOrders.map((o) => foodOrderToLegacy(o, user)),
+    ...serviceOrders.map((o) => serviceOrderToLegacy(o, user)),
+  ].sort((a, b) => new Date(b.created_at as any).getTime() - new Date(a.created_at as any).getTime());
+
+  const ordersSkip = (ordersPage - 1) * ordersLimit;
+  const orders = mergedOrders.slice(ordersSkip, ordersSkip + ordersLimit);
+  const ordersTotal = foodCount + serviceCount;
 
   const settingMap: Record<string, string> = {};
   for (const s of settings as any[]) {
-    const key = String(s._id).startsWith("partner_online:") ? "partner_online" : String(s._id).startsWith("vendor_open:") ? "vendor_open" : String(s._id);
+    const key = String(s._id).startsWith("partner_online:")
+      ? "partner_online"
+      : String(s._id).startsWith("vendor_open:")
+        ? "vendor_open"
+        : String(s._id);
     settingMap[key] = String(s.value);
   }
   if (partner) settingMap.partner_online = user.partnerOnline ? "true" : "false";
@@ -175,17 +247,47 @@ async function buildSnapshot(user: any) {
       created_at: o.createdAt,
       updated_at: o.updatedAt,
     })),
-    services: SERVICES.map((s) => ({ service: s, enabled: (services as any[]).find((c) => c._id === s)?.enabled === false ? 0 : 1 })),
-    pricing: (pricing as any[]).map((p) => ({ service: p._id, base_fare: p.baseFare, per_km: p.perKm, platform_fee: p.platformFee, partner_payout_percent: p.partnerPayoutPercent ?? 80 })),
+    services: SERVICES.map((s) => ({
+      service: s,
+      enabled: (services as any[]).find((c) => c._id === s)?.enabled === false ? 0 : 1,
+    })),
+    pricing: (pricing as any[]).map((p) => ({
+      service: p._id,
+      base_fare: p.baseFare,
+      per_km: p.perKm,
+      platform_fee: p.platformFee,
+      partner_payout_percent: p.partnerPayoutPercent ?? 80,
+    })),
     settings: settingMap,
-    users: (users as any[]).map((u) => ({ id: String(u._id), email: u.email, name: u.name, role: u.role, status: u.status, created_at: u.createdAt })),
-    auditLogs: audits as unknown[],
+    // Kept for older clients; directory pages use /api/v1/admin instead.
+    users: [] as { id: string; email: string; name: string; role: string; status: string; created_at?: Date }[],
+    auditLogs: [] as unknown[],
+    pagination: {
+      orders: {
+        page: ordersPage,
+        limit: ordersLimit,
+        total: ordersTotal,
+        hasMore: ordersPage * ordersLimit < ordersTotal,
+      },
+      products: {
+        page: productsPage,
+        limit: productsLimit,
+        total: productTotal,
+        hasMore: productsPage * productsLimit < productTotal,
+      },
+    },
   };
 }
 
 portalRouter.get("/", requireAuth, async (req: AuthedRequest, res) => {
   try {
-    res.json(ok(await buildSnapshot(req.user)));
+    const snapshot = await buildSnapshot(req.user, {
+      ordersPage: req.query.ordersPage,
+      ordersLimit: req.query.ordersLimit,
+      productsPage: req.query.productsPage,
+      productsLimit: req.query.productsLimit,
+    } as SnapshotPageOpts);
+    res.json(ok(snapshot));
   } catch (e) {
     res.status(500).json(fail("STATE_LOAD_FAILED", e instanceof Error ? e.message : "Unable to load Goocart"));
   }

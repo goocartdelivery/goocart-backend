@@ -8,6 +8,7 @@ import { autocompletePlaces, drivingDistanceKm, getDirections, getPlaceDetails }
 import { getOSRMDirections } from "../lib/osrm.js";
 import { getPricingSettings } from "../lib/pricingSettings.js";
 import { reserveLines, consumeReservations, releaseReservations } from "../lib/inventory.js";
+import { applyBannerDeal, loadBannerForCheckout, recordBannerClaim } from "../lib/bannerOffers.js";
 
 export const customerRouter = Router();
 
@@ -507,10 +508,38 @@ customerRouter.post("/service-orders", requireAuth, async (req: AuthedRequest, r
     const pricing = await getPricingSettings();
     const rawTip = Math.max(0, Math.round(Number(body.tip ?? 0)) || 0);
     const subtotal = Math.round(lines.reduce((sum, line) => sum + line.product.price * line.quantity, 0));
-    const taxes = Math.round(subtotal * pricing.taxRatePercent / 100);
-    const vendorCommission = Math.round(subtotal * pricing.vendorCommissionPercent / 100);
-    const vendorPayable = subtotal - vendorCommission;
-    const total = subtotal + pricing.deliveryFee + pricing.platformFee + taxes + rawTip;
+    let deliveryFee = pricing.deliveryFee;
+    let bannerDiscount = 0;
+    let bannerDealLabel: string | null = null;
+    const storeBannerId = String(body.bannerId ?? "").trim();
+    if (storeBannerId) {
+      const bannerDoc = await loadBannerForCheckout(storeBannerId);
+      if (bannerDoc) {
+        const dealResult = applyBannerDeal(
+          {
+            dealType: bannerDoc.dealType ?? "NONE",
+            dealValue: Number(bannerDoc.dealValue ?? 0),
+            buyQty: Number(bannerDoc.buyQty ?? 1),
+            getQty: Number(bannerDoc.getQty ?? 1),
+          },
+          lines.map((line) => ({
+            productId: String(line.product._id),
+            unitPrice: Number(line.product.price),
+            quantity: Number(line.quantity),
+            lineTotal: Number(line.product.price) * Number(line.quantity),
+          })),
+          (bannerDoc.productIds ?? []).map(String),
+        );
+        bannerDiscount = dealResult.discount;
+        if (dealResult.freeDelivery) deliveryFee = 0;
+        if (dealResult.discount > 0 || dealResult.freeDelivery) bannerDealLabel = dealResult.label;
+      }
+    }
+    const afterDiscount = Math.max(0, subtotal - bannerDiscount);
+    const taxes = Math.round(afterDiscount * pricing.taxRatePercent / 100);
+    const vendorCommission = Math.round(afterDiscount * pricing.vendorCommissionPercent / 100);
+    const vendorPayable = afterDiscount - vendorCommission;
+    const total = afterDiscount + deliveryFee + pricing.platformFee + taxes + rawTip;
     // Reserve is atomic and all-or-nothing across every line (a Mongo
     // transaction): either the whole cart's stock is held, or none of it is
     // — a cart that fails on its third item can no longer leave the first
@@ -535,9 +564,29 @@ customerRouter.post("/service-orders", requireAuth, async (req: AuthedRequest, r
           services: distinctServices, serviceGroup: "GoCart Store",
           prescriptionRequired: rxLines.length > 0, prescriptionProvided: rxLines.length ? body.prescriptionProvided === true : undefined,
           address: body.address ?? null,
-          bill: { itemTotal: subtotal, restaurantDiscount: 0, couponDiscount: 0, deliveryFee: pricing.deliveryFee, platformFee: pricing.platformFee, taxes, tip: rawTip, total },
-          subtotal, deliveryFee: pricing.deliveryFee, platformFee: pricing.platformFee, taxes, tip: rawTip, vendorCommission, vendorPayable, partnerPayout: pricing.deliveryPartnerPayout, platformNetRevenue: pricing.deliveryFee + pricing.platformFee + vendorCommission - pricing.deliveryPartnerPayout, verificationCode: String(Math.floor(1000 + Math.random() * 9000)),
+          bill: {
+            itemTotal: subtotal,
+            restaurantDiscount: 0,
+            couponDiscount: bannerDiscount,
+            deliveryFee,
+            platformFee: pricing.platformFee,
+            taxes,
+            tip: rawTip,
+            total,
+            ...(bannerDealLabel ? { bannerDeal: bannerDealLabel } : {}),
+          },
+          subtotal,
+          deliveryFee,
+          platformFee: pricing.platformFee,
+          taxes,
+          tip: rawTip,
+          vendorCommission,
+          vendorPayable,
+          partnerPayout: pricing.deliveryPartnerPayout,
+          platformNetRevenue: deliveryFee + pricing.platformFee + vendorCommission - pricing.deliveryPartnerPayout,
+          verificationCode: String(Math.floor(1000 + Math.random() * 9000)),
           reservationIds: reserved.reservations.map((r) => r.reservationId),
+          ...(bannerDealLabel ? { bannerDeal: bannerDealLabel } : {}),
         },
       });
     } catch (e) {
@@ -548,6 +597,27 @@ customerRouter.post("/service-orders", requireAuth, async (req: AuthedRequest, r
       throw e;
     }
     await consumeReservations(reserved.reservations.map((r) => r.reservationId), order._id);
+
+    // First-N banner offers: if checkout carried a bannerId and the cart
+    // includes an offered product, count this customer once toward the limit.
+    const bannerId = String(body.bannerId ?? "").trim();
+    if (bannerId) {
+      try {
+        const claimed = await recordBannerClaim({
+          bannerId,
+          customerId: req.user!._id,
+          orderedProductIds: lines.map((line) => String(line.product._id)),
+        });
+        if (claimed) {
+          await ServiceOrder.updateOne(
+            { _id: order._id },
+            { $set: { "details.bannerId": bannerId } },
+          );
+        }
+      } catch {
+        // Claim bookkeeping must never fail a successful order.
+      }
+    }
 
     await AuditLog.create({ actorId: req.user!._id, actorRole: req.user!.role, action: "service_order.create", entityType: service, entityId: String(order._id), after: { reference, total } });
     res.json(ok({ order: serviceOrderDTO(order.toObject()) }, `${service} order placed`));

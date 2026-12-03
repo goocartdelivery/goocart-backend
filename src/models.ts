@@ -1197,6 +1197,8 @@ orderSchema.index({ customerId: 1, createdAt: -1 });
 orderSchema.index({ restaurantId: 1, status: 1 });
 // Backs the vendor dashboard today/month/lifetime range aggregations.
 orderSchema.index({ restaurantId: 1, createdAt: -1 });
+// Admin / portal global feed: sort by createdAt without a customer/restaurant scope.
+orderSchema.index({ createdAt: -1 });
 orderSchema.index({ deliveryOfferStatus: 1, deliveryOfferExpiresAt: 1 });
 // A partial unique index, not a sparse one: for a COMPOUND index, "sparse"
 // only excludes a document that is missing every indexed field, and
@@ -1289,18 +1291,43 @@ productSchema.index({ service: 1, category: 1 });
 
 // A home-screen promo carousel admin can manage directly — distinct from
 // Coupon, which is a functional discount code rather than a display banner.
+// `service` scopes banners to the matching customer home tab (Food, Grocery, …).
+const BANNER_SERVICES = ["FOOD", "GROCERY", "VEGETABLES", "MART", "MEDICINE", "BIKE_TAXI", "PARCEL"] as const;
 const bannerSchema = new Schema(
   {
     imageUrl: { type: String, required: true },
+    service: { type: String, required: true, enum: BANNER_SERVICES, index: true },
     title: { type: String, default: "" },
     subtitle: { type: String, default: "" },
-    linkType: { type: String, enum: ["NONE", "RESTAURANT", "SERVICE"], default: "NONE" },
+    // PRODUCTS: tapping opens a curated offer list (productIds) with optional
+    // first-N customer limit. RESTAURANT / SERVICE keep the older deep-links.
+    linkType: { type: String, enum: ["NONE", "RESTAURANT", "SERVICE", "PRODUCTS"], default: "NONE" },
     linkTargetId: { type: String, default: null },
+    // Offered catalog products / food items (ids interpreted by service).
+    productIds: { type: [{ type: Schema.Types.ObjectId, ref: "Product" }], default: [] },
+    // Deal applied when a customer orders from this banner offer.
+    // BUY_X_GET_Y uses buyQty/getQty (e.g. 1/1 = B1G1, 2/1 = B2G1).
+    dealType: {
+      type: String,
+      enum: ["NONE", "PERCENT_OFF", "FLAT_OFF", "FREE_DELIVERY", "BUY_X_GET_Y"],
+      default: "NONE",
+    },
+    dealValue: { type: Number, default: 0, min: 0 }, // % or ₹ depending on dealType
+    buyQty: { type: Number, default: 1, min: 1 },
+    getQty: { type: Number, default: 1, min: 1 },
+    // 0 = unlimited. When > 0, only the first N unique customers who order
+    // from this offer "claim" it; after that the banner disappears from the
+    // carousel and the offer page reports sold out.
+    maxCustomers: { type: Number, default: 0, min: 0 },
+    claimsCount: { type: Number, default: 0, min: 0 },
+    claimedBy: { type: [{ type: Schema.Types.ObjectId, ref: "User" }], default: [] },
+    endsAt: { type: Date, default: null },
     active: { type: Boolean, default: true },
     sortOrder: { type: Number, default: 0, index: true },
   },
   opts,
 );
+bannerSchema.index({ service: 1, active: 1, sortOrder: 1 });
 
 const serviceOrderSchema = new Schema(
   {

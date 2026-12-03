@@ -2,6 +2,7 @@ import { AuditLog, Order } from "../models.js";
 import { emitOrderUpdate, emitToAdmin, emitToPartner } from "./realtime.js";
 import { notifyUser } from "./push.js";
 import { clearOrderTimers } from "./delivery.js";
+import { connectDb, isDbReady, logDbSkip } from "./db.js";
 
 const CHECK_INTERVAL_MS = 15_000;
 
@@ -25,10 +26,19 @@ const CHECK_INTERVAL_MS = 15_000;
  *    money side manually. COD orders never have money to return.
  */
 export function startDeliveryAutoCancel(): NodeJS.Timeout {
-  return setInterval(() => void sweep().catch((e) => console.error("Delivery auto-cancel sweep failed:", e)), CHECK_INTERVAL_MS);
+  return setInterval(() => void sweep().catch((e) => logDbSkip("Delivery auto-cancel", e)), CHECK_INTERVAL_MS);
 }
 
 async function sweep(): Promise<void> {
+  if (!isDbReady()) {
+    try {
+      await connectDb();
+    } catch (e) {
+      logDbSkip("Delivery auto-cancel", e);
+      return;
+    }
+  }
+
   const overdue = await Order.find({
     status: "READY_FOR_PICKUP",
     partnerId: null,

@@ -1,5 +1,6 @@
 import mongoose from "mongoose";
 import { AuditLog, Product, Reservation } from "../models.js";
+import { connectDb, isDbReady, logDbSkip } from "./db.js";
 
 // How long a hold survives before the sweep releases it back to stock.
 // Checkout today is synchronous (reserve and consume happen in the same
@@ -102,5 +103,17 @@ export async function sweepExpiredReservations(): Promise<number> {
 const SWEEP_INTERVAL_MS = 30_000;
 
 export function startReservationWatchdog(): NodeJS.Timeout {
-  return setInterval(() => void sweepExpiredReservations().catch((e) => console.error("Reservation watchdog failed:", e)), SWEEP_INTERVAL_MS);
+  return setInterval(() => void runReservationSweep().catch((e) => logDbSkip("Reservation watchdog", e)), SWEEP_INTERVAL_MS);
+}
+
+async function runReservationSweep(): Promise<void> {
+  if (!isDbReady()) {
+    try {
+      await connectDb();
+    } catch (e) {
+      logDbSkip("Reservation watchdog", e);
+      return;
+    }
+  }
+  await sweepExpiredReservations();
 }

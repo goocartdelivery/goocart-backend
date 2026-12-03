@@ -2,6 +2,7 @@ import { Router } from "express";
 import { Banner, Coupon, FoodItem, Restaurant } from "../models.js";
 import { ok, fail, escapeRegex } from "../lib/http.js";
 import { getPricingSettings } from "../lib/pricingSettings.js";
+import { bannerDealLabel, isBannerOfferOpen, loadBannerOfferItems, remainingClaims } from "../lib/bannerOffers.js";
 
 export const catalogRouter = Router();
 
@@ -239,25 +240,91 @@ catalogRouter.get("/coupons", async (_req, res) => {
   }
 });
 
-// Read-only, public: the home-screen promo carousel, admin-managed (see
-// admin.ts's /banners) rather than baked into the client.
-catalogRouter.get("/banners", async (_req, res) => {
+const BANNER_SERVICES = ["FOOD", "GROCERY", "VEGETABLES", "MART", "MEDICINE", "BIKE_TAXI", "PARCEL"] as const;
+
+// Read-only, public: the home-screen promo carousel for one service tab
+// (admin-managed — see admin.ts's /banners). Requires ?service=FOOD etc.
+// Exhausted first-N product offers are filtered out so they leave the carousel.
+catalogRouter.get("/banners", async (req, res) => {
   try {
-    const rows = await Banner.find({ active: true }).sort({ sortOrder: 1, createdAt: 1 }).lean();
-    res.json(
-      ok({
-        banners: rows.map((b: any) => ({
+    const service = String(req.query.service ?? "").trim().toUpperCase();
+    if (!BANNER_SERVICES.includes(service as (typeof BANNER_SERVICES)[number])) {
+      return res.status(400).json(fail("INVALID_SERVICE", "Pass a valid service query (e.g. ?service=FOOD)."));
+    }
+    const rows = await Banner.find({ active: true, service }).sort({ sortOrder: 1, createdAt: 1 }).lean();
+    const banners = rows
+      .filter((b: any) => (b.linkType === "PRODUCTS" ? isBannerOfferOpen(b) : true))
+      .map((b: any) => {
+        const deal = {
+          dealType: b.dealType ?? "NONE",
+          dealValue: Number(b.dealValue ?? 0),
+          buyQty: Number(b.buyQty ?? 1),
+          getQty: Number(b.getQty ?? 1),
+        };
+        return {
           id: String(b._id),
+          service: b.service,
           imageUrl: b.imageUrl,
           title: b.title,
           subtitle: b.subtitle,
           linkType: b.linkType,
           linkTargetId: b.linkTargetId,
-        })),
+          productCount: Array.isArray(b.productIds) ? b.productIds.length : 0,
+          ...deal,
+          dealLabel: bannerDealLabel(deal),
+          maxCustomers: Number(b.maxCustomers ?? 0),
+          remainingCustomers: remainingClaims(b),
+          endsAt: b.endsAt ? new Date(b.endsAt).toISOString() : null,
+        };
+      });
+    res.json(ok({ banners }));
+  } catch (e) {
+    res.status(500).json(fail("BANNERS_UNAVAILABLE", e instanceof Error ? e.message : "Unable to load banners"));
+  }
+});
+
+// Curated product list for a PRODUCTS banner. Returns soldOut when the
+// first-N customer limit (or end date) has been reached.
+catalogRouter.get("/banners/:id", async (req, res) => {
+  try {
+    const banner: any = await Banner.findById(req.params.id).lean();
+    if (!banner || !banner.active) {
+      return res.status(404).json(fail("BANNER_NOT_FOUND", "This offer is no longer available."));
+    }
+    const open = banner.linkType === "PRODUCTS" ? isBannerOfferOpen(banner) : true;
+    const products = banner.linkType === "PRODUCTS" && open ? await loadBannerOfferItems(banner) : [];
+
+    res.json(
+      ok({
+        banner: {
+          id: String(banner._id),
+          service: banner.service,
+          imageUrl: banner.imageUrl,
+          title: banner.title,
+          subtitle: banner.subtitle,
+          linkType: banner.linkType,
+          linkTargetId: banner.linkTargetId,
+          dealType: banner.dealType ?? "NONE",
+          dealValue: Number(banner.dealValue ?? 0),
+          buyQty: Number(banner.buyQty ?? 1),
+          getQty: Number(banner.getQty ?? 1),
+          dealLabel: bannerDealLabel({
+            dealType: banner.dealType ?? "NONE",
+            dealValue: Number(banner.dealValue ?? 0),
+            buyQty: Number(banner.buyQty ?? 1),
+            getQty: Number(banner.getQty ?? 1),
+          }),
+          maxCustomers: Number(banner.maxCustomers ?? 0),
+          claimsCount: Number(banner.claimsCount ?? 0),
+          remainingCustomers: remainingClaims(banner),
+          endsAt: banner.endsAt ? new Date(banner.endsAt).toISOString() : null,
+          soldOut: banner.linkType === "PRODUCTS" && !open,
+        },
+        products,
       }),
     );
   } catch (e) {
-    res.status(500).json(fail("BANNERS_UNAVAILABLE", e instanceof Error ? e.message : "Unable to load banners"));
+    res.status(500).json(fail("BANNER_UNAVAILABLE", e instanceof Error ? e.message : "Unable to load this offer"));
   }
 });
 

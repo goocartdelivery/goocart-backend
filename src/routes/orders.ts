@@ -9,6 +9,7 @@ import { claimDelivery, broadcastDeliveryOffer, unassignPartner, clearOrderTimer
 import { emitOrderUpdate, emitToPartner } from "../lib/realtime.js";
 import { notifyUser, notifyUsers } from "../lib/push.js";
 import { getAutomationSettings } from "../lib/automationSettings.js";
+import { applyBannerDeal, loadBannerForCheckout, recordBannerClaim } from "../lib/bannerOffers.js";
 
 export const ordersRouter = Router();
 
@@ -164,7 +165,48 @@ ordersRouter.post("/", requireAuth, async (req: AuthedRequest, res) => {
     const lines = await priceLines(String(restaurant._id), body.items);
     const coupon = await resolveCoupon(body.couponCode, String(restaurant._id), lines);
     const pricingSettings = await getPricingSettings();
-    const bill = calculateBill(lines, coupon, Number(body.tip) || 0, pricingSettings);
+    let bill = calculateBill(lines, coupon, Number(body.tip) || 0, pricingSettings);
+
+    // Banner PRODUCTS deals (%, ₹ off, free delivery, buy-X-get-Y) stack after
+    // coupon pricing and only apply to offered menu items on this banner.
+    const checkoutBannerId = String(body.bannerId ?? "").trim();
+    if (checkoutBannerId) {
+      const bannerDoc = await loadBannerForCheckout(checkoutBannerId);
+      if (bannerDoc) {
+        const dealResult = applyBannerDeal(
+          {
+            dealType: bannerDoc.dealType ?? "NONE",
+            dealValue: Number(bannerDoc.dealValue ?? 0),
+            buyQty: Number(bannerDoc.buyQty ?? 1),
+            getQty: Number(bannerDoc.getQty ?? 1),
+          },
+          lines.map((line: any) => ({
+            productId: String(line.foodItemId),
+            unitPrice: Number(line.unitPrice),
+            quantity: Number(line.quantity),
+            lineTotal: Number(line.lineTotal),
+          })),
+          (bannerDoc.productIds ?? []).map(String),
+        );
+        if (dealResult.discount > 0 || dealResult.freeDelivery) {
+          const deliveryFee = dealResult.freeDelivery ? 0 : bill.deliveryFee;
+          const couponDiscount = bill.couponDiscount + dealResult.discount;
+          const taxableBase = Math.max(0, bill.itemTotal - bill.restaurantDiscount - couponDiscount);
+          const taxes = Math.round(taxableBase * (pricingSettings.taxRatePercent / 100));
+          const vendorCommission = Math.round(taxableBase * (pricingSettings.vendorCommissionPercent / 100));
+          bill = {
+            ...bill,
+            couponDiscount,
+            deliveryFee,
+            taxes,
+            vendorCommission,
+            vendorPayable: Math.max(0, taxableBase - vendorCommission),
+            platformNetRevenue: Math.round(bill.platformFee + deliveryFee + vendorCommission - bill.deliveryPartnerPayout),
+            total: Math.round(taxableBase + deliveryFee + bill.platformFee + taxes + bill.tip),
+          };
+        }
+      }
+    }
 
     const orderNumber = generateOrderNumber(await nextSequence("orderNumber"));
     const now = new Date();
@@ -248,6 +290,21 @@ ordersRouter.post("/", requireAuth, async (req: AuthedRequest, res) => {
       entityId: String(order._id),
       after: { orderNumber, total: bill.total },
     });
+
+    // First-N FOOD banner offers: count this customer when the cart came from
+    // a PRODUCTS banner and includes at least one offered menu item.
+    const bannerId = String(body.bannerId ?? "").trim();
+    if (bannerId) {
+      try {
+        await recordBannerClaim({
+          bannerId,
+          customerId: req.user!._id,
+          orderedProductIds: lines.map((line: any) => String(line.foodItemId)).filter(Boolean),
+        });
+      } catch {
+        // Claim bookkeeping must never fail a successful order.
+      }
+    }
 
     const dto = toOrderDTO(order.toObject(), req.user!);
     emitOrderUpdate(order, manualAcceptanceRequired ? "order:new" : "order:update", { order: dto, eventType: manualAcceptanceRequired ? "ORDER_CREATED" : "ORDER_ACCEPTED" });

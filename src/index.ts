@@ -21,6 +21,7 @@ import { startAcceptanceWatchdog } from "./lib/acceptanceWatchdog.js";
 import { startDeliveryAutoCancel } from "./lib/deliveryAutoCancel.js";
 import { startReservationWatchdog } from "./lib/inventory.js";
 import { corsOrigin } from "./lib/cors.js";
+import { requestLog } from "./lib/requestLog.js";
 
 dotenv.config();
 // Local secrets can be split from the Atlas connection file. Both files are
@@ -48,6 +49,9 @@ app.use(
 // images are compressed client-side before upload); everything else on this
 // API is small JSON.
 app.use(express.json({ limit: "6mb" }));
+
+// Access log: METHOD /path → status (duration). Socket.IO polls are skipped.
+app.use(requestLog);
 
 // Serverless platforms start a fresh process per cold start, so the database
 // connection is established on demand rather than once at boot. connectDb()
@@ -123,16 +127,20 @@ if (!isServerless) {
 
   connectDb()
     .then(() => {
-      console.log(`MongoDB connected (database: ${dbName()}).`);
+      // "connected" listener in db.ts already logs success.
       startAcceptanceWatchdog();
       startReservationWatchdog();
       startDeliveryAutoCancel();
     })
     .catch((e) => {
-      // Log loudly but keep serving: /health then reports the real state
-      // instead of the process vanishing with no explanation.
+      // Log loudly but keep serving: watchdogs / requests will retry connectDb().
+      // /health reports the real state instead of the process vanishing.
       console.error("Could not reach MongoDB:", e instanceof Error ? e.message : e);
-      console.error("Check MONGODB_URI in server/.env and that your IP is allowed in Atlas -> Network Access.");
+      console.error("Check MONGODB_URI in goocart-backend/.env, DNS, and Atlas → Network Access (allow this IP or 0.0.0.0/0 for dev).");
+      // Still start watchdogs — they no-op until Atlas is reachable again.
+      startAcceptanceWatchdog();
+      startReservationWatchdog();
+      startDeliveryAutoCancel();
     });
 
   // No host argument => Node binds the default dual-stack address (:: on
