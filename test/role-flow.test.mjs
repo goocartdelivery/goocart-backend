@@ -74,8 +74,8 @@ test("customer -> vendor -> delivery partner flow is role-scoped and complete", 
     name: "Flow Kitchen",
     area: "Test Area",
     isOpen: true,
-    latitude: 17.4362,
-    longitude: 81.2661,
+    latitude: 17.117022,
+    longitude: 81.295422,
     categories: [{ key: "mains", name: "Mains", sortOrder: 1 }],
   });
 
@@ -138,7 +138,7 @@ test("customer -> vendor -> delivery partner flow is role-scoped and complete", 
   const located = await request("/api/v1/partner/location", {
     token: partner.token,
     method: "POST",
-    body: { latitude: 17.437, longitude: 81.2665, accuracy: 5 },
+    body: { latitude: 17.117822, longitude: 81.295822, accuracy: 5 },
   });
   assert.equal(located.status, 200, JSON.stringify(located.json));
 

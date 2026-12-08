@@ -50,8 +50,8 @@ test("placing an order twice with the same idempotency key creates only one orde
     name: "Idem Kitchen",
     area: "Test Area",
     isOpen: true,
-    latitude: 17.4362,
-    longitude: 81.2661,
+    latitude: 17.117022,
+    longitude: 81.295422,
     categories: [{ key: "mains", name: "Mains", sortOrder: 1 }],
   });
 

@@ -14,8 +14,17 @@ const NOMINATIM_URL = "https://nominatim.openstreetmap.org/search";
 // a later edit can replace them with a precise geocoded address.
 const FALLBACK_LOCATIONS: Array<{ matches: string[]; latitude: number; longitude: number }> = [
   { matches: ["vijayawada"], latitude: 16.5062, longitude: 80.6480 },
-  { matches: ["jangareddigudem", "jangareddy gudem"], latitude: 17.1218, longitude: 81.2950 },
+  // APSRTC Bus Stand, Jangareddigudem — same center as customer serviceArea.ts
+  { matches: ["jangareddigudem", "jangareddy gudem", "jangareddygudem"], latitude: 17.117022, longitude: 81.295422 },
+  { matches: ["eluru"], latitude: 16.7107, longitude: 81.0952 },
+  { matches: ["rajahmundry"], latitude: 17.0005, longitude: 81.8040 },
+  { matches: ["hyderabad"], latitude: 17.3850, longitude: 78.4867 },
 ];
+
+// Default centroid used only when Nominatim and city fallbacks all fail.
+// Prefer creating the vendor with the typed address stored rather than
+// rejecting onboarding because map lookup was unavailable.
+const DEFAULT_SERVICE_LOCATION = { latitude: 17.117022, longitude: 81.295422 };
 
 export function fallbackGeocodeAddress(query: string): { latitude: number; longitude: number } | null {
   const normal = query.toLowerCase();
@@ -28,7 +37,7 @@ export async function geocodeAddress(query: string): Promise<{ latitude: number;
   if (!trimmed) return null;
 
   try {
-    const url = `${NOMINATIM_URL}?format=json&limit=1&q=${encodeURIComponent(trimmed)}`;
+    const url = `${NOMINATIM_URL}?format=json&limit=1&countrycodes=in&q=${encodeURIComponent(trimmed)}`;
     const res = await fetch(url, { headers: { "User-Agent": "Goocart-Admin/1.0 (vendor onboarding geocoding)" } });
     if (!res.ok) return null;
 
@@ -43,4 +52,18 @@ export async function geocodeAddress(query: string): Promise<{ latitude: number;
   } catch {
     return null;
   }
+}
+
+/** Resolve coordinates for vendor onboarding. Never returns null for a non-empty query. */
+export async function resolveVendorLocation(query: string): Promise<{ latitude: number; longitude: number; approximate: boolean }> {
+  const trimmed = query.trim();
+  if (!trimmed) return { ...DEFAULT_SERVICE_LOCATION, approximate: true };
+
+  const precise =
+    (await geocodeAddress(trimmed)) ??
+    (await geocodeAddress(`${trimmed}, India`)) ??
+    fallbackGeocodeAddress(trimmed);
+
+  if (precise) return { ...precise, approximate: false };
+  return { ...DEFAULT_SERVICE_LOCATION, approximate: true };
 }

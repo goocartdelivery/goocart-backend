@@ -50,8 +50,8 @@ test("admin can create, edit, and delete menu items and legacy products directly
     name: "Menu Kitchen",
     area: "Test Area",
     isOpen: true,
-    latitude: 17.4362,
-    longitude: 81.2661,
+    latitude: 17.117022,
+    longitude: 81.295422,
   });
 
   // --- Menu items (FoodItem), no vendor login needed ----------------------

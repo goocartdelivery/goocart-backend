@@ -61,8 +61,8 @@ test("concurrent delivery acceptance is atomic: exactly one partner wins", async
     name: "Race Kitchen",
     area: "Test Area",
     isOpen: true,
-    latitude: 17.4362,
-    longitude: 81.2661,
+    latitude: 17.117022,
+    longitude: 81.295422,
     categories: [{ key: "mains", name: "Mains", sortOrder: 1 }],
   });
   await request(`/api/v1/admin/restaurants/${restaurant._id}/owner`, { token: admin.token, method: "PATCH", body: { userId: vendor.user.id } });
@@ -88,7 +88,7 @@ test("concurrent delivery acceptance is atomic: exactly one partner wins", async
 
     const online = await request("/api/v1/partner/online", { token, method: "POST", body: { value: true } });
     assert.equal(online.status, 200, JSON.stringify(online.json));
-    const located = await request("/api/v1/partner/location", { token, method: "POST", body: { latitude: 17.437 + i * 0.001, longitude: 81.2665, accuracy: 5 } });
+    const located = await request("/api/v1/partner/location", { token, method: "POST", body: { latitude: 17.117822 + i * 0.001, longitude: 81.295822, accuracy: 5 } });
     assert.equal(located.status, 200, JSON.stringify(located.json));
 
     partners.push({ ...partner, token });

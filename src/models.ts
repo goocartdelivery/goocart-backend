@@ -804,6 +804,9 @@ const userSchema = new Schema(
     name: { type: String, required: true },
     role: { type: String, required: true, default: "CUSTOMER", index: true },
     status: { type: String, required: true, default: "ACTIVE" },
+    // Set true when admin creates/resets a telecaller (or other staff) with a
+    // temporary password — the portal blocks work until they pick a new one.
+    mustChangePassword: { type: Boolean, default: false },
     emailVerifiedAt: { type: Date, default: null },
     phoneVerifiedAt: { type: Date, default: null },
     lastLoginAt: { type: Date, default: null },

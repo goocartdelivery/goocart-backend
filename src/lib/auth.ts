@@ -27,6 +27,14 @@ export function canVendor(u: { role: string }) {
 export function canPartner(u: { role: string }) {
   return u.role === "DELIVERY_PARTNER";
 }
+/** Call-center staff who place phone orders in the admin portal (Orders only). */
+export function canTelecaller(u: { role: string }) {
+  return u.role === "TELECALLER";
+}
+/** Admin or telecaller — phone-order placement and related lookup APIs. */
+export function canPhoneOrder(u: { role: string }) {
+  return canAdmin(u) || canTelecaller(u);
+}
 
 /**
  * VENDOR_OWNER always has every permission — they created/own the store and

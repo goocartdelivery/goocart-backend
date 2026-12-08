@@ -1,28 +1,53 @@
 import { Router } from "express";
 import multer from "multer";
-import { AuditLog, Banner, Coupon, FoodItem, Order, PricingRule, Product, Restaurant, ServiceOrder, Session, SupportTicket, User } from "../models.js";
-import { requireRole, canAdmin, hashPassword, type AuthedRequest } from "../lib/auth.js";
+import crypto from "node:crypto";
+import { AuditLog, Banner, Coupon, FoodItem, Order, PricingRule, Product, Restaurant, ServiceOrder, Session, SupportTicket, User, nextSequence } from "../models.js";
+import { canAdmin, canTelecaller, hashPassword, revokeAllSessions, type AuthedRequest } from "../lib/auth.js";
 import { ok, fail } from "../lib/http.js";
 import { isBannerService, uploadBannerImage } from "../lib/s3.js";
 import { bannerDealLabel, parseBannerDeal } from "../lib/bannerOffers.js";
 import { toFoodItemDTO, toRestaurantDTO } from "./catalog.js";
 import { toOrderDTO } from "./orders.js";
-import { VENDOR_PERMISSIONS, TERMINAL_STATUSES } from "../lib/orderState.js";
+import { VENDOR_PERMISSIONS, TERMINAL_STATUSES, generateOrderNumber, generateOtp, type OrderStatus } from "../lib/orderState.js";
 import { isValidCoordinate } from "../lib/geo.js";
-import { fallbackGeocodeAddress, geocodeAddress } from "../lib/geocode.js";
-import { emitToAdmin } from "../lib/realtime.js";
-import { notifyUser } from "../lib/push.js";
-import { unassignPartner } from "../lib/delivery.js";
+import { resolveVendorLocation } from "../lib/geocode.js";
+import { emitToAdmin, emitOrderUpdate } from "../lib/realtime.js";
+import { notifyUser, notifyUsers } from "../lib/push.js";
+import { unassignPartner, broadcastDeliveryOffer, adminAssignPartner } from "../lib/delivery.js";
+import { calculateBill } from "../lib/pricing.js";
 import { getPricingSettings, updatePricingSettings } from "../lib/pricingSettings.js";
 import { getRecSettings, updateRecSettings } from "../lib/recommendations.js";
 import { getAutomationSettings, updateAutomationSettings } from "../lib/automationSettings.js";
 import { createFoodItem, updateFoodItem, MenuItemError } from "../lib/menuItems.js";
-import { EMAIL_RE, PHONE_RE, escapeRegex } from "../lib/http.js";
+import { EMAIL_RE, PHONE_RE, escapeRegex, normalizePhoneNumber } from "../lib/http.js";
 import { sendWelcomeEmail } from "../lib/email.js";
 import { writeAuditLog } from "../lib/audit.js";
 
 export const adminRouter = Router();
-adminRouter.use(requireRole(canAdmin, "Admin access required"));
+
+/** Paths telecallers may use for phone-order placement (lookups + order ops). */
+function isTelecallerAllowed(method: string, path: string): boolean {
+  const m = method.toUpperCase();
+  if (path === "/customers" || path.startsWith("/customers/")) return m === "GET";
+  if (path === "/restaurants" || /^\/restaurants\/[^/]+\/menu$/.test(path)) return m === "GET";
+  if (path === "/partners") return m === "GET";
+  if (path === "/orders/live") return m === "GET";
+  if (/^\/orders\/[^/]+\/detail$/.test(path)) return m === "GET";
+  if (path === "/orders/place") return m === "POST";
+  if (/^\/orders\/[^/]+\/assign-partner$/.test(path)) return m === "POST";
+  if (/^\/orders\/[^/]+\/reassign-partner$/.test(path)) return m === "POST";
+  return false;
+}
+
+adminRouter.use((req: AuthedRequest, res, next) => {
+  if (!req.user) return res.status(401).json(fail("AUTH_REQUIRED", "Sign in to continue"));
+  if (canAdmin(req.user)) return next();
+  if (canTelecaller(req.user) && isTelecallerAllowed(req.method, req.path)) return next();
+  if (canTelecaller(req.user)) {
+    return res.status(403).json(fail("FORBIDDEN", "Telecallers can only place and manage phone orders."));
+  }
+  return res.status(403).json(fail("FORBIDDEN", "Admin access required"));
+});
 
 const VENDOR_ROLES = ["VENDOR_OWNER", "VENDOR_MANAGER", "VENDOR_STAFF"];
 
@@ -189,7 +214,9 @@ adminRouter.post("/restaurants", async (req: AuthedRequest, res) => {
     const name = String(body.name ?? "").trim();
     const ownerName = String(body.ownerName ?? "").trim();
     const ownerEmail = String(body.ownerEmail ?? "").trim().toLowerCase();
-    const ownerPhone = body.ownerPhone ? String(body.ownerPhone).trim() : undefined;
+    const ownerPhoneRaw = body.ownerPhone ? String(body.ownerPhone).trim() : "";
+    const ownerPhoneNormalized = ownerPhoneRaw ? normalizePhoneNumber(ownerPhoneRaw) : null;
+    const ownerPhone = ownerPhoneNormalized?.valid ? ownerPhoneNormalized.normalized : undefined;
     const ownerUsername = body.ownerUsername ? String(body.ownerUsername).trim().toLowerCase() : undefined;
     const initialPassword = String(body.initialPassword ?? "");
     const commissionPercent = body.commissionPercent !== undefined && body.commissionPercent !== null && body.commissionPercent !== "" ? Number(body.commissionPercent) : null;
@@ -199,7 +226,7 @@ adminRouter.post("/restaurants", async (req: AuthedRequest, res) => {
     if (!address) return res.status(400).json(fail("INVALID_ADDRESS", "Enter the vendor's address."));
     if (ownerName.length < 2) return res.status(400).json(fail("INVALID_OWNER_NAME", "Enter the owner's full name."));
     if (!EMAIL_RE.test(ownerEmail)) return res.status(400).json(fail("INVALID_OWNER_EMAIL", "Enter a valid owner email."));
-    if (ownerPhone && !PHONE_RE.test(ownerPhone)) return res.status(400).json(fail("INVALID_OWNER_PHONE", "Enter a valid owner phone number."));
+    if (ownerPhoneRaw && !ownerPhone) return res.status(400).json(fail("INVALID_OWNER_PHONE", ownerPhoneNormalized && !ownerPhoneNormalized.valid ? ownerPhoneNormalized.error : "Enter a valid owner phone number."));
     if (ownerUsername && !USERNAME_RE.test(ownerUsername)) return res.status(400).json(fail("INVALID_USERNAME", "Username must be 3-30 lowercase letters, numbers, dots or underscores."));
     if (initialPassword.length < 8) return res.status(400).json(fail("WEAK_PASSWORD", "The initial password must be at least 8 characters."));
     if (commissionPercent !== null && (!Number.isFinite(commissionPercent) || commissionPercent < 0 || commissionPercent > 100)) return res.status(400).json(fail("INVALID_COMMISSION", "Commission rate must be between 0 and 100."));
@@ -207,10 +234,11 @@ adminRouter.post("/restaurants", async (req: AuthedRequest, res) => {
     if (ownerUsername && (await User.exists({ username: ownerUsername }))) return res.status(409).json(fail("USERNAME_TAKEN", "This username is already in use."));
 
     // Coordinates are derived from the address instead of asking an admin to
-    // look them up manually — see lib/geocode.ts.
+    // look them up manually — see lib/geocode.ts. Address text is always stored;
+    // if lookup fails we keep a service-area default so onboarding still succeeds.
     const locationQuery = [address, area].filter(Boolean).join(", ");
-    const location = (await geocodeAddress(locationQuery)) ?? fallbackGeocodeAddress(locationQuery);
-    if (!location || !isValidCoordinate(location.latitude, location.longitude)) {
+    const location = await resolveVendorLocation(locationQuery);
+    if (!isValidCoordinate(location.latitude, location.longitude)) {
       return res.status(400).json(fail("GEOCODE_FAILED", "Could not determine this vendor's location from the address. Include the city and pincode."));
     }
 
@@ -296,8 +324,8 @@ adminRouter.patch("/restaurants/:id", async (req: AuthedRequest, res) => {
       const area = req.body?.area !== undefined ? String(req.body.area).trim() : restaurant.area;
       if (!address) return res.status(400).json(fail("INVALID_ADDRESS", "Enter the vendor's address."));
       const locationQuery = [address, area].filter(Boolean).join(", ");
-      newLocation = (await geocodeAddress(locationQuery)) ?? fallbackGeocodeAddress(locationQuery);
-      if (!newLocation || !isValidCoordinate(newLocation.latitude, newLocation.longitude)) {
+      newLocation = await resolveVendorLocation(locationQuery);
+      if (!isValidCoordinate(newLocation.latitude, newLocation.longitude)) {
         return res.status(400).json(fail("GEOCODE_FAILED", "Could not determine this vendor's location from the address. Include the city and pincode."));
       }
     }
@@ -626,14 +654,16 @@ adminRouter.post("/partners", async (req: AuthedRequest, res) => {
   try {
     const body = req.body ?? {};
     const email = String(body.email ?? "").trim().toLowerCase();
-    const phone = body.phone ? String(body.phone).trim() : undefined;
+    const phoneRaw = body.phone ? String(body.phone).trim() : "";
+    const phoneNormalized = phoneRaw ? normalizePhoneNumber(phoneRaw) : null;
+    const phone = phoneNormalized?.valid ? phoneNormalized.normalized : undefined;
     const name = String(body.name ?? "").trim();
     const initialPassword = String(body.initialPassword ?? "");
     const aadhaarNumber = body.aadhaarNumber ? String(body.aadhaarNumber).trim() : undefined;
     const panNumber = body.panNumber ? String(body.panNumber).trim().toUpperCase() : undefined;
 
     if (!EMAIL_RE.test(email)) return res.status(400).json(fail("INVALID_EMAIL", "Enter a valid email address."));
-    if (phone && !PHONE_RE.test(phone)) return res.status(400).json(fail("INVALID_PHONE", "Enter a valid phone number."));
+    if (phoneRaw && !phone) return res.status(400).json(fail("INVALID_PHONE", phoneNormalized && !phoneNormalized.valid ? phoneNormalized.error : "Enter a valid phone number."));
     if (name.length < 2) return res.status(400).json(fail("INVALID_NAME", "Enter a full name."));
     if (initialPassword.length < 8) return res.status(400).json(fail("WEAK_PASSWORD", "The initial password must be at least 8 characters."));
     if (!aadhaarNumber || !AADHAAR_RE.test(aadhaarNumber)) return res.status(400).json(fail("INVALID_AADHAAR", "Enter a valid 12-digit Aadhaar number."));
@@ -676,12 +706,32 @@ adminRouter.post("/partners", async (req: AuthedRequest, res) => {
   }
 });
 
-const EDITABLE_PARTNER_FIELDS = ["name", "vehicleType", "vehicleNumber", "licenceNumber", "rcNumber", "aadhaarNumber", "panNumber", "bankDetails", "photoUrl"];
+const EDITABLE_PARTNER_FIELDS = ["name", "phone", "vehicleType", "vehicleNumber", "licenceNumber", "rcNumber", "aadhaarNumber", "panNumber", "bankDetails", "photoUrl"];
 
 adminRouter.patch("/partners/:id", async (req: AuthedRequest, res) => {
   try {
     const partner = await User.findOne({ _id: req.params.id, role: "DELIVERY_PARTNER" });
     if (!partner) return res.status(404).json(fail("PARTNER_NOT_FOUND", "Delivery partner not found"));
+
+    if (req.body?.phone !== undefined && req.body.phone !== null && String(req.body.phone).trim()) {
+      const phoneNormalized = normalizePhoneNumber(String(req.body.phone));
+      if (!phoneNormalized.valid) return res.status(400).json(fail("INVALID_PHONE", phoneNormalized.error));
+      req.body.phone = phoneNormalized.normalized;
+    } else if (req.body?.phone !== undefined) {
+      req.body.phone = null;
+    }
+
+    if (req.body?.aadhaarNumber !== undefined && req.body.aadhaarNumber !== null && String(req.body.aadhaarNumber).trim()) {
+      const aadhaar = String(req.body.aadhaarNumber).trim();
+      if (!AADHAAR_RE.test(aadhaar)) return res.status(400).json(fail("INVALID_AADHAAR", "Enter a valid 12-digit Aadhaar number."));
+      req.body.aadhaarNumber = aadhaar;
+    }
+
+    if (req.body?.panNumber !== undefined && req.body.panNumber !== null && String(req.body.panNumber).trim()) {
+      const pan = String(req.body.panNumber).trim().toUpperCase();
+      if (!PAN_RE.test(pan)) return res.status(400).json(fail("INVALID_PAN", "Enter a valid PAN (e.g. ABCDE1234F)."));
+      req.body.panNumber = pan;
+    }
 
     const before = partner.toObject();
     for (const field of EDITABLE_PARTNER_FIELDS) {
@@ -755,6 +805,150 @@ adminRouter.delete("/partners/:id", async (req: AuthedRequest, res) => {
   }
 });
 
+// --- Telecallers (call-center staff — Orders / phone place only) ------------
+
+function telecallerDTO(u: any) {
+  return {
+    id: String(u._id),
+    name: u.name,
+    email: u.email,
+    phone: u.phone ?? null,
+    status: u.status,
+    mustChangePassword: Boolean(u.mustChangePassword),
+    lastLoginAt: u.lastLoginAt ?? null,
+    createdAt: u.createdAt,
+  };
+}
+
+adminRouter.get("/telecallers", async (req, res) => {
+  try {
+    const q = String(req.query.q ?? "").trim();
+    const filter: Record<string, unknown> = { role: "TELECALLER" };
+    if (q) filter.$or = [{ name: { $regex: escapeRegex(q), $options: "i" } }, { email: { $regex: escapeRegex(q), $options: "i" } }, { phone: { $regex: escapeRegex(q), $options: "i" } }];
+    const telecallers = await User.find(filter).sort({ createdAt: -1 }).limit(500).lean();
+    res.json(ok({ telecallers: telecallers.map(telecallerDTO) }));
+  } catch (e) {
+    res.status(500).json(fail("TELECALLERS_UNAVAILABLE", e instanceof Error ? e.message : "Unable to load telecallers"));
+  }
+});
+
+adminRouter.post("/telecallers", async (req: AuthedRequest, res) => {
+  try {
+    const body = req.body ?? {};
+    const email = String(body.email ?? "").trim().toLowerCase();
+    const name = String(body.name ?? "").trim();
+    const phoneRaw = body.phone ? String(body.phone).trim() : "";
+    const phoneNormalized = phoneRaw ? normalizePhoneNumber(phoneRaw) : null;
+    const phone = phoneNormalized?.valid ? phoneNormalized.normalized : undefined;
+    const initialPassword = String(body.initialPassword ?? "");
+
+    if (!EMAIL_RE.test(email)) return res.status(400).json(fail("INVALID_EMAIL", "Enter a valid email address."));
+    if (name.length < 2) return res.status(400).json(fail("INVALID_NAME", "Enter a full name."));
+    if (phoneRaw && !phone) return res.status(400).json(fail("INVALID_PHONE", phoneNormalized && !phoneNormalized.valid ? phoneNormalized.error : "Enter a valid phone number."));
+    if (initialPassword.length < 8) return res.status(400).json(fail("WEAK_PASSWORD", "Temporary password must be at least 8 characters."));
+    if (await User.exists({ email })) return res.status(409).json(fail("EMAIL_TAKEN", "An account with this email already exists."));
+    if (phone && (await User.exists({ phone }))) return res.status(409).json(fail("PHONE_TAKEN", "An account with this mobile number already exists."));
+
+    const telecaller = await User.create({
+      email,
+      ...(phone ? { phone } : {}),
+      name,
+      passwordHash: await hashPassword(initialPassword),
+      role: "TELECALLER",
+      status: "ACTIVE",
+      mustChangePassword: true,
+    });
+
+    await audit(req, "telecaller.create", "user", String(telecaller._id), null, { name, email });
+    void sendWelcomeEmail(
+      email,
+      name,
+      `Your Goocart Telecaller account is ready.<br/><br/>` +
+        `Login email: <strong>${email}</strong><br/>` +
+        `Temporary password: <strong>${initialPassword}</strong><br/><br/>` +
+        `Sign in at the Goocart Admin portal. You will be asked to change this temporary password on first login. You can place phone orders for customers from the Orders screen.`,
+    );
+    res.json(ok({ telecaller: telecallerDTO(telecaller.toObject()) }, "Telecaller created"));
+  } catch (e) {
+    res.status(500).json(fail("TELECALLER_CREATE_FAILED", e instanceof Error ? e.message : "Could not create telecaller"));
+  }
+});
+
+adminRouter.patch("/telecallers/:id", async (req: AuthedRequest, res) => {
+  try {
+    const telecaller = await User.findOne({ _id: req.params.id, role: "TELECALLER" });
+    if (!telecaller) return res.status(404).json(fail("TELECALLER_NOT_FOUND", "Telecaller not found"));
+
+    const before = telecaller.toObject();
+    const body = req.body ?? {};
+    if (body.name !== undefined) {
+      const name = String(body.name).trim();
+      if (name.length < 2) return res.status(400).json(fail("INVALID_NAME", "Enter a full name."));
+      telecaller.name = name;
+    }
+    if (body.phone !== undefined) {
+      if (body.phone === null || String(body.phone).trim() === "") {
+        telecaller.phone = undefined as any;
+      } else {
+        const phoneNormalized = normalizePhoneNumber(String(body.phone));
+        if (!phoneNormalized.valid) return res.status(400).json(fail("INVALID_PHONE", phoneNormalized.error));
+        telecaller.phone = phoneNormalized.normalized;
+      }
+    }
+    await telecaller.save();
+    await audit(req, "telecaller.edit", "user", req.params.id, before, telecaller.toObject());
+    res.json(ok({ telecaller: telecallerDTO(telecaller.toObject()) }, "Telecaller updated"));
+  } catch (e) {
+    res.status(500).json(fail("TELECALLER_UPDATE_FAILED", e instanceof Error ? e.message : "Could not update telecaller"));
+  }
+});
+
+adminRouter.patch("/telecallers/:id/status", async (req: AuthedRequest, res) => {
+  try {
+    const status = String(req.body?.status ?? "");
+    if (!["ACTIVE", "SUSPENDED", "DISABLED"].includes(status)) return res.status(400).json(fail("INVALID_STATUS", "Status must be ACTIVE, SUSPENDED or DISABLED."));
+    const telecaller = await User.findOneAndUpdate({ _id: req.params.id, role: "TELECALLER" }, { $set: { status } }, { new: true });
+    if (!telecaller) return res.status(404).json(fail("TELECALLER_NOT_FOUND", "Telecaller not found"));
+    if (status !== "ACTIVE") await revokeAllSessions(telecaller._id);
+    await audit(req, "telecaller.status", "user", req.params.id, {}, { status });
+    res.json(ok({ telecaller: telecallerDTO(telecaller.toObject()) }, "Telecaller status updated"));
+  } catch (e) {
+    res.status(500).json(fail("TELECALLER_STATUS_FAILED", e instanceof Error ? e.message : "Could not update telecaller status"));
+  }
+});
+
+adminRouter.post("/telecallers/:id/reset-access", async (req: AuthedRequest, res) => {
+  try {
+    const telecaller = await User.findOne({ _id: req.params.id, role: "TELECALLER" });
+    if (!telecaller) return res.status(404).json(fail("TELECALLER_NOT_FOUND", "Telecaller not found"));
+    const password = String(req.body?.password ?? "");
+    if (password && password.length < 8) return res.status(400).json(fail("WEAK_PASSWORD", "Temporary password must be at least 8 characters."));
+
+    if (password) {
+      telecaller.passwordHash = await hashPassword(password);
+      telecaller.mustChangePassword = true;
+      await telecaller.save();
+    }
+    await revokeAllSessions(telecaller._id);
+    await audit(req, "telecaller.reset_access", "user", req.params.id, {}, { passwordReset: Boolean(password) });
+    res.json(ok({ telecaller: telecallerDTO(telecaller.toObject()) }, password ? "Temporary password set — they must change it on next login." : "Signed out of all devices."));
+  } catch (e) {
+    res.status(500).json(fail("TELECALLER_RESET_FAILED", e instanceof Error ? e.message : "Could not reset telecaller access"));
+  }
+});
+
+adminRouter.delete("/telecallers/:id", async (req: AuthedRequest, res) => {
+  try {
+    const telecaller = await User.findOneAndDelete({ _id: req.params.id, role: "TELECALLER" });
+    if (!telecaller) return res.status(404).json(fail("TELECALLER_NOT_FOUND", "Telecaller not found"));
+    await revokeAllSessions(telecaller._id);
+    await audit(req, "telecaller.delete", "user", req.params.id, { name: telecaller.name, email: telecaller.email }, null);
+    res.json(ok({ deleted: true }, "Telecaller deleted"));
+  } catch (e) {
+    res.status(500).json(fail("TELECALLER_DELETE_FAILED", e instanceof Error ? e.message : "Could not delete telecaller"));
+  }
+});
+
 // --- Live Orders (spec sections 36-38) --------------------------------------
 
 adminRouter.get("/orders/live", async (_req, res) => {
@@ -812,6 +1006,406 @@ adminRouter.get("/orders/:id/detail", async (req: AuthedRequest, res) => {
     );
   } catch (e) {
     res.status(500).json(fail("ORDER_DETAIL_UNAVAILABLE", e instanceof Error ? e.message : "Unable to load this order"));
+  }
+});
+
+// --- Admin phone / call-center orders ---------------------------------------
+// Ops takes a customer call, enters address + menu items, and either sends the
+// order to the restaurant (normal vendor flow) or marks it ready and assigns /
+// broadcasts to an available rider so the drop pin shows on partner maps.
+
+const ADMIN_PAYMENT_METHODS = ["COD", "UPI", "GPAY", "PHONEPE", "PAYTM", "CARD", "NETBANKING", "WALLET"];
+
+async function resolveOrCreatePhoneCustomer(input: {
+  customerId?: string;
+  name?: string;
+  phone?: string;
+}): Promise<{ customer: any; created: boolean }> {
+  if (input.customerId) {
+    const existing = await User.findOne({ _id: input.customerId, role: "CUSTOMER" });
+    if (!existing) throw Object.assign(new Error("Customer not found"), { code: "CUSTOMER_NOT_FOUND", status: 404 });
+    return { customer: existing, created: false };
+  }
+
+  const name = String(input.name ?? "").trim();
+  const phoneRaw = String(input.phone ?? "").trim();
+  if (name.length < 2) throw Object.assign(new Error("Enter the customer's name."), { code: "INVALID_NAME", status: 400 });
+  const normalized = normalizePhoneNumber(phoneRaw);
+  if (!normalized.valid) throw Object.assign(new Error("Enter a valid customer phone number."), { code: "INVALID_PHONE", status: 400 });
+
+  const byPhone = await User.findOne({ role: "CUSTOMER", phone: normalized.normalized });
+  if (byPhone) {
+    if (!byPhone.name || byPhone.name === "Customer") {
+      byPhone.name = name;
+      await byPhone.save();
+    }
+    return { customer: byPhone, created: false };
+  }
+
+  const email = `phone_${normalized.normalized.replace(/\D/g, "")}@phone.goocart.local`;
+  const customer = await User.create({
+    name,
+    email,
+    phone: normalized.normalized,
+    role: "CUSTOMER",
+    status: "ACTIVE",
+    passwordHash: await hashPassword(crypto.randomBytes(18).toString("hex")),
+    phoneVerifiedAt: null,
+  });
+  return { customer, created: true };
+}
+
+async function priceAdminMenuLines(restaurantId: string, requested: any[]) {
+  if (!Array.isArray(requested) || requested.length === 0) {
+    throw Object.assign(new Error("Add at least one menu item."), { code: "EMPTY_CART", status: 400 });
+  }
+  const lines = [];
+  for (const line of requested) {
+    const quantity = Math.floor(Number(line.quantity));
+    if (!Number.isInteger(quantity) || quantity < 1 || quantity > 50) {
+      throw Object.assign(new Error("Item quantity must be between 1 and 50."), { code: "INVALID_QUANTITY", status: 400 });
+    }
+    const item: any = await FoodItem.findById(line.foodItemId).lean().catch(() => null);
+    if (!item) throw Object.assign(new Error("A menu item no longer exists."), { code: "ITEM_NOT_FOUND", status: 400 });
+    if (String(item.restaurantId) !== String(restaurantId)) {
+      throw Object.assign(new Error("All items must come from the same restaurant."), { code: "MULTI_VENDOR_CART", status: 409 });
+    }
+    if (!item.available) {
+      throw Object.assign(new Error(`${item.name} is currently unavailable.`), { code: "ITEM_UNAVAILABLE", status: 409 });
+    }
+
+    let basePrice = item.price;
+    let variant = null;
+    if (line.variantId) {
+      const v = (item.variants ?? []).find((x: any) => x.key === line.variantId);
+      if (!v) throw Object.assign(new Error(`That option for ${item.name} is no longer available.`), { code: "VARIANT_NOT_FOUND", status: 409 });
+      basePrice = v.price;
+      variant = { key: v.key, name: v.name, price: v.price };
+    }
+
+    const addons = [];
+    for (const addonId of line.addonIds ?? []) {
+      const found = (item.addonGroups ?? []).flatMap((g: any) => g.options ?? []).find((o: any) => o.key === addonId);
+      if (!found) throw Object.assign(new Error(`An extra on ${item.name} is no longer available.`), { code: "ADDON_NOT_FOUND", status: 409 });
+      addons.push({ key: found.key, name: found.name, price: found.price });
+    }
+
+    const unitPrice = basePrice + addons.reduce((s: number, a: { price: number }) => s + a.price, 0);
+    lines.push({
+      foodItemId: item._id,
+      name: item.name,
+      imageUrl: item.imageUrl,
+      veg: item.veg,
+      quantity,
+      unitPrice,
+      lineTotal: Math.round(unitPrice * quantity),
+      variant,
+      addons,
+    });
+  }
+  return lines;
+}
+
+async function buildDeliveryAddress(body: any) {
+  const raw = body?.deliveryAddress ?? {};
+  const house = String(raw.house ?? raw.line1 ?? "").trim();
+  const street = String(raw.street ?? "").trim();
+  const area = String(raw.area ?? "").trim();
+  const city = String(raw.city ?? "Jangareddigudem").trim();
+  const landmark = String(raw.landmark ?? "").trim();
+  const pincode = String(raw.pincode ?? "").trim();
+  const label = String(raw.label ?? "Delivery").trim() || "Delivery";
+  const contactName = String(raw.contactName ?? "").trim();
+  const contactPhone = String(raw.contactPhone ?? "").trim();
+
+  const composed = [house, street, landmark, area, city, pincode].filter(Boolean).join(", ");
+  if (!composed) throw Object.assign(new Error("Enter a delivery address."), { code: "ADDRESS_REQUIRED", status: 400 });
+
+  let latitude = Number(raw.latitude);
+  let longitude = Number(raw.longitude);
+  let approximate = false;
+  if (!isValidCoordinate(latitude, longitude)) {
+    const resolved = await resolveVendorLocation(composed);
+    latitude = resolved.latitude;
+    longitude = resolved.longitude;
+    approximate = resolved.approximate;
+  }
+
+  return {
+    address: {
+      label,
+      house,
+      street,
+      landmark,
+      area,
+      city,
+      pincode,
+      latitude,
+      longitude,
+      contactName: contactName || undefined,
+      contactPhone: contactPhone || undefined,
+    },
+    approximate,
+  };
+}
+
+adminRouter.post("/orders/place", async (req: AuthedRequest, res) => {
+  try {
+    const body = req.body ?? {};
+    const fulfillmentMode = String(body.fulfillmentMode ?? "VENDOR").toUpperCase();
+    if (!["VENDOR", "RIDER"].includes(fulfillmentMode)) {
+      return res.status(400).json(fail("INVALID_FULFILLMENT", "Choose VENDOR or RIDER fulfillment."));
+    }
+
+    const paymentMethod = String(body.paymentMethod ?? "COD").toUpperCase();
+    if (!ADMIN_PAYMENT_METHODS.includes(paymentMethod)) {
+      return res.status(400).json(fail("INVALID_PAYMENT_METHOD", "Choose a valid payment method."));
+    }
+
+    const restaurant: any = await Restaurant.findById(body.restaurantId).lean().catch(() => null);
+    if (!restaurant) return res.status(404).json(fail("RESTAURANT_NOT_FOUND", "Restaurant not found"));
+    if (restaurant.status && restaurant.status !== "ACTIVE") {
+      return res.status(409).json(fail("RESTAURANT_UNAVAILABLE", `${restaurant.name} is not accepting orders right now.`));
+    }
+
+    const { customer, created: customerCreated } = await resolveOrCreatePhoneCustomer({
+      customerId: body.customerId ? String(body.customerId) : undefined,
+      name: body.customerName,
+      phone: body.customerPhone,
+    });
+
+    const { address: deliveryAddress, approximate } = await buildDeliveryAddress({
+      deliveryAddress: {
+        ...(body.deliveryAddress ?? {}),
+        contactName: body.deliveryAddress?.contactName || customer.name,
+        contactPhone: body.deliveryAddress?.contactPhone || customer.phone,
+      },
+    });
+
+    const lines = await priceAdminMenuLines(String(restaurant._id), body.items ?? []);
+    const pricingSettings = await getPricingSettings();
+    const bill = calculateBill(lines, null, Number(body.tip) || 0, pricingSettings);
+    const orderNumber = generateOrderNumber(await nextSequence("orderNumber"));
+    const now = new Date();
+    const noteLines = Array.isArray(body.instructions) ? body.instructions.map(String) : [];
+    if (body.notes) noteLines.push(String(body.notes));
+    noteLines.push(`PHONE ORDER by admin ${req.user!.name}`);
+
+    let initialStatus: OrderStatus = "PLACED";
+    const statusHistory: any[] = [{ status: "PLACED", actorId: req.user!._id, actorRole: req.user!.role, at: now }];
+    const events: any[] = [
+      {
+        event: "ORDER_PLACED",
+        eventType: "ORDER_CREATED",
+        oldStatus: null,
+        newStatus: "PLACED",
+        actorType: "admin",
+        actorId: req.user!._id,
+        at: now,
+        metadata: { source: "ADMIN_PHONE_ORDER", fulfillmentMode },
+      },
+    ];
+
+    let manualAcceptanceRequired = true;
+    let autoAccepted = false;
+    let predictedReadyAt: Date | null = null;
+    let dispatchAt: Date | null = null;
+
+    if (fulfillmentMode === "RIDER") {
+      // Call-center path: food is already arranged; jump straight to rider handoff.
+      initialStatus = "READY_FOR_PICKUP";
+      manualAcceptanceRequired = false;
+      autoAccepted = true;
+      for (const step of ["VENDOR_ACCEPTED", "PREPARING", "READY_FOR_PICKUP"] as OrderStatus[]) {
+        statusHistory.push({ status: step, actorId: req.user!._id, actorRole: req.user!.role, at: now });
+        events.push({
+          event: step === "READY_FOR_PICKUP" ? "READY_FOR_PICKUP" : step,
+          eventType: step,
+          oldStatus: statusHistory[statusHistory.length - 2]?.status ?? "PLACED",
+          newStatus: step,
+          actorType: "admin",
+          actorId: req.user!._id,
+          at: now,
+          metadata: { source: "ADMIN_PHONE_ORDER" },
+        });
+      }
+    } else {
+      // Mirror restaurant automation so phone orders behave like app orders.
+      const settings = await getAutomationSettings();
+      const rawMode = restaurant.autoAcceptanceMode as "MANUAL" | "AUTOMATIC" | "SMART_AUTOMATIC" | undefined;
+      const mode = (restaurant.manualOrderAcceptance === false && (!rawMode || rawMode === "MANUAL") ? "AUTOMATIC" : rawMode ?? "MANUAL") as
+        | "MANUAL"
+        | "AUTOMATIC"
+        | "SMART_AUTOMATIC";
+      const preparationMinutes = Number(restaurant.averagePreparationMinutes ?? settings.vendor.defaultAveragePreparationMinutes) || 25;
+      if (mode === "AUTOMATIC" || (mode === "SMART_AUTOMATIC" && settings.vendor.smartAutoAcceptEnabled && restaurant.isOpen && !restaurant.temporaryBusyMode)) {
+        initialStatus = "VENDOR_ACCEPTED";
+        manualAcceptanceRequired = false;
+        autoAccepted = true;
+        predictedReadyAt = new Date(now.getTime() + preparationMinutes * 60_000);
+        dispatchAt = new Date(predictedReadyAt.getTime() - Math.max(1, Math.min(10, Math.round(preparationMinutes / 3))) * 60_000);
+        statusHistory.push({ status: "VENDOR_ACCEPTED", actorId: null, actorRole: "system", at: now });
+        events.push({
+          event: "ORDER_AUTO_ACCEPTED",
+          eventType: "ORDER_ACCEPTED",
+          oldStatus: "PLACED",
+          newStatus: "VENDOR_ACCEPTED",
+          actorType: "system",
+          actorId: null,
+          at: now,
+          metadata: { mode, source: "ADMIN_PHONE_ORDER" },
+        });
+      } else {
+        events.push({ event: "VENDOR_NOTIFIED", actorType: "system", actorId: null, at: now });
+      }
+    }
+
+    const [order] = await Order.create([
+      {
+        orderNumber,
+        customerId: customer._id,
+        customerName: customer.name,
+        restaurantId: restaurant._id,
+        restaurantName: restaurant.name,
+        restaurantArea: restaurant.area,
+        restaurantLatitude: restaurant.latitude,
+        restaurantLongitude: restaurant.longitude,
+        status: initialStatus,
+        paymentMethod,
+        paymentStatus: paymentMethod === "COD" ? "NOT_APPLICABLE" : "PAID",
+        couponCode: null,
+        instructions: noteLines,
+        bill,
+        deliveryAddress,
+        deliveryOtp: generateOtp(),
+        pickupOtp: generateOtp(),
+        estimatedDeliveryMinutes: restaurant.deliveryTimeMax ?? 35,
+        predictedReadyAt,
+        dispatchAt,
+        items: lines,
+        manualAcceptanceRequired,
+        manualAcceptanceDeadlineAt: manualAcceptanceRequired ? new Date(now.getTime() + 5 * 60_000) : null,
+        autoAccepted,
+        statusHistory,
+        events,
+      },
+    ]);
+
+    await audit(req, "order.phone_place", "order", String(order._id), null, {
+      orderNumber,
+      fulfillmentMode,
+      customerId: String(customer._id),
+      customerCreated,
+      total: bill.total,
+      approximateAddress: approximate,
+    });
+
+    const dto = toOrderDTO(order.toObject(), req.user!);
+    emitOrderUpdate(order, fulfillmentMode === "RIDER" ? "order:update" : "order:new", {
+      order: dto,
+      eventType: fulfillmentMode === "RIDER" ? "READY_FOR_PICKUP" : "ORDER_CREATED",
+    });
+    emitToAdmin("order:phone_placed", { orderId: String(order._id), orderNumber, fulfillmentMode });
+
+    void notifyUser(
+      customer._id,
+      "Order placed",
+      `Your phone order ${orderNumber} has been placed by Goocart support.`,
+      { type: "ORDER_PLACED", orderId: String(order._id) },
+      "ORDER",
+    );
+
+    if (fulfillmentMode === "VENDOR") {
+      const owners = await User.find({
+        $or: [{ _id: restaurant.ownerUserId }, { vendorId: restaurant._id, role: { $in: ["VENDOR_OWNER", "VENDOR_MANAGER", "VENDOR_STAFF"] } }],
+        status: "ACTIVE",
+      }).lean();
+      void notifyUsers(
+        owners.map((o: any) => o._id),
+        manualAcceptanceRequired ? "New phone order — Accept required" : "New phone order",
+        `${orderNumber} • ₹${bill.total} • ${lines.length} items`,
+        { type: "ORDER_NEW", orderId: String(order._id), phoneOrder: true },
+        "VENDOR",
+      );
+    }
+
+    let assignment: { mode: string; partnerId?: string; partnerName?: string | null } = { mode: fulfillmentMode === "VENDOR" ? "VENDOR_QUEUE" : "SEARCHING" };
+
+    if (fulfillmentMode === "RIDER") {
+      const partnerId = body.partnerId ? String(body.partnerId) : "";
+      if (partnerId) {
+        const partner = await User.findOne({ _id: partnerId, role: "DELIVERY_PARTNER" });
+        if (partner) {
+          const result = await adminAssignPartner(String(order._id), partner, req.user!._id);
+          if (result.ok) {
+            assignment = { mode: "ASSIGNED", partnerId: String(partner._id), partnerName: partner.name };
+          } else {
+            await broadcastDeliveryOffer(order._id);
+            assignment = { mode: "BROADCAST_FALLBACK" };
+          }
+        } else {
+          // Order already saved — never fail the place call after create; search instead.
+          await broadcastDeliveryOffer(order._id);
+          assignment = { mode: "BROADCAST_FALLBACK" };
+        }
+      } else {
+        await broadcastDeliveryOffer(order._id);
+        assignment = { mode: "BROADCAST" };
+      }
+    }
+
+    const fresh: any = await Order.findById(order._id).lean();
+    res.json(
+      ok(
+        {
+          order: toOrderDTO(fresh ?? order.toObject(), req.user!),
+          customer: { id: String(customer._id), name: customer.name, phone: customer.phone ?? null, created: customerCreated },
+          assignment,
+          addressApproximate: approximate,
+        },
+        fulfillmentMode === "RIDER" ? "Phone order placed for rider dispatch" : "Phone order sent to vendor",
+      ),
+    );
+  } catch (e: any) {
+    if (e?.code && e?.status) return res.status(e.status).json(fail(e.code, e.message));
+    if (e?.code === 11000) return res.status(409).json(fail("CUSTOMER_EXISTS", "A customer with this phone or email already exists."));
+    res.status(500).json(fail("PHONE_ORDER_FAILED", e instanceof Error ? e.message : "Could not place phone order"));
+  }
+});
+
+adminRouter.post("/orders/:id/assign-partner", async (req: AuthedRequest, res) => {
+  try {
+    const partnerId = String(req.body?.partnerId ?? "");
+    if (!partnerId) return res.status(400).json(fail("PARTNER_REQUIRED", "Choose a delivery partner."));
+
+    const order: any = await Order.findById(req.params.id).lean();
+    if (!order) return res.status(404).json(fail("ORDER_NOT_FOUND", "Order not found"));
+    if (TERMINAL_STATUSES.includes(order.status)) return res.status(409).json(fail("ORDER_TERMINAL", "This order is already finished."));
+    if (order.partnerId) return res.status(409).json(fail("ORDER_ALREADY_ASSIGNED", "This order already has a delivery partner."));
+    if (order.status !== "READY_FOR_PICKUP") {
+      return res.status(409).json(fail("ORDER_NOT_READY", "Order must be ready for pickup before assigning a rider."));
+    }
+
+    const partner = await User.findOne({ _id: partnerId, role: "DELIVERY_PARTNER" });
+    if (!partner) return res.status(404).json(fail("PARTNER_NOT_FOUND", "Delivery partner not found"));
+
+    const result = await adminAssignPartner(String(order._id), partner, req.user!._id);
+    if (!result.ok) {
+      const messages: Record<string, string> = {
+        PARTNER_NOT_ELIGIBLE: "That partner is offline, busy, or not approved.",
+        PARTNER_HAS_ACTIVE_TASK: "That partner already has an active delivery.",
+        ORDER_ALREADY_ASSIGNED: "Another partner was assigned first.",
+        ORDER_NOT_READY: "Order is not ready for pickup.",
+        ORDER_NOT_FOUND: "Order not found",
+      };
+      return res.status(409).json(fail(result.code, messages[result.code] || "Could not assign partner"));
+    }
+
+    await audit(req, "order.assign_partner", "order", req.params.id, { partnerId: null }, { partnerId, partnerName: partner.name });
+    const fresh: any = await Order.findById(order._id).lean();
+    res.json(ok({ order: toOrderDTO(fresh, req.user!) }, "Delivery partner assigned"));
+  } catch (e) {
+    res.status(500).json(fail("ASSIGN_FAILED", e instanceof Error ? e.message : "Could not assign partner"));
   }
 });
 
@@ -1400,6 +1994,10 @@ adminRouter.get("/products", async (req, res) => {
   try {
     const filter: Record<string, unknown> = {};
     if (req.query.service) filter.service = String(req.query.service);
+    if (req.query.category !== undefined) {
+      // Empty string = uncategorized / miscellaneous products for that service.
+      filter.category = String(req.query.category);
+    }
     const products = await Product.find(filter).sort({ name: 1 }).lean();
     res.json(ok({ products: products.map(productDTO) }));
   } catch (e) {

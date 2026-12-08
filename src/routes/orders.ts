@@ -3,7 +3,7 @@ import { AuditLog, Coupon, FoodItem, Order, Restaurant, User, nextSequence } fro
 import { calculateBill, type CouponRule } from "../lib/pricing.js";
 import { getPricingSettings } from "../lib/pricingSettings.js";
 import { canTransition, generateOrderNumber, generateOtp, TERMINAL_STATUSES, type OrderStatus } from "../lib/orderState.js";
-import { canAdmin, canPartner, canVendor, hasVendorPermission, requireAuth, type AuthedRequest } from "../lib/auth.js";
+import { canAdmin, canPartner, canTelecaller, canVendor, hasVendorPermission, requireAuth, type AuthedRequest } from "../lib/auth.js";
 import { ok, fail } from "../lib/http.js";
 import { claimDelivery, broadcastDeliveryOffer, unassignPartner, clearOrderTimers } from "../lib/delivery.js";
 import { emitOrderUpdate, emitToPartner } from "../lib/realtime.js";
@@ -520,7 +520,7 @@ ordersRouter.post("/:id/cancel", requireAuth, async (req: AuthedRequest, res) =>
     const order: any = await Order.findById(req.params.id);
     if (!order) return res.status(404).json(fail("ORDER_NOT_FOUND", "Order not found"));
 
-    const group = canAdmin(user) ? "admin" : String(user._id) === String(order.customerId) ? "customer" : null;
+    const group = canAdmin(user) || canTelecaller(user) ? "admin" : String(user._id) === String(order.customerId) ? "customer" : null;
     if (!group) return res.status(403).json(fail("FORBIDDEN", "This order is outside your scope"));
 
     const to: OrderStatus = group === "admin" ? "CANCELLED_BY_ADMIN" : "CANCELLED_BY_CUSTOMER";

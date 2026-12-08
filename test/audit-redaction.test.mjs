@@ -22,7 +22,7 @@ test("admin audit logs redact sensitive account, bank, token and key fields", as
   const realFetch = globalThis.fetch;
   globalThis.fetch = (url, init) => {
     if (String(url).includes("nominatim.openstreetmap.org")) {
-      return Promise.resolve(new Response(JSON.stringify([{ lat: "17.4368", lon: "81.2668" }]), { status: 200 }));
+      return Promise.resolve(new Response(JSON.stringify([{ lat: "17.117622", lon: "81.296122" }]), { status: 200 }));
     }
     return realFetch(url, init);
   };

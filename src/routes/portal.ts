@@ -12,7 +12,7 @@ import {
   VendorOffer,
   nextSequence,
 } from "../models.js";
-import { canAdmin, canPartner, canVendor, requireAuth, type AuthedRequest } from "../lib/auth.js";
+import { canAdmin, canPartner, canTelecaller, canVendor, requireAuth, type AuthedRequest } from "../lib/auth.js";
 import { canTransition, type OrderStatus } from "../lib/orderState.js";
 import { ok, fail } from "../lib/http.js";
 import { getPricingSettings } from "../lib/pricingSettings.js";
@@ -111,7 +111,8 @@ function clampLimit(value: unknown, fallback: number, max = 100): number {
 }
 
 async function buildSnapshot(user: any, opts: SnapshotPageOpts = {}) {
-  const admin = canAdmin(user);
+  // Telecallers need the same live order feed as admins so the Orders page works.
+  const admin = canAdmin(user) || canTelecaller(user);
   const vendor = canVendor(user);
   const partner = canPartner(user);
   const owned = await ownedRestaurantIds(user);
@@ -216,7 +217,14 @@ async function buildSnapshot(user: any, opts: SnapshotPageOpts = {}) {
   if (partner) settingMap.partner_online = user.partnerOnline ? "true" : "false";
 
   return {
-    actor: { id: String(user._id), email: user.email, name: user.name, role: user.role, status: user.status },
+    actor: {
+      id: String(user._id),
+      email: user.email,
+      name: user.name,
+      role: user.role,
+      status: user.status,
+      mustChangePassword: Boolean(user.mustChangePassword),
+    },
     products: (products as any[]).map((p) => ({
       id: String(p._id),
       service: p.service,
@@ -429,7 +437,7 @@ portalRouter.post("/", requireAuth, async (req: AuthedRequest, res) => {
         if (!canAdmin(user)) return res.status(403).json(fail("FORBIDDEN", "Admin access required"));
         const role = String(body.role);
         const status = String(body.status);
-        const valid = ["CUSTOMER", "VENDOR_OWNER", "VENDOR_MANAGER", "DELIVERY_PARTNER", "SUPER_ADMIN", "OPERATIONS_ADMIN", "FINANCE_ADMIN", "SUPPORT_ADMIN", "MARKETING_ADMIN", "CITY_ADMIN"];
+        const valid = ["CUSTOMER", "VENDOR_OWNER", "VENDOR_MANAGER", "DELIVERY_PARTNER", "TELECALLER", "SUPER_ADMIN", "OPERATIONS_ADMIN", "FINANCE_ADMIN", "SUPPORT_ADMIN", "MARKETING_ADMIN", "CITY_ADMIN"];
         if (!valid.includes(role) || !["ACTIVE", "SUSPENDED"].includes(status)) {
           return res.status(400).json(fail("INVALID_USER_UPDATE", "Invalid role or status"));
         }
@@ -583,7 +591,7 @@ async function ownerGroupForFood(user: any, o: any): Promise<string | null> {
   if (String(user._id) === String(o.customerId)) return "customer";
   if (canVendor(user) && (await Restaurant.exists({ _id: o.restaurantId, ownerUserId: user._id }))) return "vendor";
   if (canPartner(user) && (!o.partnerId || String(o.partnerId) === String(user._id))) return "partner";
-  if (canAdmin(user)) return "admin";
+  if (canAdmin(user) || canTelecaller(user)) return "admin";
   return null;
 }
 
@@ -591,7 +599,7 @@ function ownerGroupForService(user: any, o: any): string | null {
   if (String(user._id) === String(o.customerId)) return "customer";
   if (canVendor(user) && String(o.vendorId) === String(user._id)) return "vendor";
   if (canPartner(user) && (!o.partnerId || String(o.partnerId) === String(user._id))) return "partner";
-  if (canAdmin(user)) return "admin";
+  if (canAdmin(user) || canTelecaller(user)) return "admin";
   return null;
 }
 

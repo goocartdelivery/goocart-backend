@@ -63,8 +63,8 @@ test("legacy portal cannot let a partner claim a food order they were not offere
     name: "Portal Claim Kitchen",
     area: "Test Area",
     isOpen: true,
-    latitude: 17.4368,
-    longitude: 81.2668,
+    latitude: 17.117622,
+    longitude: 81.296122,
   });
   const order = await Order.create({
     orderNumber: "GOO-FD-2099-900001",

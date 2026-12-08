@@ -275,6 +275,7 @@ export type ClaimResult =
   | { ok: false; code: "ORDER_NOT_FOUND" }
   | { ok: false; code: "OFFER_EXPIRED" }
   | { ok: false; code: "ORDER_ALREADY_ASSIGNED" }
+  | { ok: false; code: "ORDER_NOT_READY" }
   | { ok: false; code: "PARTNER_NOT_ELIGIBLE" }
   | { ok: false; code: "PARTNER_HAS_ACTIVE_TASK" };
 
@@ -359,6 +360,81 @@ export async function unassignPartner(orderId: unknown, reason: string): Promise
   emitOrderUpdate(order, "order:update", { orderId: String(order._id), status: order.status, reason });
   void notifyUser(order.customerId, "Finding a new delivery partner", "Your previous delivery partner became unavailable — we're reassigning your order.", { type: "PARTNER_REASSIGNING", orderId: String(order._id) }, "ORDER");
   void broadcastDeliveryOffer(order._id);
+}
+
+/**
+ * Admin call-center assign: pin a specific online partner to a READY_FOR_PICKUP
+ * order without waiting for the broadcast race. Used when ops takes a phone
+ * order and already knows which rider will deliver it.
+ */
+export async function adminAssignPartner(
+  orderId: string,
+  partner: { _id: unknown; name: string; status: string; partnerApprovalStatus?: string; partnerOnline?: boolean; partnerBusy?: boolean },
+  actorId: unknown,
+): Promise<ClaimResult> {
+  if (!isPartnerEligible(partner as any)) return { ok: false, code: "PARTNER_NOT_ELIGIBLE" };
+
+  const activeTask = await Order.exists({
+    partnerId: partner._id,
+    status: { $nin: ["DELIVERED", "CANCELLED_BY_ADMIN", "CANCELLED_BY_CUSTOMER", "VENDOR_REJECTED", "AUTO_CANCELLED"] },
+  });
+  if (activeTask) return { ok: false, code: "PARTNER_HAS_ACTIVE_TASK" };
+
+  const now = new Date();
+  clearOrderTimers(orderId);
+
+  const assigned = await Order.findOneAndUpdate(
+    {
+      _id: orderId,
+      partnerId: null,
+      status: "READY_FOR_PICKUP",
+    },
+    {
+      $set: {
+        partnerId: partner._id,
+        partnerName: partner.name,
+        status: "DELIVERY_PARTNER_ASSIGNED",
+        deliveryOfferStatus: "ASSIGNED",
+        partnerEtaToStoreMinutes: null,
+        deliveryPartnerAssignedAt: now,
+        autoCancelDeadlineAt: null,
+        deliveryOfferExpiresAt: null,
+      },
+      $push: {
+        statusHistory: { status: "DELIVERY_PARTNER_ASSIGNED", actorId, actorRole: "ADMIN", at: now },
+        events: {
+          event: "DELIVERY_PARTNER_ASSIGNED",
+          eventType: "PARTNER_ASSIGNED",
+          oldStatus: "READY_FOR_PICKUP",
+          newStatus: "DELIVERY_PARTNER_ASSIGNED",
+          actorType: "admin",
+          actorId,
+          at: now,
+          metadata: { source: "ADMIN_DIRECT_ASSIGN" },
+        },
+      },
+    },
+    { new: true },
+  );
+
+  if (!assigned) {
+    const current: any = await Order.findById(orderId).lean();
+    if (!current) return { ok: false, code: "ORDER_NOT_FOUND" };
+    if (current.partnerId) return { ok: false, code: "ORDER_ALREADY_ASSIGNED" };
+    return { ok: false, code: "ORDER_NOT_READY" };
+  }
+
+  for (const otherId of assigned.deliveryOfferedPartnerIds ?? []) {
+    if (String(otherId) === String(partner._id)) continue;
+    emitToPartner(otherId, "delivery:offer_closed", { orderId: String(assigned._id), reason: "ASSIGNED" });
+  }
+
+  await User.updateOne({ _id: partner._id }, { $set: { partnerBusy: true, partnerLastAssignedAt: now } });
+  emitOrderUpdate(assigned, "order:update", { orderId: String(assigned._id), status: assigned.status });
+  emitToPartner(partner._id, "delivery:assigned", { orderId: String(assigned._id) });
+  void notifyUser(assigned.customerId, "Driver assigned", `${partner.name} will deliver your order.`, { type: "PARTNER_ASSIGNED", orderId: String(assigned._id) }, "ORDER");
+  void notifyUser(partner._id, "New delivery assigned", `Admin assigned you order ${assigned.orderNumber}.`, { type: "ADMIN_ASSIGNED", orderId: String(assigned._id) }, "DELIVERY");
+  return { ok: true, order: assigned };
 }
 
 export async function restaurantEligiblePartnersCount(restaurantId: unknown): Promise<number> {

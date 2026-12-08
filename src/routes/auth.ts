@@ -64,6 +64,7 @@ const publicUser = (u: any) => ({
   name: u.name,
   role: u.role,
   status: u.status,
+  mustChangePassword: Boolean(u.mustChangePassword),
   // Only meaningful for Vendor App / Delivery Partner App logins; harmless
   // (and ignored) for a Customer App session.
   vendorId: u.vendorId ? String(u.vendorId) : null,
@@ -283,6 +284,7 @@ authRouter.post("/password/reset-confirm", passwordResetLimiter, async (req, res
     if (user.status !== "ACTIVE") return res.status(403).json(fail("ACCOUNT_DISABLED", "This account is not active"));
 
     user.passwordHash = await hashPassword(newPassword);
+    user.mustChangePassword = false;
     await user.save();
     // A stolen session should not survive its owner resetting the password.
     await revokeAllSessions(user._id);
@@ -292,6 +294,32 @@ authRouter.post("/password/reset-confirm", passwordResetLimiter, async (req, res
     res.json(ok({ user: publicUser(user), token }, "Password updated"));
   } catch (e) {
     res.status(500).json(fail("PASSWORD_RESET_FAILED", e instanceof Error ? e.message : "Could not reset your password"));
+  }
+});
+
+/** Authenticated password change — used for first-login temp password replacement. */
+authRouter.post("/password/change", requireAuth, async (req: AuthedRequest, res) => {
+  try {
+    const currentPassword = String(req.body?.currentPassword ?? "");
+    const newPassword = String(req.body?.newPassword ?? "");
+    if (newPassword.length < 8) return res.status(400).json(fail("WEAK_PASSWORD", "Password must be at least 8 characters"));
+    if (newPassword === currentPassword) return res.status(400).json(fail("SAME_PASSWORD", "Choose a new password that is different from the temporary one."));
+
+    const user: any = await User.findById(req.user!._id);
+    if (!user?.passwordHash) return res.status(400).json(fail("NO_PASSWORD", "This account has no password set."));
+    if (!(await verifyPassword(currentPassword, user.passwordHash))) {
+      return res.status(401).json(fail("INVALID_PASSWORD", "Current password is incorrect."));
+    }
+
+    user.passwordHash = await hashPassword(newPassword);
+    user.mustChangePassword = false;
+    await user.save();
+    await revokeAllSessions(user._id);
+    const token = await createSession(user._id, { ip: req.ip, userAgent: req.header("user-agent") });
+    setSessionCookie(res, token);
+    res.json(ok({ user: publicUser(user), token }, "Password updated"));
+  } catch (e) {
+    res.status(500).json(fail("PASSWORD_CHANGE_FAILED", e instanceof Error ? e.message : "Could not change password"));
   }
 });
 

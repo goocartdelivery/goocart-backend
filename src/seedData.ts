@@ -122,8 +122,8 @@ export const SEED_RESTAURANTS = [
     "vegOnly": false,
     "isOpen": true,
     "area": "Main Road, Jangareddigudem",
-    "latitude": 17.4368,
-    "longitude": 81.2668,
+    "latitude": 17.117622,
+    "longitude": 81.296122,
     "offers": [
       {
         "title": "50% OFF up to ₹120",
@@ -175,8 +175,8 @@ export const SEED_RESTAURANTS = [
     "vegOnly": false,
     "isOpen": true,
     "area": "Bus Stand Road, Jangareddigudem",
-    "latitude": 17.4342,
-    "longitude": 81.2701,
+    "latitude": 17.115022,
+    "longitude": 81.299422,
     "offers": [
       {
         "title": "₹100 OFF above ₹499",
@@ -219,8 +219,8 @@ export const SEED_RESTAURANTS = [
     "vegOnly": false,
     "isOpen": true,
     "area": "Market Street, Jangareddigudem",
-    "latitude": 17.439,
-    "longitude": 81.263,
+    "latitude": 17.119822,
+    "longitude": 81.292322,
     "offers": [],
     "categories": [
       {
@@ -253,8 +253,8 @@ export const SEED_RESTAURANTS = [
     "vegOnly": false,
     "isOpen": true,
     "area": "Ring Road, Jangareddigudem",
-    "latitude": 17.4321,
-    "longitude": 81.2588,
+    "latitude": 17.112922,
+    "longitude": 81.288122,
     "offers": [
       {
         "title": "20% OFF up to ₹80",
@@ -292,8 +292,8 @@ export const SEED_RESTAURANTS = [
     "vegOnly": true,
     "isOpen": true,
     "area": "Temple Street, Jangareddigudem",
-    "latitude": 17.4355,
-    "longitude": 81.2645,
+    "latitude": 17.116322,
+    "longitude": 81.293822,
     "offers": [
       {
         "title": "FREE DELIVERY",
@@ -326,8 +326,8 @@ export const SEED_RESTAURANTS = [
     "vegOnly": true,
     "isOpen": true,
     "area": "Station Road, Jangareddigudem",
-    "latitude": 17.4372,
-    "longitude": 81.2612,
+    "latitude": 17.118022,
+    "longitude": 81.290522,
     "offers": [],
     "categories": [
       {
@@ -355,8 +355,8 @@ export const SEED_RESTAURANTS = [
     "vegOnly": false,
     "isOpen": true,
     "area": "College Road, Jangareddigudem",
-    "latitude": 17.4302,
-    "longitude": 81.2661,
+    "latitude": 17.111022,
+    "longitude": 81.295422,
     "offers": [
       {
         "title": "Buy 1 Get 1",
@@ -389,8 +389,8 @@ export const SEED_RESTAURANTS = [
     "vegOnly": false,
     "isOpen": true,
     "area": "Market Street, Jangareddigudem",
-    "latitude": 17.4381,
-    "longitude": 81.2653,
+    "latitude": 17.118922,
+    "longitude": 81.294622,
     "offers": [],
     "categories": [
       {
@@ -418,8 +418,8 @@ export const SEED_RESTAURANTS = [
     "vegOnly": true,
     "isOpen": false,
     "area": "Old Bus Stand, Jangareddigudem",
-    "latitude": 17.4335,
-    "longitude": 81.267,
+    "latitude": 17.114322,
+    "longitude": 81.296322,
     "offers": [
       {
         "title": "10% OFF",
@@ -452,8 +452,8 @@ export const SEED_RESTAURANTS = [
     "vegOnly": true,
     "isOpen": true,
     "area": "Temple Street, Jangareddigudem",
-    "latitude": 17.436,
-    "longitude": 81.264,
+    "latitude": 17.116822,
+    "longitude": 81.293322,
     "offers": [],
     "categories": [
       {

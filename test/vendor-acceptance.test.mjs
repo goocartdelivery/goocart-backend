@@ -75,8 +75,8 @@ test("manual vs auto vendor acceptance, and per-user accept permission", async (
     name: "Manual Kitchen",
     area: "Test Area",
     isOpen: true,
-    latitude: 17.4362,
-    longitude: 81.2661,
+    latitude: 17.117022,
+    longitude: 81.295422,
     manualOrderAcceptance: true,
     categories: [{ key: "mains", name: "Mains", sortOrder: 1 }],
   });

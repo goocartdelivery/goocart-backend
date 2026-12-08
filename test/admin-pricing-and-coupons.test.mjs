@@ -52,8 +52,8 @@ test("admin controls platform pricing, restaurant offers, and coupons end to end
     name: "Pricing Kitchen",
     area: "Test Area",
     isOpen: true,
-    latitude: 17.4362,
-    longitude: 81.2661,
+    latitude: 17.117022,
+    longitude: 81.295422,
     manualOrderAcceptance: false,
     categories: [{ key: "mains", name: "Mains", sortOrder: 1 }],
   });
@@ -142,7 +142,7 @@ test("admin controls platform pricing, restaurant offers, and coupons end to end
 
   const otherRestaurant = await Restaurant.create({
     slug: "other-kitchen", name: "Other Kitchen", area: "Test Area", isOpen: true,
-    latitude: 17.4363, longitude: 81.2662, manualOrderAcceptance: false,
+    latitude: 17.117122, longitude: 81.295522, manualOrderAcceptance: false,
     categories: [{ key: "mains", name: "Mains", sortOrder: 1 }],
   });
   const otherRestaurantItem = await FoodItem.create({ slug: "other-meal", restaurantId: otherRestaurant._id, categoryKey: "mains", name: "Other Meal", price: 100, veg: true, available: true });
