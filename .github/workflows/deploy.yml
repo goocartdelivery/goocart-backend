@@ -10,7 +10,7 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-      - name: Deploy to EC2
+      - name: Deploy Docker image to EC2
         uses: appleboy/ssh-action@v1.2.2
         with:
           host: ${{ secrets.EC2_HOST }}
@@ -18,63 +18,85 @@ jobs:
           key: ${{ secrets.EC2_SSH_KEY }}
           command_timeout: 30m
           script: |
-            set -e
+            set -eu
 
-            echo "========================================="
-            echo "Starting Goocart API Deployment"
-            echo "========================================="
+            APP_DIR=/home/ubuntu/goocart-backend-deploy
+            ENV_FILE=/home/ubuntu/goocart-backend/docker.env
+            IMAGE=goocart-backend:${{ github.sha }}
+            CANDIDATE=goocart-backend-candidate
+            PREVIOUS=goocart-backend-previous
 
-            cd /var/www/gocart-api
-
-            echo "Pulling latest code..."
-            git pull --ff-only origin main
-
-            echo "Installing dependencies..."
-            npm ci
-
-            echo "Building project..."
-            npm run build
-
-            echo "Reloading PM2..."
-            pm2 reload ecosystem.config.cjs --update-env
-
-            echo "Saving PM2..."
-            pm2 save
-
-            echo "Waiting for application..."
-
-            SUCCESS=false
-
-            for i in {1..15}; do
-              echo "Attempt $i/15..."
-
-              if curl -fs http://127.0.0.1:3001/health > /dev/null; then
-                SUCCESS=true
-                break
-              fi
-
-              sleep 2
-            done
-
-            if [ "$SUCCESS" = false ]; then
-              echo "Health check failed"
-
-              echo ""
-              echo "========== PM2 STATUS =========="
-              pm2 status
-
-              echo ""
-              echo "========== PM2 LOGS =========="
-              pm2 logs gocart-api --lines 100 --nostream
-
+            echo "Checking deployment configuration..."
+            if [ ! -r "$ENV_FILE" ]; then
+              echo "Docker environment file is missing or unreadable: $ENV_FILE"
               exit 1
             fi
 
-            echo ""
-            echo "========== HEALTH =========="
-            curl http://127.0.0.1:3001/health
+            if [ ! -d "$APP_DIR/.git" ]; then
+              git clone --depth 1 --branch main https://github.com/goocartdelivery/goocart-backend.git "$APP_DIR"
+            else
+              git -C "$APP_DIR" fetch --depth 1 origin main
+              git -C "$APP_DIR" reset --hard origin/main
+            fi
 
-            echo ""
-            echo "========================================="
-            echo "Deployment Successful!"
-            echo "========================================="
+            echo "Building $IMAGE..."
+            sudo docker build --pull -t "$IMAGE" "$APP_DIR"
+
+            sudo docker rm -f "$CANDIDATE" >/dev/null 2>&1 || true
+            echo "Starting candidate on local port 3002..."
+            sudo docker run -d --name "$CANDIDATE" \
+              --env-file "$ENV_FILE" \
+              -p 127.0.0.1:3002:3001 \
+              "$IMAGE" >/dev/null
+
+            HEALTHY=false
+            for attempt in $(seq 1 20); do
+              if curl -fsS http://127.0.0.1:3002/health >/dev/null; then
+                HEALTHY=true
+                break
+              fi
+              sleep 2
+            done
+
+            if [ "$HEALTHY" != true ]; then
+              echo "Candidate health check failed; keeping the running container unchanged."
+              sudo docker rm -f "$CANDIDATE" >/dev/null 2>&1 || true
+              exit 1
+            fi
+
+            sudo docker rm -f "$PREVIOUS" >/dev/null 2>&1 || true
+            sudo docker stop goocart-backend >/dev/null
+            sudo docker rename goocart-backend "$PREVIOUS"
+            sudo docker rm -f "$CANDIDATE" >/dev/null
+
+            if ! sudo docker run -d --name goocart-backend \
+              --restart unless-stopped \
+              --env-file "$ENV_FILE" \
+              -p 3001:3001 \
+              "$IMAGE" >/dev/null; then
+              echo "Replacement container failed to start; restoring previous container."
+              sudo docker rm -f goocart-backend >/dev/null 2>&1 || true
+              sudo docker rename "$PREVIOUS" goocart-backend
+              sudo docker start goocart-backend >/dev/null
+              exit 1
+            fi
+
+            HEALTHY=false
+            for attempt in $(seq 1 20); do
+              if curl -fsS http://127.0.0.1:3001/health >/dev/null; then
+                HEALTHY=true
+                break
+              fi
+              sleep 2
+            done
+
+            if [ "$HEALTHY" != true ]; then
+              echo "Replacement health check failed; restoring previous container."
+              sudo docker rm -f goocart-backend >/dev/null 2>&1 || true
+              sudo docker rename "$PREVIOUS" goocart-backend
+              sudo docker start goocart-backend >/dev/null
+              exit 1
+            fi
+
+            sudo docker rm -f "$PREVIOUS" >/dev/null
+            echo "Deployment succeeded; backend health check passed."

@@ -31,9 +31,9 @@ API listens on `PORT` (default `3001`). Health check: `GET /health`.
 
 ## Production
 
-- Deploy via GitHub Actions (`.github/workflows/deploy.yml`) to EC2 at `/var/www/gocart-api`
-- PM2 process name: `gocart-api` (see `ecosystem.config.cjs`)
-- Point the host git remote at this repository (not the old monorepo)
+- Deploy via GitHub Actions (`.github/workflows/deploy.yml`) to the EC2 Docker container on port `3001`.
+- The workflow checks out this repository to `/home/ubuntu/goocart-backend-deploy` and reads production settings from `/home/ubuntu/goocart-backend/docker.env`.
+- The workflow starts and health-checks a candidate container on port `3002` before replacing the live container. It restores the previous container if the replacement fails its health check.
 
 Set `ALLOWED_ORIGINS` to your admin web origin(s) in production when browsers call the API directly. The admin app normally proxies through Next.js, so CORS is optional for admin.
 
