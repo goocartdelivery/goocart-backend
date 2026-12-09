@@ -6,7 +6,7 @@ import { canAdmin, canTelecaller, hashPassword, revokeAllSessions, type AuthedRe
 import { ok, fail } from "../lib/http.js";
 import { isBannerService, uploadBannerImage } from "../lib/s3.js";
 import { bannerDealLabel, parseBannerDeal } from "../lib/bannerOffers.js";
-import { toFoodItemDTO, toRestaurantDTO } from "./catalog.js";
+import { customerLocationFromQuery, toFoodItemDTO, toRestaurantDTO } from "./catalog.js";
 import { toOrderDTO } from "./orders.js";
 import { VENDOR_PERMISSIONS, TERMINAL_STATUSES, generateOrderNumber, generateOtp, type OrderStatus } from "../lib/orderState.js";
 import { isValidCoordinate } from "../lib/geo.js";
@@ -164,8 +164,9 @@ adminRouter.patch("/customers/:id/status", async (req: AuthedRequest, res) => {
 
 // --- Vendors (spec section 10) ----------------------------------------------
 
-adminRouter.get("/restaurants", async (_req, res) => {
+adminRouter.get("/restaurants", async (req, res) => {
   try {
+    const customerLocation = customerLocationFromQuery(req.query as Record<string, unknown>);
     const [restaurants, currentPricing] = await Promise.all([Restaurant.find().sort({ name: 1 }).lean(), getPricingSettings()]);
     const ownerIds = restaurants.map((r: any) => r.ownerUserId).filter(Boolean);
     const owners = ownerIds.length ? await User.find({ _id: { $in: ownerIds } }, { name: 1, email: 1, phone: 1, username: 1 }).lean() : [];
@@ -188,7 +189,7 @@ adminRouter.get("/restaurants", async (_req, res) => {
           const stat = statsById.get(String(r._id));
           const commissionPercent = r.commissionPercent ?? currentPricing.vendorCommissionPercent;
           return {
-            ...toRestaurantDTO(r),
+            ...toRestaurantDTO(r, customerLocation),
             address: r.address ?? "",
             businessType: r.businessType ?? null,
             commissionPercent: r.commissionPercent ?? null,
@@ -202,6 +203,7 @@ adminRouter.get("/restaurants", async (_req, res) => {
       }),
     );
   } catch (e) {
+    if (e instanceof Error && e.message === "INVALID_CUSTOMER_LOCATION") return res.status(400).json(fail("INVALID_LOCATION", "Provide valid customer latitude and longitude."));
     res.status(500).json(fail("RESTAURANTS_UNAVAILABLE", e instanceof Error ? e.message : "Unable to load restaurants"));
   }
 });
@@ -1975,7 +1977,9 @@ adminRouter.delete("/restaurants/:id/menu/:itemId", async (req: AuthedRequest, r
 const catalogServices = ["Grocery", "Vegetables", "Mart", "Medicine", "Meat"] as const;
 const catalogCategoryDTO = (c: any) => ({ id: String(c._id), service: c.service, key: c.key, label: c.label, imageUrl: c.imageUrl ?? null, sortOrder: c.sortOrder ?? 0 });
 
-adminRouter.get("/product-categories", async (req, res) => {
+// The admin portal calls these catalog-categories; keep product-categories
+// as an alias for older clients already using that route.
+adminRouter.get(["/product-categories", "/catalog-categories"], async (req, res) => {
   try {
     const service = String(req.query.service ?? "");
     const filter: Record<string, unknown> = {};
@@ -1987,7 +1991,7 @@ adminRouter.get("/product-categories", async (req, res) => {
   }
 });
 
-adminRouter.post("/product-categories", async (req: AuthedRequest, res) => {
+adminRouter.post(["/product-categories", "/catalog-categories"], async (req: AuthedRequest, res) => {
   try {
     const body = req.body ?? {};
     const service = String(body.service ?? "");
@@ -2006,7 +2010,7 @@ adminRouter.post("/product-categories", async (req: AuthedRequest, res) => {
   }
 });
 
-adminRouter.patch("/product-categories/:id", async (req: AuthedRequest, res) => {
+adminRouter.patch(["/product-categories/:id", "/catalog-categories/:id"], async (req: AuthedRequest, res) => {
   try {
     const category = await CatalogCategory.findById(req.params.id);
     if (!category) return res.status(404).json(fail("CATEGORY_NOT_FOUND", "Category not found."));
@@ -2028,7 +2032,7 @@ adminRouter.patch("/product-categories/:id", async (req: AuthedRequest, res) => 
   }
 });
 
-adminRouter.delete("/product-categories/:id", async (req: AuthedRequest, res) => {
+adminRouter.delete(["/product-categories/:id", "/catalog-categories/:id"], async (req: AuthedRequest, res) => {
   try {
     const category = await CatalogCategory.findByIdAndDelete(req.params.id);
     if (!category) return res.status(404).json(fail("CATEGORY_NOT_FOUND", "Category not found."));
