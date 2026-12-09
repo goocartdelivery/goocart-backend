@@ -1,5 +1,5 @@
 import { Router } from "express";
-import { AuditLog, Order, OrderRating, PricingRule, Product, Restaurant, ServiceConfig, ServiceOrder, SupportTicket, User, nextSequence } from "../models.js";
+import { AuditLog, CatalogCategory, Order, OrderRating, PricingRule, Product, Restaurant, ServiceConfig, ServiceOrder, SupportTicket, User, nextSequence } from "../models.js";
 import { requireAuth, type AuthedRequest } from "../lib/auth.js";
 import { ok, fail } from "../lib/http.js";
 import { haversineKm, isValidCoordinate } from "../lib/geo.js";
@@ -418,6 +418,31 @@ customerRouter.get("/services/:key/products", async (req, res) => {
     res.json(ok({ products: (products as any[]).map((p) => ({ id: String(p._id), service: p.service, vendorId: String(p.vendorId), vendorName: p.vendorName, name: p.name, description: p.description, imageUrl: p.imageUrl ?? null, price: p.price, mrp: p.mrp ?? null, unit: p.unit ?? null, category: p.category ?? "", prescriptionRequired: Boolean(p.prescriptionRequired ?? false), stock: p.stock, rating: p.rating, eta: p.eta })) }));
   } catch (e) {
     res.status(500).json(fail("PRODUCTS_UNAVAILABLE", e instanceof Error ? e.message : "Unable to load products"));
+  }
+});
+
+// Subcategory keys are derived from catalog records, not a client-side list.
+// Include out-of-stock products so a shelf remains visible while inventory is
+// replenished; the products endpoint continues to return in-stock items only.
+customerRouter.get("/services/:key/categories", async (req, res) => {
+  try {
+    const service = SERVICE_NAMES[String(req.params.key).toUpperCase()];
+    if (!["Grocery", "Vegetables", "Mart", "Medicine", "Meat"].includes(service)) {
+      return res.status(400).json(fail("INVALID_SERVICE", "This service does not have a product catalog."));
+    }
+    const [saved, productRows] = await Promise.all([CatalogCategory.find({ service }).sort({ sortOrder: 1, label: 1 }).lean(), Product.aggregate([
+      { $match: { service, category: { $type: "string", $ne: "" } } },
+      { $group: { _id: "$category", imageUrl: { $first: "$imageUrl" } } },
+      { $sort: { _id: 1 } },
+    ]).option({ maxTimeMS: 8000 })]);
+    const categories = new Map(saved.map((row: any) => [row.key, { key: row.key, label: row.label, imageUrl: row.imageUrl ?? null }]));
+    for (const row of productRows as any[]) {
+      if (categories.has(row._id)) continue;
+      categories.set(row._id, { key: row._id, label: String(row._id).replace(/([a-z0-9])([A-Z])/g, "$1 $2").replace(/[_-]+/g, " ").replace(/\b\w/g, (c: string) => c.toUpperCase()), imageUrl: row.imageUrl ?? null });
+    }
+    res.json(ok({ categories: [...categories.values()] }));
+  } catch (e) {
+    res.status(500).json(fail("CATEGORIES_UNAVAILABLE", e instanceof Error ? e.message : "Unable to load categories"));
   }
 });
 

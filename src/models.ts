@@ -1292,6 +1292,16 @@ const productSchema = new Schema(
 );
 productSchema.index({ service: 1, category: 1 });
 
+// Admin-managed product subcategories, including empty shelves and artwork.
+const catalogCategorySchema = new Schema({
+  service: { type: String, required: true, enum: ["Grocery", "Vegetables", "Mart", "Medicine", "Meat"], index: true },
+  key: { type: String, required: true, trim: true },
+  label: { type: String, required: true, trim: true },
+  imageUrl: { type: String, default: null },
+  sortOrder: { type: Number, default: 0 },
+}, opts);
+catalogCategorySchema.index({ service: 1, key: 1 }, { unique: true });
+
 // A home-screen promo carousel admin can manage directly — distinct from
 // Coupon, which is a functional discount code rather than a display banner.
 // `service` scopes banners to the matching customer home tab (Food, Grocery, …).
@@ -1518,6 +1528,7 @@ const recSettingsSchema = new Schema(
 );
 
 export const Product = model("Product", productSchema);
+export const CatalogCategory = model("CatalogCategory", catalogCategorySchema);
 export const Banner = model("Banner", bannerSchema);
 export const Reservation = model("Reservation", reservationSchema);
 export const ServiceOrder = model("ServiceOrder", serviceOrderSchema);

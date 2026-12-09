@@ -59,8 +59,9 @@ export function connectDb(): Promise<typeof mongoose> {
   // readyState 2 = connecting — reuse the in-flight promise.
   if (connecting) return connecting;
 
+  const uri = mongoUri();
   connecting = mongoose
-    .connect(mongoUri(), {
+    .connect(uri, {
       dbName: dbName(),
       // Prefer IPv4 — flaky dual-stack DNS often surfaces as ENOTFOUND /
       // intermittent PoolClearedError against Atlas shard hostnames.
@@ -73,8 +74,9 @@ export function connectDb(): Promise<typeof mongoose> {
       minPoolSize: 0,
       maxIdleTimeMS: 60_000,
       retryWrites: true,
-      // Let the driver refresh SRV records when Atlas topology changes.
-      srvMaxHosts: 0,
+      // This option only applies to Atlas SRV URIs; omit it for local MongoDB
+      // and mongodb-memory-server connections used during local verification.
+      ...(uri.startsWith("mongodb+srv://") ? { srvMaxHosts: 0 } : {}),
     })
     .then((m) => m)
     .catch((err) => {

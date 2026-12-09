@@ -1,7 +1,7 @@
 import { Router } from "express";
 import multer from "multer";
 import crypto from "node:crypto";
-import { AuditLog, Banner, Coupon, FoodItem, Order, PricingRule, Product, Restaurant, ServiceOrder, Session, SupportTicket, User, nextSequence } from "../models.js";
+import { AuditLog, Banner, CatalogCategory, Coupon, FoodItem, Order, PricingRule, Product, Restaurant, ServiceOrder, Session, SupportTicket, User, nextSequence } from "../models.js";
 import { canAdmin, canTelecaller, hashPassword, revokeAllSessions, type AuthedRequest } from "../lib/auth.js";
 import { ok, fail } from "../lib/http.js";
 import { isBannerService, uploadBannerImage } from "../lib/s3.js";
@@ -1971,6 +1971,74 @@ adminRouter.delete("/restaurants/:id/menu/:itemId", async (req: AuthedRequest, r
 // shapes. The portal's own /api/goocart previously could only adjust stock
 // on products a seed script created; admin can now create/edit/delete them
 // directly like any other catalog entry.
+
+const catalogServices = ["Grocery", "Vegetables", "Mart", "Medicine", "Meat"] as const;
+const catalogCategoryDTO = (c: any) => ({ id: String(c._id), service: c.service, key: c.key, label: c.label, imageUrl: c.imageUrl ?? null, sortOrder: c.sortOrder ?? 0 });
+
+adminRouter.get("/product-categories", async (req, res) => {
+  try {
+    const service = String(req.query.service ?? "");
+    const filter: Record<string, unknown> = {};
+    if (service) filter.service = service;
+    const rows = await CatalogCategory.find(filter).sort({ service: 1, sortOrder: 1, label: 1 }).lean();
+    res.json(ok({ categories: rows.map(catalogCategoryDTO) }));
+  } catch (e) {
+    res.status(500).json(fail("CATEGORIES_UNAVAILABLE", e instanceof Error ? e.message : "Unable to load categories"));
+  }
+});
+
+adminRouter.post("/product-categories", async (req: AuthedRequest, res) => {
+  try {
+    const body = req.body ?? {};
+    const service = String(body.service ?? "");
+    const label = String(body.label ?? "").trim();
+    const key = String(body.key ?? label.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "")).trim();
+    const imageUrl = body.imageUrl ? String(body.imageUrl) : null;
+    if (!(catalogServices as readonly string[]).includes(service)) return res.status(400).json(fail("INVALID_SERVICE", "Choose a valid catalog service."));
+    if (label.length < 2 || !key) return res.status(400).json(fail("INVALID_CATEGORY", "Enter a category name."));
+    if (imageUrl && imageUrl.length > 1_500_000) return res.status(400).json(fail("IMAGE_TOO_LARGE", "Choose a smaller category image."));
+    const category = await CatalogCategory.create({ service, key, label, imageUrl, sortOrder: Number(body.sortOrder) || 0 });
+    await audit(req, "product_category.create", "product_category", String(category._id), null, catalogCategoryDTO(category));
+    res.json(ok({ category: catalogCategoryDTO(category) }, "Category created"));
+  } catch (e) {
+    if ((e as any)?.code === 11000) return res.status(409).json(fail("CATEGORY_EXISTS", "That category already exists for this service."));
+    res.status(500).json(fail("CATEGORY_CREATE_FAILED", e instanceof Error ? e.message : "Could not create category"));
+  }
+});
+
+adminRouter.patch("/product-categories/:id", async (req: AuthedRequest, res) => {
+  try {
+    const category = await CatalogCategory.findById(req.params.id);
+    if (!category) return res.status(404).json(fail("CATEGORY_NOT_FOUND", "Category not found."));
+    const before = category.toObject();
+    const body = req.body ?? {};
+    if (body.label !== undefined) category.label = String(body.label).trim();
+    if (body.key !== undefined) category.key = String(body.key).trim();
+    if (body.imageUrl !== undefined) category.imageUrl = body.imageUrl ? String(body.imageUrl) : null;
+    if (body.sortOrder !== undefined) category.sortOrder = Number(body.sortOrder) || 0;
+    if (category.label.length < 2 || !category.key) return res.status(400).json(fail("INVALID_CATEGORY", "Enter a category name."));
+    if (category.imageUrl && category.imageUrl.length > 1_500_000) return res.status(400).json(fail("IMAGE_TOO_LARGE", "Choose a smaller category image."));
+    await category.save();
+    if (before.key !== category.key) await Product.updateMany({ service: category.service, category: before.key }, { $set: { category: category.key } });
+    await audit(req, "product_category.edit", "product_category", req.params.id, before, category.toObject());
+    res.json(ok({ category: catalogCategoryDTO(category) }, "Category updated"));
+  } catch (e) {
+    if ((e as any)?.code === 11000) return res.status(409).json(fail("CATEGORY_EXISTS", "That category already exists for this service."));
+    res.status(500).json(fail("CATEGORY_UPDATE_FAILED", e instanceof Error ? e.message : "Could not update category"));
+  }
+});
+
+adminRouter.delete("/product-categories/:id", async (req: AuthedRequest, res) => {
+  try {
+    const category = await CatalogCategory.findByIdAndDelete(req.params.id);
+    if (!category) return res.status(404).json(fail("CATEGORY_NOT_FOUND", "Category not found."));
+    await Product.updateMany({ service: category.service, category: category.key }, { $set: { category: "" } });
+    await audit(req, "product_category.delete", "product_category", req.params.id, catalogCategoryDTO(category), null);
+    res.json(ok({ deleted: true }, "Category deleted"));
+  } catch (e) {
+    res.status(500).json(fail("CATEGORY_DELETE_FAILED", e instanceof Error ? e.message : "Could not delete category"));
+  }
+});
 
 const productDTO = (p: any) => ({
   id: String(p._id),
