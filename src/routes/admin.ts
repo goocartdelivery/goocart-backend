@@ -1,7 +1,7 @@
 import { Router } from "express";
 import multer from "multer";
 import crypto from "node:crypto";
-import { AuditLog, Banner, CatalogCategory, Coupon, FoodItem, Order, PricingRule, Product, Restaurant, ServiceOrder, Session, SupportTicket, User, nextSequence } from "../models.js";
+import { AuditLog, Banner, CatalogCategory, CatalogServiceCategory, Coupon, FoodItem, Order, PricingRule, Product, Restaurant, ServiceOrder, Session, SupportTicket, User, nextSequence } from "../models.js";
 import { canAdmin, canTelecaller, hashPassword, revokeAllSessions, type AuthedRequest } from "../lib/auth.js";
 import { ok, fail } from "../lib/http.js";
 import { isBannerService, uploadBannerImage } from "../lib/s3.js";
@@ -1976,10 +1976,75 @@ adminRouter.delete("/restaurants/:id/menu/:itemId", async (req: AuthedRequest, r
 
 const catalogServices = ["Grocery", "Vegetables", "Mart", "Medicine", "Meat"] as const;
 const catalogCategoryDTO = (c: any) => ({ id: String(c._id), service: c.service, key: c.key, label: c.label, imageUrl: c.imageUrl ?? null, sortOrder: c.sortOrder ?? 0 });
+const catalogServiceCategoryDTO = (c: any) => ({ id: String(c._id), key: c.key, label: c.label, imageUrl: c.imageUrl ?? null, sortOrder: c.sortOrder ?? 0 });
 
-// The admin portal calls these catalog-categories; keep product-categories
-// as an alias for older clients already using that route.
-adminRouter.get(["/product-categories", "/catalog-categories"], async (req, res) => {
+// Top-level catalog shelves are separate from the product subcategories
+// managed below under /product-categories.
+adminRouter.get("/catalog-categories", async (_req, res) => {
+  try {
+    const rows = await CatalogServiceCategory.find().sort({ sortOrder: 1, label: 1 }).lean();
+    res.json(ok({ categories: rows.map(catalogServiceCategoryDTO) }));
+  } catch (e) {
+    res.status(500).json(fail("CATALOG_CATEGORIES_UNAVAILABLE", e instanceof Error ? e.message : "Unable to load catalog categories"));
+  }
+});
+
+adminRouter.post("/catalog-categories", async (req: AuthedRequest, res) => {
+  try {
+    const body = req.body ?? {};
+    const label = String(body.label ?? body.name ?? "").trim();
+    const key = String(body.key ?? label.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "")).trim().toLowerCase();
+    const imageUrl = body.imageUrl ? String(body.imageUrl) : null;
+    if (label.length < 2 || !key) return res.status(400).json(fail("INVALID_CATEGORY", "Enter a category name and key."));
+    if (key.length > 100 || !/^[a-z0-9][a-z0-9_-]*$/.test(key)) return res.status(400).json(fail("INVALID_CATEGORY_KEY", "Use letters, numbers, hyphens or underscores for the category key."));
+    if (imageUrl && imageUrl.length > 1_500_000) return res.status(400).json(fail("IMAGE_TOO_LARGE", "Choose a smaller category image."));
+    const category = await CatalogServiceCategory.create({ key, label, imageUrl, sortOrder: Number(body.sortOrder) || 0 });
+    await audit(req, "catalog_category.create", "catalog_service_category", String(category._id), null, catalogServiceCategoryDTO(category));
+    res.status(201).json(ok({ category: catalogServiceCategoryDTO(category) }, "Catalog category created"));
+  } catch (e) {
+    if ((e as any)?.code === 11000) return res.status(409).json(fail("CATEGORY_EXISTS", "That catalog category key already exists."));
+    res.status(500).json(fail("CATALOG_CATEGORY_CREATE_FAILED", e instanceof Error ? e.message : "Could not create catalog category"));
+  }
+});
+
+adminRouter.patch("/catalog-categories/:id", async (req: AuthedRequest, res) => {
+  try {
+    const category = await CatalogServiceCategory.findById(req.params.id);
+    if (!category) return res.status(404).json(fail("CATEGORY_NOT_FOUND", "Catalog category not found."));
+    const before = category.toObject();
+    const body = req.body ?? {};
+    if (body.label !== undefined || body.name !== undefined) category.label = String(body.label ?? body.name).trim();
+    if (body.key !== undefined) category.key = String(body.key).trim().toLowerCase();
+    if (body.imageUrl !== undefined) category.imageUrl = body.imageUrl ? String(body.imageUrl) : null;
+    if (body.sortOrder !== undefined) category.sortOrder = Number(body.sortOrder) || 0;
+    if (category.label.length < 2 || !/^[a-z0-9][a-z0-9_-]{0,99}$/.test(category.key)) return res.status(400).json(fail("INVALID_CATEGORY", "Enter a valid category name and key."));
+    if (category.imageUrl && category.imageUrl.length > 1_500_000) return res.status(400).json(fail("IMAGE_TOO_LARGE", "Choose a smaller category image."));
+    await category.save();
+    await audit(req, "catalog_category.edit", "catalog_service_category", req.params.id, before, category.toObject());
+    res.json(ok({ category: catalogServiceCategoryDTO(category) }, "Catalog category updated"));
+  } catch (e) {
+    if ((e as any)?.code === 11000) return res.status(409).json(fail("CATEGORY_EXISTS", "That catalog category key already exists."));
+    res.status(500).json(fail("CATALOG_CATEGORY_UPDATE_FAILED", e instanceof Error ? e.message : "Could not update catalog category"));
+  }
+});
+
+adminRouter.delete("/catalog-categories/:id", async (req: AuthedRequest, res) => {
+  try {
+    const category = await CatalogServiceCategory.findById(req.params.id);
+    if (!category) return res.status(404).json(fail("CATEGORY_NOT_FOUND", "Catalog category not found."));
+    const serviceNames = [category.key, category.label];
+    if (await Product.exists({ service: { $in: serviceNames } }) || await CatalogCategory.exists({ service: { $in: serviceNames } })) {
+      return res.status(409).json(fail("CATEGORY_IN_USE", "Remove or move this category's products and subcategories before deleting it."));
+    }
+    await category.deleteOne();
+    await audit(req, "catalog_category.delete", "catalog_service_category", req.params.id, catalogServiceCategoryDTO(category), null);
+    res.json(ok({ deleted: true }, "Catalog category deleted"));
+  } catch (e) {
+    res.status(500).json(fail("CATALOG_CATEGORY_DELETE_FAILED", e instanceof Error ? e.message : "Could not delete catalog category"));
+  }
+});
+
+adminRouter.get("/product-categories", async (req, res) => {
   try {
     const service = String(req.query.service ?? "");
     const filter: Record<string, unknown> = {};
@@ -1991,7 +2056,7 @@ adminRouter.get(["/product-categories", "/catalog-categories"], async (req, res)
   }
 });
 
-adminRouter.post(["/product-categories", "/catalog-categories"], async (req: AuthedRequest, res) => {
+adminRouter.post("/product-categories", async (req: AuthedRequest, res) => {
   try {
     const body = req.body ?? {};
     const service = String(body.service ?? "");
@@ -2010,7 +2075,7 @@ adminRouter.post(["/product-categories", "/catalog-categories"], async (req: Aut
   }
 });
 
-adminRouter.patch(["/product-categories/:id", "/catalog-categories/:id"], async (req: AuthedRequest, res) => {
+adminRouter.patch("/product-categories/:id", async (req: AuthedRequest, res) => {
   try {
     const category = await CatalogCategory.findById(req.params.id);
     if (!category) return res.status(404).json(fail("CATEGORY_NOT_FOUND", "Category not found."));
@@ -2032,7 +2097,7 @@ adminRouter.patch(["/product-categories/:id", "/catalog-categories/:id"], async 
   }
 });
 
-adminRouter.delete(["/product-categories/:id", "/catalog-categories/:id"], async (req: AuthedRequest, res) => {
+adminRouter.delete("/product-categories/:id", async (req: AuthedRequest, res) => {
   try {
     const category = await CatalogCategory.findByIdAndDelete(req.params.id);
     if (!category) return res.status(404).json(fail("CATEGORY_NOT_FOUND", "Category not found."));

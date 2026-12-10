@@ -1302,6 +1302,16 @@ const catalogCategorySchema = new Schema({
 }, opts);
 catalogCategorySchema.index({ service: 1, key: 1 }, { unique: true });
 
+// Top-level shelves shown in the admin catalog. These are separate from
+// CatalogCategory above, which stores a subcategory within one service.
+const catalogServiceCategorySchema = new Schema({
+  key: { type: String, required: true, trim: true },
+  label: { type: String, required: true, trim: true },
+  imageUrl: { type: String, default: null },
+  sortOrder: { type: Number, default: 0 },
+}, opts);
+catalogServiceCategorySchema.index({ key: 1 }, { unique: true });
+
 // A home-screen promo carousel admin can manage directly — distinct from
 // Coupon, which is a functional discount code rather than a display banner.
 // `service` scopes banners to the matching customer home tab (Food, Grocery, …).
@@ -1529,6 +1539,7 @@ const recSettingsSchema = new Schema(
 
 export const Product = model("Product", productSchema);
 export const CatalogCategory = model("CatalogCategory", catalogCategorySchema);
+export const CatalogServiceCategory = model("CatalogServiceCategory", catalogServiceCategorySchema);
 export const Banner = model("Banner", bannerSchema);
 export const Reservation = model("Reservation", reservationSchema);
 export const ServiceOrder = model("ServiceOrder", serviceOrderSchema);
