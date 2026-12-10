@@ -34,7 +34,7 @@ API listens on `PORT` (default `3001`). Health check: `GET /health`.
 - Deploy via GitHub Actions (`.github/workflows/deploy.yml`) to EC2. The workflow health-checks a candidate Docker container before replacing the live one and restores the previous container if the replacement fails.
 - EC2 checkout: `/home/ubuntu/goocart-backend-deploy`; production env file: `/home/ubuntu/goocart-backend-deploy/.env`.
 - GitHub Actions requires the `EC2_SSH_KEY` secret. `EC2_HOST` and `EC2_USER` are optional; defaults are `15.252.219.214` and `ubuntu`.
-- The backend container binds to `127.0.0.1:3001`; Nginx should terminate HTTPS for `api.yetrixtechnologies.com` and proxy to that local port.
+- The backend container binds to `127.0.0.1:3001`; Nginx should terminate HTTPS for `api.goocartindia.com` and proxy to that local port.
 
 Set `ALLOWED_ORIGINS` to your admin web origin(s) in production when browsers call the API directly. The admin app normally proxies through Next.js, so CORS is optional for admin.
 
