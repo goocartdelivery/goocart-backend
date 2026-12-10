@@ -1,5 +1,5 @@
 import { Router } from "express";
-import { AuditLog, CatalogCategory, Order, OrderRating, PricingRule, Product, Restaurant, ServiceConfig, ServiceOrder, SupportTicket, User, nextSequence } from "../models.js";
+import { AuditLog, CatalogCategory, CatalogServiceCategory, Order, OrderRating, PricingRule, Product, Restaurant, ServiceConfig, ServiceOrder, Setting, SupportTicket, User, nextSequence } from "../models.js";
 import { requireAuth, type AuthedRequest } from "../lib/auth.js";
 import { ok, fail } from "../lib/http.js";
 import { haversineKm, isValidCoordinate } from "../lib/geo.js";
@@ -279,6 +279,9 @@ const serviceOrderDTO = (o: any, partnerMap?: Map<string, any>) => {
           vehicleType: partnerExtra?.vehicleType ?? null,
           vehicleNumber: partnerExtra?.vehicleNumber ?? null,
           partnerRating: partnerExtra?.partnerRating ?? null,
+          latitude: isValidCoordinate(partnerExtra?.currentLatitude, partnerExtra?.currentLongitude) ? partnerExtra.currentLatitude : null,
+          longitude: isValidCoordinate(partnerExtra?.currentLatitude, partnerExtra?.currentLongitude) ? partnerExtra.currentLongitude : null,
+          locationUpdatedAt: partnerExtra?.locationUpdatedAt ?? null,
         }
       : null,
     createdAt: o.createdAt, updatedAt: o.updatedAt,
@@ -289,11 +292,63 @@ customerRouter.get("/services", async (_req, res) => {
   try {
     const [configs, pricing] = await Promise.all([ServiceConfig.find().lean(), PricingRule.find().lean()]);
     res.json(ok({
-      services: Object.entries(SERVICE_NAMES).map(([key, name]) => ({ key, name, enabled: (configs as any[]).find((row) => row._id === name)?.enabled !== false })),
+      services: [
+        { key: "FOOD", name: "Food", enabled: (configs as any[]).find((row) => row._id === "Food")?.enabled !== false },
+        ...Object.entries(SERVICE_NAMES).map(([key, name]) => ({ key, name, enabled: (configs as any[]).find((row) => row._id === name)?.enabled !== false })),
+      ],
       pricing: (pricing as any[]).map((row) => ({ service: row._id, baseFare: row.baseFare, perKm: row.perKm, platformFee: row.platformFee, partnerPayoutPercent: row.partnerPayoutPercent ?? 80 })),
     }));
   } catch (e) {
     res.status(500).json(fail("SERVICES_UNAVAILABLE", e instanceof Error ? e.message : "Unable to load services"));
+  }
+});
+
+// Admin-controlled top-level shelves, including their customer display order.
+// This is public read-only data; only the admin routes can change it.
+customerRouter.get("/catalog-categories", async (_req, res) => {
+  try {
+    const [rows, configs] = await Promise.all([
+      CatalogServiceCategory.find().sort({ sortOrder: 1, label: 1 }).lean(),
+      ServiceConfig.find().lean(),
+    ]);
+    const serviceTypes: Record<string, { type: string; name: string }> = {
+      food: { type: "FOOD", name: "Food" },
+      grocery: { type: "GROCERY", name: "Grocery" },
+      vegetables: { type: "VEGETABLES", name: "Vegetables" },
+      mart: { type: "MART", name: "Mart" },
+      medicine: { type: "MEDICINE", name: "Medicine" },
+      meat: { type: "MEAT", name: "Meat" },
+    };
+    const normalize = (value: unknown) => String(value ?? "").toLowerCase().replace(/[\s_-]+/g, "");
+    const configuredCatalogServices = [
+      { key: "food", label: "Food", sortOrder: 1 },
+      ...Object.entries(SERVICE_NAMES)
+        .filter(([key]) => ["GROCERY", "VEGETABLES", "MART", "MEDICINE", "MEAT"].includes(key))
+        .map(([key, label], index) => ({ key, label, sortOrder: index + 2 })),
+    ];
+    const sourceRows: any[] = [...(rows as any[])];
+    const presentTypes = new Set(sourceRows.map((row) => (serviceTypes[normalize(row.key)] ?? serviceTypes[normalize(row.label)])?.type).filter(Boolean));
+    let nextDefaultPosition = Math.max(0, ...sourceRows.map((row) => Number(row.sortOrder) || 0)) + 1;
+    for (const row of configuredCatalogServices) {
+      const type = serviceTypes[normalize(row.key)]?.type;
+      if (!type || presentTypes.has(type)) continue;
+      sourceRows.push({ ...row, sortOrder: nextDefaultPosition++ });
+      presentTypes.add(type);
+    }
+    const categories = sourceRows.flatMap((row, index) => {
+      const service = serviceTypes[normalize(row.key)] ?? serviceTypes[normalize(row.label)];
+      if (!service) return [];
+      return [{
+        serviceType: service.type,
+        label: row.label,
+        imageUrl: row.imageUrl ?? null,
+        sortOrder: row.sortOrder ?? index + 1,
+        enabled: (configs as any[]).find((config) => config._id === service.name)?.enabled !== false,
+      }];
+    });
+    res.json(ok({ categories }));
+  } catch (e) {
+    res.status(500).json(fail("CATALOG_CATEGORIES_UNAVAILABLE", e instanceof Error ? e.message : "Unable to load catalog categories"));
   }
 });
 
@@ -426,8 +481,14 @@ customerRouter.get("/services/:key/products", async (req, res) => {
 // replenished; the products endpoint continues to return in-stock items only.
 customerRouter.get("/services/:key/categories", async (req, res) => {
   try {
-    const service = SERVICE_NAMES[String(req.params.key).toUpperCase()];
-    if (!["Grocery", "Vegetables", "Mart", "Medicine", "Meat"].includes(service)) {
+    const key = String(req.params.key).toUpperCase();
+    const service = key === "FOOD" ? "Food" : SERVICE_NAMES[key];
+    if (service === "Food") {
+      const [saved, config] = await Promise.all([CatalogCategory.find({ service }).sort({ sortOrder: 1, label: 1 }).lean(), ServiceConfig.findById(service).lean()]);
+      if ((config as any)?.enabled === false) return res.status(409).json(fail("SERVICE_UNAVAILABLE", "Food is temporarily unavailable."));
+      return res.json(ok({ categories: (saved as any[]).map((row) => ({ key: row.key, label: row.label, imageUrl: row.imageUrl ?? null })) }));
+    }
+    if (!service || !["Grocery", "Vegetables", "Mart", "Medicine", "Meat"].includes(service)) {
       return res.status(400).json(fail("INVALID_SERVICE", "This service does not have a product catalog."));
     }
     const [saved, productRows] = await Promise.all([CatalogCategory.find({ service }).sort({ sortOrder: 1, label: 1 }).lean(), Product.aggregate([
@@ -451,12 +512,22 @@ customerRouter.get("/service-orders", requireAuth, async (req: AuthedRequest, re
     const orders: any[] = await ServiceOrder.find({ customerId: req.user!._id }).sort({ createdAt: -1 }).limit(200).lean();
     const partnerIds = [...new Set(orders.map((o) => o.partnerId).filter(Boolean).map(String))];
     const partners = partnerIds.length
-      ? await User.find({ _id: { $in: partnerIds } }, { photoUrl: 1, vehicleType: 1, vehicleNumber: 1, partnerRating: 1 }).lean()
+      ? await User.find({ _id: { $in: partnerIds } }, { photoUrl: 1, vehicleType: 1, vehicleNumber: 1, partnerRating: 1, currentLatitude: 1, currentLongitude: 1, locationUpdatedAt: 1 }).lean()
       : [];
     const partnerMap = new Map(partners.map((p: any) => [String(p._id), p]));
     res.json(ok({ orders: orders.map((o) => serviceOrderDTO(o, partnerMap)) }));
   } catch (e) {
     res.status(500).json(fail("SERVICE_ORDERS_UNAVAILABLE", e instanceof Error ? e.message : "Unable to load your activity"));
+  }
+});
+
+// The configured Goocart store origin is never inferred from a customer's device.
+customerRouter.get("/store-location", async (_req, res) => {
+  try {
+    const row: any = await Setting.findById("store_location").lean();
+    res.json(ok({ location: row?.value ?? null }));
+  } catch (e) {
+    res.status(500).json(fail("STORE_LOCATION_UNAVAILABLE", e instanceof Error ? e.message : "Unable to load the store location"));
   }
 });
 
@@ -509,6 +580,11 @@ customerRouter.post("/service-orders", requireAuth, async (req: AuthedRequest, r
     // vendor — preserving the existing per-service and single-vendor rules.
     const STORE_SERVICES = new Set(["Grocery", "Vegetables", "Mart", "Medicine", "Meat"]);
     const isStoreOrder = STORE_SERVICES.has(service);
+    const storeLocationRow: any = isStoreOrder ? await Setting.findById("store_location").lean() : null;
+    const storeLocation = storeLocationRow?.value;
+    if (isStoreOrder && !isValidCoordinate(storeLocation?.latitude, storeLocation?.longitude)) {
+      return res.status(409).json(fail("STORE_LOCATION_NOT_CONFIGURED", "Goocart's store pickup location is not set yet. Please contact support."));
+    }
 
     const lines: any[] = [];
     for (const entry of requested) {
@@ -589,6 +665,14 @@ customerRouter.post("/service-orders", requireAuth, async (req: AuthedRequest, r
           services: distinctServices, serviceGroup: "GoCart Store",
           prescriptionRequired: rxLines.length > 0, prescriptionProvided: rxLines.length ? body.prescriptionProvided === true : undefined,
           address: body.address ?? null,
+          ...(isStoreOrder ? {
+            pickup: storeLocation.address || "Goocart Store",
+            pickupLatitude: storeLocation.latitude,
+            pickupLongitude: storeLocation.longitude,
+            drop: [body.address?.house, body.address?.street, body.address?.area, body.address?.city, body.address?.pincode].filter(Boolean).join(", "),
+            dropLatitude: body.address?.latitude,
+            dropLongitude: body.address?.longitude,
+          } : {}),
           bill: {
             itemTotal: subtotal,
             restaurantDiscount: 0,

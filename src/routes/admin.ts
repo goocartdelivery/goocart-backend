@@ -1,7 +1,7 @@
 import { Router } from "express";
 import multer from "multer";
 import crypto from "node:crypto";
-import { AuditLog, Banner, CatalogCategory, Coupon, FoodItem, Order, PricingRule, Product, Restaurant, ServiceOrder, Session, SupportTicket, User, nextSequence } from "../models.js";
+import { AuditLog, Banner, CatalogCategory, CatalogServiceCategory, Coupon, FoodItem, Order, PricingRule, Product, Restaurant, ServiceOrder, Session, Setting, SupportTicket, User, nextSequence } from "../models.js";
 import { canAdmin, canTelecaller, hashPassword, revokeAllSessions, type AuthedRequest } from "../lib/auth.js";
 import { ok, fail } from "../lib/http.js";
 import { isBannerService, uploadBannerImage } from "../lib/s3.js";
@@ -47,6 +47,35 @@ adminRouter.use((req: AuthedRequest, res, next) => {
     return res.status(403).json(fail("FORBIDDEN", "Telecallers can only place and manage phone orders."));
   }
   return res.status(403).json(fail("FORBIDDEN", "Admin access required"));
+});
+
+adminRouter.get("/store-location", async (_req, res) => {
+  try {
+    const row: any = await Setting.findById("store_location").lean();
+    res.json(ok({ location: row?.value ?? null }));
+  } catch (e) {
+    res.status(500).json(fail("STORE_LOCATION_UNAVAILABLE", e instanceof Error ? e.message : "Unable to load store location"));
+  }
+});
+
+adminRouter.patch("/store-location", async (req: AuthedRequest, res) => {
+  try {
+    const latitude = Number(req.body?.latitude);
+    const longitude = Number(req.body?.longitude);
+    if (!isValidCoordinate(latitude, longitude)) return res.status(400).json(fail("INVALID_LOCATION", "A valid latitude and longitude are required."));
+    const location = {
+      name: "Goocart Office / Store",
+      address: String(req.body?.address ?? "Goocart Office / Store").trim().slice(0, 200) || "Goocart Office / Store",
+      latitude,
+      longitude,
+      updatedAt: new Date(),
+      updatedBy: String(req.user!._id),
+    };
+    await Setting.findOneAndUpdate({ _id: "store_location" }, { $set: { value: location } }, { upsert: true, new: true });
+    res.json(ok({ location }, "Goocart store location saved"));
+  } catch (e) {
+    res.status(500).json(fail("STORE_LOCATION_SAVE_FAILED", e instanceof Error ? e.message : "Could not save store location"));
+  }
 });
 
 const VENDOR_ROLES = ["VENDOR_OWNER", "VENDOR_MANAGER", "VENDOR_STAFF"];
@@ -1972,8 +2001,108 @@ adminRouter.delete("/restaurants/:id/menu/:itemId", async (req: AuthedRequest, r
 // on products a seed script created; admin can now create/edit/delete them
 // directly like any other catalog entry.
 
-const catalogServices = ["Grocery", "Vegetables", "Mart", "Medicine", "Meat"] as const;
+const catalogServices = ["Food", "Grocery", "Vegetables", "Mart", "Medicine", "Meat"] as const;
 const catalogCategoryDTO = (c: any) => ({ id: String(c._id), service: c.service, key: c.key, label: c.label, imageUrl: c.imageUrl ?? null, sortOrder: c.sortOrder ?? 0 });
+const catalogServiceCategoryDTO = (c: any) => ({ id: String(c._id), service: c.service, key: c.key, label: c.label, imageUrl: c.imageUrl ?? null, sortOrder: c.sortOrder ?? 0 });
+async function reorderCatalogPositions(model: any, filter: Record<string, unknown>, movingId: string | null, requestedPosition: number | null) {
+  const rows: any[] = await model.find(filter).sort({ sortOrder: 1, label: 1, _id: 1 }).lean();
+  let ordered = rows;
+  if (movingId) {
+    const moving = rows.find((row) => String(row._id) === movingId);
+    if (moving) {
+      ordered = rows.filter((row) => String(row._id) !== movingId);
+      const index = Math.min(Math.max((requestedPosition ?? ordered.length + 1) - 1, 0), ordered.length);
+      ordered.splice(index, 0, moving);
+    }
+  }
+  const positions = new Map<string, number>();
+  await Promise.all(ordered.map(async (row, index) => {
+    const position = index + 1;
+    positions.set(String(row._id), position);
+    await model.updateOne({ _id: row._id }, { $set: { sortOrder: position } });
+  }));
+  return positions;
+}
+
+adminRouter.get("/catalog-categories", async (_req, res) => {
+  try {
+    const rows = await CatalogServiceCategory.find().sort({ sortOrder: 1, label: 1 }).lean();
+    res.json(ok({ categories: rows.map(catalogServiceCategoryDTO) }));
+  } catch (e) {
+    res.status(500).json(fail("CATALOG_CATEGORIES_UNAVAILABLE", e instanceof Error ? e.message : "Unable to load catalog categories"));
+  }
+});
+
+adminRouter.post("/catalog-categories", async (req: AuthedRequest, res) => {
+  try {
+    const body = req.body ?? {};
+    const service = String(body.service ?? "").trim();
+    const label = String(body.label ?? "").trim();
+    const key = String(body.key ?? "").trim();
+    const imageUrl = body.imageUrl ? String(body.imageUrl) : null;
+    const sortOrder = Number(body.sortOrder);
+    if (!(catalogServices as readonly string[]).includes(service)) return res.status(400).json(fail("INVALID_SERVICE", "Choose a valid catalog service."));
+    if (label.length < 2 || !key) return res.status(400).json(fail("INVALID_CATEGORY", "Enter a category name and key."));
+    if (!Number.isInteger(sortOrder) || sortOrder < 1) return res.status(400).json(fail("INVALID_POSITION", "Display position must be a whole number starting at 1."));
+    if (imageUrl && imageUrl.length > 1_500_000) return res.status(400).json(fail("IMAGE_TOO_LARGE", "Choose a smaller category image."));
+    const category = await CatalogServiceCategory.create({ service, key, label, imageUrl, sortOrder });
+    const positions = await reorderCatalogPositions(CatalogServiceCategory, {}, String(category._id), sortOrder);
+    category.sortOrder = positions.get(String(category._id)) ?? sortOrder;
+    await audit(req, "catalog_service_category.create", "catalog_service_category", String(category._id), null, catalogServiceCategoryDTO(category));
+    res.json(ok({ category: catalogServiceCategoryDTO(category) }, "Catalog category created"));
+  } catch (e) {
+    if ((e as any)?.code === 11000) return res.status(409).json(fail("CATEGORY_EXISTS", "That catalog category already exists."));
+    res.status(500).json(fail("CATALOG_CATEGORY_CREATE_FAILED", e instanceof Error ? e.message : "Could not create catalog category"));
+  }
+});
+
+adminRouter.patch("/catalog-categories/:id", async (req: AuthedRequest, res) => {
+  try {
+    const category = await CatalogServiceCategory.findById(req.params.id);
+    if (!category) return res.status(404).json(fail("CATEGORY_NOT_FOUND", "Catalog category not found."));
+    const before = category.toObject();
+    const body = req.body ?? {};
+    let requestedPosition: number | null = null;
+    if (body.service !== undefined) {
+      const service = String(body.service).trim();
+      if (!(catalogServices as readonly string[]).includes(service)) return res.status(400).json(fail("INVALID_SERVICE", "Choose a valid catalog service."));
+      category.service = service as typeof category.service;
+    }
+    if (body.label !== undefined) category.label = String(body.label).trim();
+    if (body.key !== undefined) category.key = String(body.key).trim();
+    if (body.imageUrl !== undefined) category.imageUrl = body.imageUrl ? String(body.imageUrl) : null;
+    if (body.sortOrder !== undefined) {
+      const sortOrder = Number(body.sortOrder);
+      if (!Number.isInteger(sortOrder) || sortOrder < 1) return res.status(400).json(fail("INVALID_POSITION", "Display position must be a whole number starting at 1."));
+      category.sortOrder = sortOrder;
+      requestedPosition = sortOrder;
+    }
+    if (category.label.length < 2 || !category.key) return res.status(400).json(fail("INVALID_CATEGORY", "Enter a category name and key."));
+    if (category.imageUrl && category.imageUrl.length > 1_500_000) return res.status(400).json(fail("IMAGE_TOO_LARGE", "Choose a smaller category image."));
+    await category.save();
+    if (requestedPosition !== null) {
+      const positions = await reorderCatalogPositions(CatalogServiceCategory, {}, String(category._id), requestedPosition);
+      category.sortOrder = positions.get(String(category._id)) ?? category.sortOrder;
+    }
+    await audit(req, "catalog_service_category.edit", "catalog_service_category", String(category._id), before, category.toObject());
+    res.json(ok({ category: catalogServiceCategoryDTO(category) }, "Catalog category updated"));
+  } catch (e) {
+    if ((e as any)?.code === 11000) return res.status(409).json(fail("CATEGORY_EXISTS", "That catalog category already exists."));
+    res.status(500).json(fail("CATALOG_CATEGORY_UPDATE_FAILED", e instanceof Error ? e.message : "Could not update catalog category"));
+  }
+});
+
+adminRouter.delete("/catalog-categories/:id", async (req: AuthedRequest, res) => {
+  try {
+    const category = await CatalogServiceCategory.findByIdAndDelete(req.params.id);
+    if (!category) return res.status(404).json(fail("CATEGORY_NOT_FOUND", "Catalog category not found."));
+    await reorderCatalogPositions(CatalogServiceCategory, {}, null, null);
+    await audit(req as AuthedRequest, "catalog_service_category.delete", "catalog_service_category", req.params.id, catalogServiceCategoryDTO(category), null);
+    res.json(ok({ deleted: true }));
+  } catch (e) {
+    res.status(500).json(fail("CATALOG_CATEGORY_DELETE_FAILED", e instanceof Error ? e.message : "Could not delete catalog category"));
+  }
+});
 
 adminRouter.get("/product-categories", async (req, res) => {
   try {
@@ -1997,7 +2126,11 @@ adminRouter.post("/product-categories", async (req: AuthedRequest, res) => {
     if (!(catalogServices as readonly string[]).includes(service)) return res.status(400).json(fail("INVALID_SERVICE", "Choose a valid catalog service."));
     if (label.length < 2 || !key) return res.status(400).json(fail("INVALID_CATEGORY", "Enter a category name."));
     if (imageUrl && imageUrl.length > 1_500_000) return res.status(400).json(fail("IMAGE_TOO_LARGE", "Choose a smaller category image."));
-    const category = await CatalogCategory.create({ service, key, label, imageUrl, sortOrder: Number(body.sortOrder) || 0 });
+    const sortOrder = Number(body.sortOrder) || 1;
+    if (!Number.isInteger(sortOrder) || sortOrder < 1) return res.status(400).json(fail("INVALID_POSITION", "Display position must be a whole number starting at 1."));
+    const category = await CatalogCategory.create({ service, key, label, imageUrl, sortOrder });
+    const positions = await reorderCatalogPositions(CatalogCategory, { service }, String(category._id), sortOrder);
+    category.sortOrder = positions.get(String(category._id)) ?? sortOrder;
     await audit(req, "product_category.create", "product_category", String(category._id), null, catalogCategoryDTO(category));
     res.json(ok({ category: catalogCategoryDTO(category) }, "Category created"));
   } catch (e) {
@@ -2012,13 +2145,23 @@ adminRouter.patch("/product-categories/:id", async (req: AuthedRequest, res) => 
     if (!category) return res.status(404).json(fail("CATEGORY_NOT_FOUND", "Category not found."));
     const before = category.toObject();
     const body = req.body ?? {};
+    let requestedPosition: number | null = null;
     if (body.label !== undefined) category.label = String(body.label).trim();
     if (body.key !== undefined) category.key = String(body.key).trim();
     if (body.imageUrl !== undefined) category.imageUrl = body.imageUrl ? String(body.imageUrl) : null;
-    if (body.sortOrder !== undefined) category.sortOrder = Number(body.sortOrder) || 0;
+    if (body.sortOrder !== undefined) {
+      const sortOrder = Number(body.sortOrder);
+      if (!Number.isInteger(sortOrder) || sortOrder < 1) return res.status(400).json(fail("INVALID_POSITION", "Display position must be a whole number starting at 1."));
+      category.sortOrder = sortOrder;
+      requestedPosition = sortOrder;
+    }
     if (category.label.length < 2 || !category.key) return res.status(400).json(fail("INVALID_CATEGORY", "Enter a category name."));
     if (category.imageUrl && category.imageUrl.length > 1_500_000) return res.status(400).json(fail("IMAGE_TOO_LARGE", "Choose a smaller category image."));
     await category.save();
+    if (requestedPosition !== null) {
+      const positions = await reorderCatalogPositions(CatalogCategory, { service: category.service }, String(category._id), requestedPosition);
+      category.sortOrder = positions.get(String(category._id)) ?? category.sortOrder;
+    }
     if (before.key !== category.key) await Product.updateMany({ service: category.service, category: before.key }, { $set: { category: category.key } });
     await audit(req, "product_category.edit", "product_category", req.params.id, before, category.toObject());
     res.json(ok({ category: catalogCategoryDTO(category) }, "Category updated"));
@@ -2032,6 +2175,7 @@ adminRouter.delete("/product-categories/:id", async (req: AuthedRequest, res) =>
   try {
     const category = await CatalogCategory.findByIdAndDelete(req.params.id);
     if (!category) return res.status(404).json(fail("CATEGORY_NOT_FOUND", "Category not found."));
+    await reorderCatalogPositions(CatalogCategory, { service: category.service }, null, null);
     await Product.updateMany({ service: category.service, category: category.key }, { $set: { category: "" } });
     await audit(req, "product_category.delete", "product_category", req.params.id, catalogCategoryDTO(category), null);
     res.json(ok({ deleted: true }, "Category deleted"));
