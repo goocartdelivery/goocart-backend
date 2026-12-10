@@ -25,6 +25,7 @@ const publicProfile = (u: any) => ({
   partnerOnline: u.partnerOnline,
   partnerBusy: u.partnerBusy,
   partnerRating: u.partnerRating,
+  partnerRatingCount: u.partnerRatingCount ?? 0,
   partnerCompletedDeliveries: u.partnerCompletedDeliveries,
 });
 

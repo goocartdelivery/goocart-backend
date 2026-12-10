@@ -164,6 +164,7 @@ customerRouter.post("/ratings", requireAuth, async (req: AuthedRequest, res) => 
       {
         $set: {
           restaurantId: order.restaurantId,
+          partnerId: order.partnerId ?? null,
           foodStars,
           restaurantStars,
           deliveryPartnerStars,
@@ -175,10 +176,44 @@ customerRouter.post("/ratings", requireAuth, async (req: AuthedRequest, res) => 
 
     const stats = await OrderRating.aggregate([
       { $match: { restaurantId: order.restaurantId } },
-      { $group: { _id: "$restaurantId", rating: { $avg: "$restaurantStars" }, ratingCount: { $sum: 1 } } },
+      {
+        $group: {
+          _id: "$restaurantId",
+          rating: { $avg: "$restaurantStars" },
+          ratingCount: { $sum: 1 },
+          foodRating: { $avg: "$foodStars" },
+          foodRatingCount: { $sum: 1 },
+        },
+      },
     ]);
     if (stats[0]) {
-      await Restaurant.updateOne({ _id: order.restaurantId }, { $set: { rating: Math.round(stats[0].rating * 10) / 10, ratingCount: stats[0].ratingCount } });
+      await Restaurant.updateOne({ _id: order.restaurantId }, { $set: {
+        rating: Math.round(stats[0].rating * 10) / 10,
+        ratingCount: stats[0].ratingCount,
+        foodRating: Math.round(stats[0].foodRating * 10) / 10,
+        foodRatingCount: stats[0].foodRatingCount,
+      } });
+    }
+
+    let partnerRatingSummary: { rating: number; ratingCount: number } | null = null;
+    if (order.partnerId) {
+      const partnerStats = await OrderRating.aggregate([
+        { $match: { partnerId: order.partnerId, deliveryPartnerStars: { $gte: 1 } } },
+        { $group: { _id: "$partnerId", rating: { $avg: "$deliveryPartnerStars" }, ratingCount: { $sum: 1 } } },
+      ]);
+      if (partnerStats[0]) {
+        partnerRatingSummary = {
+          rating: Math.round(partnerStats[0].rating * 10) / 10,
+          ratingCount: partnerStats[0].ratingCount,
+        };
+        await User.updateOne(
+          { _id: order.partnerId },
+          { $set: { partnerRating: partnerRatingSummary.rating, partnerRatingCount: partnerRatingSummary.ratingCount } },
+        );
+      } else {
+        partnerRatingSummary = { rating: 0, ratingCount: 0 };
+        await User.updateOne({ _id: order.partnerId }, { $set: { partnerRating: 0, partnerRatingCount: 0 } });
+      }
     }
 
     res.json(
@@ -191,6 +226,12 @@ customerRouter.post("/ratings", requireAuth, async (req: AuthedRequest, res) => 
             deliveryPartnerStars: rating.deliveryPartnerStars,
             comment: rating.comment || undefined,
             createdAt: rating.createdAt,
+            restaurantAverage: Math.round(stats[0].rating * 10) / 10,
+            restaurantRatingCount: stats[0].ratingCount,
+            foodAverage: Math.round(stats[0].foodRating * 10) / 10,
+            foodRatingCount: stats[0].foodRatingCount,
+            partnerAverage: partnerRatingSummary?.ratingCount ? partnerRatingSummary.rating : null,
+            partnerRatingCount: partnerRatingSummary?.ratingCount ?? 0,
           },
         },
         "Rating saved",
@@ -462,7 +503,7 @@ customerRouter.get("/service-orders", requireAuth, async (req: AuthedRequest, re
     const orders: any[] = await ServiceOrder.find({ customerId: req.user!._id }).sort({ createdAt: -1 }).limit(200).lean();
     const partnerIds = [...new Set(orders.map((o) => o.partnerId).filter(Boolean).map(String))];
     const partners = partnerIds.length
-      ? await User.find({ _id: { $in: partnerIds } }, { photoUrl: 1, vehicleType: 1, vehicleNumber: 1, partnerRating: 1, currentLatitude: 1, currentLongitude: 1, locationUpdatedAt: 1 }).lean()
+      ? await User.find({ _id: { $in: partnerIds } }, { photoUrl: 1, vehicleType: 1, vehicleNumber: 1, partnerRating: 1, partnerRatingCount: 1, currentLatitude: 1, currentLongitude: 1, locationUpdatedAt: 1 }).lean()
       : [];
     const partnerMap = new Map(partners.map((p: any) => [String(p._id), p]));
     res.json(ok({ orders: orders.map((o) => serviceOrderDTO(o, partnerMap)) }));
