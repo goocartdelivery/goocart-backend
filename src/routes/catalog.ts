@@ -35,6 +35,8 @@ function toRestaurantDTO(r: any, customerLocation?: CustomerLocation) {
     imageUrl: r.imageUrl,
     rating: r.rating,
     ratingCount: r.ratingCount,
+    foodRating: r.foodRating ?? 0,
+    foodRatingCount: r.foodRatingCount ?? 0,
     cuisines: r.cuisines ?? [],
     deliveryTimeMin: eta.min,
     deliveryTimeMax: eta.max,

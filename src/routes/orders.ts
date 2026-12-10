@@ -381,7 +381,7 @@ ordersRouter.get("/:id", requireAuth, async (req: AuthedRequest, res) => {
     // to avoid an N+1 lookup — the customer sees who's delivering and what
     // to look for, matching every other delivery app's tracking screen.
     if (dto.deliveryPartner && order.partnerId) {
-      const partner: any = await User.findById(order.partnerId, { photoUrl: 1, vehicleType: 1, vehicleNumber: 1, partnerRating: 1 }).lean().catch(() => null);
+      const partner: any = await User.findById(order.partnerId, { photoUrl: 1, vehicleType: 1, vehicleNumber: 1, partnerRating: 1, partnerRatingCount: 1 }).lean().catch(() => null);
       if (partner) {
         dto.deliveryPartner = {
           ...dto.deliveryPartner,
@@ -389,6 +389,7 @@ ordersRouter.get("/:id", requireAuth, async (req: AuthedRequest, res) => {
           vehicleType: partner.vehicleType ?? null,
           vehicleNumber: partner.vehicleNumber ?? null,
           partnerRating: partner.partnerRating ?? null,
+          partnerRatingCount: partner.partnerRatingCount ?? 0,
         };
       }
     }
@@ -679,9 +680,10 @@ async function transitionGroup(user: any, order: any): Promise<string | null> {
 }
 
 export function toOrderDTO(o: any, viewer: any) {
-  // The delivery OTP is the customer's proof of receipt — only they and the
-  // assigned partner ever see it.
-  const seesOtp = String(viewer._id) === String(o.customerId) || (o.partnerId && String(viewer._id) === String(o.partnerId));
+  // Keep the delivery PIN with the customer. The partner must ask for it
+  // after arriving and enter it manually; it is never returned in their API data.
+  const isCustomer = String(viewer._id) === String(o.customerId);
+  const seesOtp = isCustomer;
   // The pickup code is the vendor's proof of handoff — only the vendor sees
   // it. The partner must be told it in person/on a vendor screen and type it
   // in; an assigned partner reading it from their own order view would make
