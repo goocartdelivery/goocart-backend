@@ -66,7 +66,7 @@ export const DEFAULT_AUTOMATION_SETTINGS: AutomationSettings = {
   vendor: {
     smartAutoAcceptEnabled: true,
     defaultMaxSimultaneousOrders: 12,
-    defaultAveragePreparationMinutes: 25,
+    defaultAveragePreparationMinutes: 10,
     defaultMaximumQueue: 20,
   },
 };

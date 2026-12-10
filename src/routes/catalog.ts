@@ -3,12 +3,32 @@ import { Banner, Coupon, FoodItem, Restaurant } from "../models.js";
 import { ok, fail, escapeRegex } from "../lib/http.js";
 import { getPricingSettings } from "../lib/pricingSettings.js";
 import { bannerDealLabel, isBannerOfferOpen, loadBannerOfferItems, remainingClaims } from "../lib/bannerOffers.js";
+import { estimateDeliveryWindow, haversineKm, isValidCoordinate, ORDER_PREPARATION_MINUTES } from "../lib/geo.js";
 
 export const catalogRouter = Router();
 
 // Shapes below match the DTOs the mobile app already consumes, so switching
 // the backend from D1 to MongoDB needs no client changes.
-function toRestaurantDTO(r: any) {
+type CustomerLocation = { latitude: number; longitude: number };
+
+export function customerLocationFromQuery(query: Record<string, unknown>): CustomerLocation | undefined {
+  const rawLat = query.latitude ?? query.lat;
+  const rawLng = query.longitude ?? query.lng;
+  if (rawLat === undefined && rawLng === undefined) return undefined;
+  const latitude = Number(rawLat);
+  const longitude = Number(rawLng);
+  if (!isValidCoordinate(latitude, longitude)) throw new Error("INVALID_CUSTOMER_LOCATION");
+  return { latitude, longitude };
+}
+
+function toRestaurantDTO(r: any, customerLocation?: CustomerLocation) {
+  const hasVendorLocation = isValidCoordinate(Number(r.latitude), Number(r.longitude));
+  const distanceKm = customerLocation && hasVendorLocation
+    ? Math.round(haversineKm(customerLocation, { latitude: Number(r.latitude), longitude: Number(r.longitude) }) * 10) / 10
+    : null;
+  const eta = distanceKm !== null
+    ? estimateDeliveryWindow(distanceKm)
+    : { min: ORDER_PREPARATION_MINUTES, max: ORDER_PREPARATION_MINUTES + 10 };
   return {
     id: String(r._id),
     name: r.name,
@@ -16,9 +36,11 @@ function toRestaurantDTO(r: any) {
     rating: r.rating,
     ratingCount: r.ratingCount,
     cuisines: r.cuisines ?? [],
-    deliveryTimeMin: r.deliveryTimeMin,
-    deliveryTimeMax: r.deliveryTimeMax,
-    distanceKm: r.distanceKm,
+    deliveryTimeMin: eta.min,
+    deliveryTimeMax: eta.max,
+    // Never show the stored legacy static distance; a value is present only
+    // when both this customer's location and the restaurant GPS are available.
+    distanceKm,
     priceForOne: r.priceForOne,
     priceForTwo: r.priceForTwo,
     vegOnly: r.vegOnly,
@@ -32,7 +54,7 @@ function toRestaurantDTO(r: any) {
     autoAcceptanceMode: r.autoAcceptanceMode ?? (r.manualOrderAcceptance === false ? "AUTOMATIC" : "MANUAL"),
     temporaryBusyMode: Boolean(r.temporaryBusyMode),
     maxSimultaneousOrders: r.maxSimultaneousOrders ?? 12,
-    averagePreparationMinutes: r.averagePreparationMinutes ?? 25,
+    averagePreparationMinutes: ORDER_PREPARATION_MINUTES,
     maximumQueue: r.maximumQueue ?? 20,
     status: r.status ?? "ACTIVE",
   };
@@ -67,25 +89,30 @@ function toFoodItemDTO(f: any) {
 
 catalogRouter.get("/restaurants", async (req, res) => {
   try {
+    const customerLocation = customerLocationFromQuery(req.query as Record<string, unknown>);
     const q = String(req.query.q ?? "").trim();
     const filter: Record<string, unknown> = {};
 
     if (q) filter.$or = [{ name: { $regex: escapeRegex(q), $options: "i" } }, { cuisines: { $regex: escapeRegex(q), $options: "i" } }];
     if (req.query.minRating) filter.rating = { $gte: Number(req.query.minRating) };
-    if (req.query.maxDeliveryMinutes) filter.deliveryTimeMax = { $lte: Number(req.query.maxDeliveryMinutes) };
     if (req.query.vegOnly === "true") filter.vegOnly = true;
     if (req.query.cuisine) filter.cuisines = { $regex: escapeRegex(String(req.query.cuisine)), $options: "i" };
     if (req.query.withOffers === "true") filter["offers.0"] = { $exists: true };
 
     const rows = await Restaurant.find(filter).sort({ isOpen: -1, rating: -1 }).lean();
-    res.json(ok({ restaurants: rows.map(toRestaurantDTO) }));
+    const restaurants = rows
+      .map((row: any) => toRestaurantDTO(row, customerLocation))
+      .filter((row: any) => !req.query.maxDeliveryMinutes || row.deliveryTimeMax <= Number(req.query.maxDeliveryMinutes));
+    res.json(ok({ restaurants }));
   } catch (e) {
+    if (e instanceof Error && e.message === "INVALID_CUSTOMER_LOCATION") return res.status(400).json(fail("INVALID_LOCATION", "Provide valid customer latitude and longitude."));
     res.status(500).json(fail("CATALOG_UNAVAILABLE", e instanceof Error ? e.message : "Unable to load restaurants"));
   }
 });
 
 catalogRouter.get("/restaurants/:id", async (req, res) => {
   try {
+    const customerLocation = customerLocationFromQuery(req.query as Record<string, unknown>);
     const restaurant = await Restaurant.findById(req.params.id).lean().catch(() => null);
     if (!restaurant) return res.status(404).json(fail("RESTAURANT_NOT_FOUND", "Restaurant not found"));
 
@@ -95,14 +122,16 @@ catalogRouter.get("/restaurants/:id", async (req, res) => {
       .sort((a: any, b: any) => a.sortOrder - b.sortOrder)
       .map((c: any) => ({ id: c.key, name: c.name }));
 
-    res.json(ok({ restaurant: toRestaurantDTO(restaurant), categories, items: items.map(toFoodItemDTO) }));
+    res.json(ok({ restaurant: toRestaurantDTO(restaurant, customerLocation), categories, items: items.map(toFoodItemDTO) }));
   } catch (e) {
+    if (e instanceof Error && e.message === "INVALID_CUSTOMER_LOCATION") return res.status(400).json(fail("INVALID_LOCATION", "Provide valid customer latitude and longitude."));
     res.status(500).json(fail("CATALOG_UNAVAILABLE", e instanceof Error ? e.message : "Unable to load restaurant"));
   }
 });
 
 catalogRouter.get("/search", async (req, res) => {
   try {
+    const customerLocation = customerLocationFromQuery(req.query as Record<string, unknown>);
     const q = String(req.query.q ?? "").trim();
     if (!q) return res.json(ok({ restaurants: [], items: [] }));
 
@@ -126,7 +155,7 @@ catalogRouter.get("/search", async (req, res) => {
 
     res.json(
       ok({
-        restaurants: restaurants.map(toRestaurantDTO),
+        restaurants: restaurants.map((row: any) => toRestaurantDTO(row, customerLocation)),
         items: items.map((i: any) => ({
           id: String(i._id),
           restaurantId: String(i.restaurantId),
@@ -139,6 +168,7 @@ catalogRouter.get("/search", async (req, res) => {
       }),
     );
   } catch (e) {
+    if (e instanceof Error && e.message === "INVALID_CUSTOMER_LOCATION") return res.status(400).json(fail("INVALID_LOCATION", "Provide valid customer latitude and longitude."));
     res.status(500).json(fail("SEARCH_UNAVAILABLE", e instanceof Error ? e.message : "Search failed"));
   }
 });

@@ -2,7 +2,7 @@ import { Router } from "express";
 import { Order, ServiceOrder, User } from "../models.js";
 import { requireRole, canPartner, type AuthedRequest } from "../lib/auth.js";
 import { ok, fail } from "../lib/http.js";
-import { haversineKm, isValidCoordinate } from "../lib/geo.js";
+import { estimateTravelMinutes, haversineKm, isValidCoordinate, ORDER_PREPARATION_MINUTES } from "../lib/geo.js";
 import { emitOrderUpdate } from "../lib/realtime.js";
 import { unassignPartner } from "../lib/delivery.js";
 import { ACTIVE_DELIVERY_STATUSES } from "../lib/orderState.js";
@@ -66,13 +66,45 @@ partnerRouter.post("/location", async (req: AuthedRequest, res) => {
     const now = new Date();
      await User.updateOne({ _id: req.user!._id }, { $set: { currentLatitude: latitude, currentLongitude: longitude, locationUpdatedAt: now, location: { type: "Point", coordinates: [longitude, latitude] } } });
 
-    const activeOrder = await Order.findOne({ partnerId: req.user!._id, status: { $in: ACTIVE_DELIVERY_STATUSES } }, { customerId: 1, restaurantId: 1, partnerId: 1 }).lean();
+    const activeOrder: any = await Order.findOne(
+      { partnerId: req.user!._id, status: { $in: ACTIVE_DELIVERY_STATUSES } },
+      { customerId: 1, restaurantId: 1, partnerId: 1, status: 1, restaurantLatitude: 1, restaurantLongitude: 1, deliveryAddress: 1, predictedReadyAt: 1, estimatedDeliveryMinutes: 1 },
+    ).lean();
 
     if (activeOrder) {
+      const drop = activeOrder.deliveryAddress ?? {};
+      const vendor = { latitude: Number(activeOrder.restaurantLatitude), longitude: Number(activeOrder.restaurantLongitude) };
+      const customer = { latitude: Number(drop.latitude), longitude: Number(drop.longitude) };
+      let liveEtaMinutes = Number(activeOrder.estimatedDeliveryMinutes ?? 10);
+      let remainingDistanceKm: number | null = null;
+
+      if (isValidCoordinate(customer.latitude, customer.longitude) && isValidCoordinate(vendor.latitude, vendor.longitude)) {
+        if (activeOrder.status === "ARRIVED") {
+          liveEtaMinutes = 0;
+          remainingDistanceKm = 0;
+        } else if (activeOrder.status === "PICKED_UP" || activeOrder.status === "ON_THE_WAY") {
+          remainingDistanceKm = haversineKm({ latitude, longitude }, customer);
+          liveEtaMinutes = estimateTravelMinutes(remainingDistanceKm);
+        } else {
+          const toVendorKm = haversineKm({ latitude, longitude }, vendor);
+          const vendorToCustomerKm = haversineKm(vendor, customer);
+          remainingDistanceKm = toVendorKm + vendorToCustomerKm;
+          const prepRemaining = activeOrder.predictedReadyAt
+            ? Math.max(0, Math.ceil((new Date(activeOrder.predictedReadyAt).getTime() - now.getTime()) / 60_000))
+            : ORDER_PREPARATION_MINUTES;
+          liveEtaMinutes = estimateTravelMinutes(toVendorKm) + prepRemaining + estimateTravelMinutes(vendorToCustomerKm);
+        }
+        liveEtaMinutes = Math.max(0, Math.ceil(liveEtaMinutes));
+        remainingDistanceKm = Math.round(remainingDistanceKm * 10) / 10;
+        await Order.updateOne({ _id: activeOrder._id }, { $set: { liveEtaMinutes, remainingDistanceKm } });
+      }
+
       emitOrderUpdate(activeOrder as any, "order:location", {
         orderId: String((activeOrder as any)._id),
         latitude,
         longitude,
+        liveEtaMinutes,
+        remainingDistanceKm,
         accuracy: accuracy ?? null,
         heading: heading ?? null,
         speed: speed ?? null,

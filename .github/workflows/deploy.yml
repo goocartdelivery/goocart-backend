@@ -13,15 +13,15 @@ jobs:
       - name: Deploy Docker image to EC2
         uses: appleboy/ssh-action@v1.2.2
         with:
-          host: ${{ secrets.EC2_HOST }}
-          username: ${{ secrets.EC2_USER }}
+          host: ${{ secrets.EC2_HOST || '15.252.219.214' }}
+          username: ${{ secrets.EC2_USER || 'ubuntu' }}
           key: ${{ secrets.EC2_SSH_KEY }}
           command_timeout: 30m
           script: |
             set -eu
 
             APP_DIR=/home/ubuntu/goocart-backend-deploy
-            ENV_FILE=/home/ubuntu/goocart-backend/docker.env
+            ENV_FILE=/home/ubuntu/goocart-backend-deploy/.env
             IMAGE=goocart-backend:${{ github.sha }}
             CANDIDATE=goocart-backend-candidate
             PREVIOUS=goocart-backend-previous
@@ -72,7 +72,7 @@ jobs:
             if ! sudo docker run -d --name goocart-backend \
               --restart unless-stopped \
               --env-file "$ENV_FILE" \
-              -p 3001:3001 \
+              -p 127.0.0.1:3001:3001 \
               "$IMAGE" >/dev/null; then
               echo "Replacement container failed to start; restoring previous container."
               sudo docker rm -f goocart-backend >/dev/null 2>&1 || true

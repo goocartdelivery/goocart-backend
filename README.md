@@ -4,7 +4,7 @@ Express + MongoDB API for the Goocart platform (admin, customer, vendor, and del
 
 ## Prerequisites
 
-- Node.js `>=20`
+- Node.js `>=22.12.0`
 - MongoDB (Atlas or local)
 - Copy `.env.example` → `.env` and fill in credentials
 
@@ -31,9 +31,10 @@ API listens on `PORT` (default `3001`). Health check: `GET /health`.
 
 ## Production
 
-- Deploy via GitHub Actions (`.github/workflows/deploy.yml`) to the EC2 Docker container on port `3001`.
-- The workflow checks out this repository to `/home/ubuntu/goocart-backend-deploy` and reads production settings from `/home/ubuntu/goocart-backend/docker.env`.
-- The workflow starts and health-checks a candidate container on port `3002` before replacing the live container. It restores the previous container if the replacement fails its health check.
+- Deploy via GitHub Actions (`.github/workflows/deploy.yml`) to EC2. The workflow health-checks a candidate Docker container before replacing the live one and restores the previous container if the replacement fails.
+- EC2 checkout: `/home/ubuntu/goocart-backend-deploy`; production env file: `/home/ubuntu/goocart-backend-deploy/.env`.
+- GitHub Actions requires the `EC2_SSH_KEY` secret. `EC2_HOST` and `EC2_USER` are optional; defaults are `15.252.219.214` and `ubuntu`.
+- The backend container binds to `127.0.0.1:3001`; Nginx should terminate HTTPS for `api.goocartindia.com` and proxy to that local port.
 
 Set `ALLOWED_ORIGINS` to your admin web origin(s) in production when browsers call the API directly. The admin app normally proxies through Next.js, so CORS is optional for admin.
 

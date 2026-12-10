@@ -74,3 +74,14 @@ export async function uploadBannerImage(
 
   return { imageUrl: publicObjectUrl(key), key };
 }
+
+/** Uploads a vendor's business logo and returns its public HTTPS URL. */
+export async function uploadVendorLogo(buffer: Buffer, contentType: string): Promise<{ imageUrl: string; key: string }> {
+  const mime = contentType.toLowerCase().split(";")[0]?.trim() || "";
+  const ext = EXT_BY_MIME[mime];
+  if (!ext || mime === "image/gif") throw new Error("Unsupported logo image. Use JPEG, PNG, or WebP.");
+  const bucket = requireEnv("AWS_BUCKET");
+  const key = `vendor-logos/${randomUUID()}.${ext}`;
+  await s3Client().send(new PutObjectCommand({ Bucket: bucket, Key: key, Body: buffer, ContentType: mime }));
+  return { imageUrl: publicObjectUrl(key), key };
+}

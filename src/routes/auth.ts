@@ -1,6 +1,8 @@
 import { Router, type Request, type Response } from "express";
 import rateLimit from "express-rate-limit";
-import { User } from "../models.js";
+import multer from "multer";
+import crypto from "node:crypto";
+import { Restaurant, User } from "../models.js";
 import {
   consumeOtp,
   createSession,
@@ -18,6 +20,9 @@ import {
 } from "../lib/auth.js";
 import { ok, fail, EMAIL_RE, PHONE_RE, normalizePhoneNumber } from "../lib/http.js";
 import { verifyFirebaseIdToken } from "../lib/firebase.js";
+import { isValidCoordinate } from "../lib/geo.js";
+import { uploadVendorLogo } from "../lib/s3.js";
+import { VENDOR_PERMISSIONS } from "../lib/orderState.js";
 import {
   mintMsg91PhoneProof,
   retryMsg91Otp,
@@ -40,6 +45,13 @@ const passwordResetLimiter = rateLimit({ windowMs: 15 * 60_000, limit: 10, stand
 const authAttemptLimiter = rateLimit({ windowMs: 15 * 60_000, limit: 30, standardHeaders: true, legacyHeaders: false });
 const firebaseAuthLimiter = rateLimit({ windowMs: 15 * 60_000, limit: 30, standardHeaders: true, legacyHeaders: false });
 const msg91AuthLimiter = rateLimit({ windowMs: 15 * 60_000, limit: 30, standardHeaders: true, legacyHeaders: false });
+const vendorLogoUpload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 5 * 1024 * 1024 },
+  fileFilter: (_req, file, cb) => /^image\/(jpeg|jpg|png|webp)$/i.test(file.mimetype)
+    ? cb(null, true)
+    : cb(new Error("Upload a JPEG, PNG, or WebP business logo.")),
+});
 
 const VENDOR_ROLES = new Set(["VENDOR_OWNER", "VENDOR_MANAGER", "VENDOR_STAFF"]);
 type Msg91App = "customer" | "vendor" | "partner";
@@ -147,6 +159,89 @@ async function handleLogin(req: Request, res: Response) {
 
 authRouter.post("/signup", authAttemptLimiter, handleSignup);
 authRouter.post("/login", authAttemptLimiter, handleLogin);
+
+// Vendor self-registration is multipart/form-data: ownerName, businessName,
+// phone, email, password, confirmPassword, latitude, longitude,
+// gpsCapturedAt (ISO timestamp), and file (business logo). Coordinates must
+// come from a fresh device GPS capture; this endpoint never geocodes a typed
+// address or accepts a fallback location.
+authRouter.post("/vendor/register", authAttemptLimiter, (req, res, next) => {
+  vendorLogoUpload.single("file")(req as never, res as never, (err: unknown) => {
+    if (err) return res.status(400).json(fail("UPLOAD_FAILED", err instanceof Error ? err.message : "Logo upload failed"));
+    next();
+  });
+}, async (req, res) => {
+  try {
+    const body = req.body ?? {};
+    const ownerName = String(body.ownerName ?? "").trim();
+    const businessName = String(body.businessName ?? "").trim();
+    const email = String(body.email ?? "").trim().toLowerCase();
+    const password = String(body.password ?? "");
+    const confirmPassword = String(body.confirmPassword ?? "");
+    const phoneResult = normalizePhoneNumber(String(body.phone ?? ""));
+    const latitude = Number(body.latitude);
+    const longitude = Number(body.longitude);
+    const gpsCapturedAt = new Date(String(body.gpsCapturedAt ?? ""));
+    const file = (req as Request & { file?: Express.Multer.File }).file;
+
+    if (ownerName.length < 2) return res.status(400).json(fail("INVALID_OWNER_NAME", "Enter the owner's name."));
+    if (businessName.length < 2) return res.status(400).json(fail("INVALID_BUSINESS_NAME", "Enter the business name."));
+    if (!EMAIL_RE.test(email)) return res.status(400).json(fail("INVALID_EMAIL", "Enter a valid email address."));
+    if (!phoneResult.valid) return res.status(400).json(fail("INVALID_PHONE", phoneResult.error));
+    if (password.length < 8) return res.status(400).json(fail("WEAK_PASSWORD", "Password must be at least 8 characters."));
+    if (password !== confirmPassword) return res.status(400).json(fail("PASSWORD_MISMATCH", "Password and confirmation do not match."));
+    if (!file?.buffer?.length) return res.status(400).json(fail("LOGO_REQUIRED", "Upload a business logo."));
+    if (!isValidCoordinate(latitude, longitude)) return res.status(400).json(fail("LIVE_GPS_REQUIRED", "Allow location access and capture your current GPS location."));
+    const gpsAgeMs = Date.now() - gpsCapturedAt.getTime();
+    if (!Number.isFinite(gpsAgeMs) || gpsAgeMs < -30_000 || gpsAgeMs > 120_000) {
+      return res.status(400).json(fail("STALE_GPS", "Capture your live GPS location again before registering."));
+    }
+    if (await User.exists({ email })) return res.status(409).json(fail("EMAIL_TAKEN", "An account with this email already exists."));
+    if (await User.exists({ phone: phoneResult.normalized })) return res.status(409).json(fail("PHONE_TAKEN", "An account with this phone number already exists."));
+
+    const { imageUrl } = await uploadVendorLogo(file.buffer, file.mimetype);
+    const slugBase = businessName.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "") || "vendor";
+    const slug = `${slugBase}-${crypto.randomUUID().slice(0, 8)}`;
+    const restaurant = await Restaurant.create({
+      slug,
+      name: businessName,
+      imageUrl,
+      latitude,
+      longitude,
+      address: "",
+      area: "",
+      status: "ACTIVE",
+      isOpen: true,
+    });
+    try {
+      const user = await User.create({
+        name: ownerName,
+        email,
+        phone: phoneResult.normalized,
+        passwordHash: await hashPassword(password),
+        role: "VENDOR_OWNER",
+        status: "ACTIVE",
+        vendorId: restaurant._id,
+        vendorPermissions: [...VENDOR_PERMISSIONS],
+      });
+      restaurant.ownerUserId = user._id as unknown as typeof restaurant.ownerUserId;
+      await restaurant.save();
+      const token = await createSession(user._id, { ip: req.ip, userAgent: req.header("user-agent") });
+      setSessionCookie(res, token);
+      return res.status(201).json(ok({
+        user: publicUser(user),
+        token,
+        restaurant: { id: String(restaurant._id), name: restaurant.name, imageUrl: restaurant.imageUrl, latitude, longitude },
+      }, "Vendor account created"));
+    } catch (error) {
+      await Restaurant.deleteOne({ _id: restaurant._id });
+      throw error;
+    }
+  } catch (e) {
+    if ((e as any)?.code === 11000) return res.status(409).json(fail("ACCOUNT_EXISTS", "An account with this email or phone already exists."));
+    res.status(500).json(fail("VENDOR_REGISTRATION_FAILED", e instanceof Error ? e.message : "Could not create vendor account"));
+  }
+});
 
 authRouter.post("/otp/request", otpRequestLimiter, async (req, res) => {
   try {

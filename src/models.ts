@@ -995,7 +995,7 @@ const restaurantSchema = new Schema(
     autoAcceptanceMode: { type: String, enum: ["MANUAL", "AUTOMATIC", "SMART_AUTOMATIC"], default: "MANUAL" },
     temporaryBusyMode: { type: Boolean, default: false },
     maxSimultaneousOrders: { type: Number, default: 12 },
-    averagePreparationMinutes: { type: Number, default: 25 },
+    averagePreparationMinutes: { type: Number, default: 10 },
     maximumQueue: { type: Number, default: 20 },
   },
   opts,
@@ -1136,7 +1136,10 @@ const orderSchema = new Schema(
     // accepted, so a partner cannot self-report a collection that never
     // happened. Never sent to the customer or an unassigned partner.
     pickupOtp: { type: String, required: true },
-    estimatedDeliveryMinutes: { type: Number, default: 30 },
+    estimatedDeliveryMinutes: { type: Number, default: 10 },
+    liveEtaMinutes: { type: Number, default: null },
+    remainingDistanceKm: { type: Number, default: null },
+    averagePreparationMinutes: { type: Number, default: 10 },
     predictedReadyAt: { type: Date, default: null },
     dispatchAt: { type: Date, default: null },
     partnerEtaToStoreMinutes: { type: Number, default: null },
@@ -1302,15 +1305,15 @@ const catalogCategorySchema = new Schema({
 }, opts);
 catalogCategorySchema.index({ service: 1, key: 1 }, { unique: true });
 
-// Admin-managed top-level catalog shelves shown in the customer app.
+// Top-level shelves shown in the admin catalog. These are separate from
+// CatalogCategory above, which stores a subcategory within one service.
 const catalogServiceCategorySchema = new Schema({
-  service: { type: String, required: true, enum: ["Food", "Grocery", "Vegetables", "Mart", "Medicine", "Meat"] },
   key: { type: String, required: true, trim: true },
   label: { type: String, required: true, trim: true },
   imageUrl: { type: String, default: null },
-  sortOrder: { type: Number, required: true, default: 0 },
+  sortOrder: { type: Number, default: 0 },
 }, opts);
-catalogServiceCategorySchema.index({ service: 1, key: 1 }, { unique: true });
+catalogServiceCategorySchema.index({ key: 1 }, { unique: true });
 
 // A home-screen promo carousel admin can manage directly — distinct from
 // Coupon, which is a functional discount code rather than a display banner.
