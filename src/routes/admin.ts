@@ -1974,7 +1974,7 @@ adminRouter.delete("/restaurants/:id/menu/:itemId", async (req: AuthedRequest, r
 // on products a seed script created; admin can now create/edit/delete them
 // directly like any other catalog entry.
 
-const catalogServices = ["Grocery", "Vegetables", "Mart", "Medicine", "Meat"] as const;
+const catalogServices = ["Food", "Grocery", "Vegetables", "Mart", "Medicine", "Meat"] as const;
 const catalogCategoryDTO = (c: any) => ({ id: String(c._id), service: c.service, key: c.key, label: c.label, imageUrl: c.imageUrl ?? null, sortOrder: c.sortOrder ?? 0 });
 const catalogServiceCategoryDTO = (c: any) => ({ id: String(c._id), key: c.key, label: c.label, imageUrl: c.imageUrl ?? null, sortOrder: c.sortOrder ?? 0 });
 

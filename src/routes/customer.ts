@@ -427,18 +427,25 @@ customerRouter.get("/services/:key/products", async (req, res) => {
 customerRouter.get("/services/:key/categories", async (req, res) => {
   try {
     const service = SERVICE_NAMES[String(req.params.key).toUpperCase()];
-    if (!["Grocery", "Vegetables", "Mart", "Medicine", "Meat"].includes(service)) {
+    if (!["Food", "Grocery", "Vegetables", "Mart", "Medicine", "Meat"].includes(service)) {
       return res.status(400).json(fail("INVALID_SERVICE", "This service does not have a product catalog."));
     }
-    const [saved, productRows] = await Promise.all([CatalogCategory.find({ service }).sort({ sortOrder: 1, label: 1 }).lean(), Product.aggregate([
+    const [saved, productRows, restaurants] = await Promise.all([CatalogCategory.find({ service }).sort({ sortOrder: 1, label: 1 }).lean(), Product.aggregate([
       { $match: { service, category: { $type: "string", $ne: "" } } },
       { $group: { _id: "$category", imageUrl: { $first: "$imageUrl" } } },
       { $sort: { _id: 1 } },
-    ]).option({ maxTimeMS: 8000 })]);
+    ]).option({ maxTimeMS: 8000 }), service === "Food" ? Restaurant.find({ cuisines: { $exists: true, $ne: [] } }, { cuisines: 1 }).lean() : Promise.resolve([])]);
     const categories = new Map(saved.map((row: any) => [row.key, { key: row.key, label: row.label, imageUrl: row.imageUrl ?? null }]));
     for (const row of productRows as any[]) {
       if (categories.has(row._id)) continue;
       categories.set(row._id, { key: row._id, label: String(row._id).replace(/([a-z0-9])([A-Z])/g, "$1 $2").replace(/[_-]+/g, " ").replace(/\b\w/g, (c: string) => c.toUpperCase()), imageUrl: row.imageUrl ?? null });
+    }
+    for (const restaurant of restaurants as { cuisines?: string[] }[]) {
+      for (const cuisine of restaurant.cuisines ?? []) {
+        const label = cuisine.trim();
+        const key = label.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "");
+        if (key && !categories.has(key)) categories.set(key, { key, label, imageUrl: null });
+      }
     }
     res.json(ok({ categories: [...categories.values()] }));
   } catch (e) {

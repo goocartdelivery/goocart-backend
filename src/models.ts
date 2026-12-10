@@ -1294,7 +1294,7 @@ productSchema.index({ service: 1, category: 1 });
 
 // Admin-managed product subcategories, including empty shelves and artwork.
 const catalogCategorySchema = new Schema({
-  service: { type: String, required: true, enum: ["Grocery", "Vegetables", "Mart", "Medicine", "Meat"], index: true },
+  service: { type: String, required: true, enum: ["Food", "Grocery", "Vegetables", "Mart", "Medicine", "Meat"], index: true },
   key: { type: String, required: true, trim: true },
   label: { type: String, required: true, trim: true },
   imageUrl: { type: String, default: null },
