@@ -25,3 +25,17 @@ export function isValidCoordinate(latitude: unknown, longitude: unknown): boolea
     !(latitude === 0 && longitude === 0)
   );
 }
+
+/**
+ * Estimate a delivery window from vendor prep time and customer-to-vendor
+ * distance. This is a planning estimate (straight-line distance adjusted for
+ * road routing and average city speed), not a live-traffic navigation ETA.
+ */
+export function estimateDeliveryWindow(distanceKm: number, preparationMinutes: number): { min: number; max: number } {
+  const safeDistance = Number.isFinite(distanceKm) ? Math.max(0, distanceKm) : 0;
+  const prep = Number.isFinite(preparationMinutes) ? Math.max(0, preparationMinutes) : 25;
+  const estimatedRoadKm = safeDistance * 1.25;
+  const travelMinutes = Math.ceil((estimatedRoadKm / 22) * 60);
+  const min = Math.max(10, Math.min(180, Math.ceil(prep + travelMinutes)));
+  return { min, max: Math.min(190, min + 10) };
+}

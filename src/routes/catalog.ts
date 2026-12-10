@@ -3,7 +3,7 @@ import { Banner, Coupon, FoodItem, Restaurant } from "../models.js";
 import { ok, fail, escapeRegex } from "../lib/http.js";
 import { getPricingSettings } from "../lib/pricingSettings.js";
 import { bannerDealLabel, isBannerOfferOpen, loadBannerOfferItems, remainingClaims } from "../lib/bannerOffers.js";
-import { haversineKm, isValidCoordinate } from "../lib/geo.js";
+import { estimateDeliveryWindow, haversineKm, isValidCoordinate } from "../lib/geo.js";
 
 export const catalogRouter = Router();
 
@@ -22,6 +22,13 @@ export function customerLocationFromQuery(query: Record<string, unknown>): Custo
 }
 
 function toRestaurantDTO(r: any, customerLocation?: CustomerLocation) {
+  const hasVendorLocation = isValidCoordinate(Number(r.latitude), Number(r.longitude));
+  const distanceKm = customerLocation && hasVendorLocation
+    ? Math.round(haversineKm(customerLocation, { latitude: Number(r.latitude), longitude: Number(r.longitude) }) * 10) / 10
+    : r.distanceKm;
+  const eta = customerLocation && hasVendorLocation
+    ? estimateDeliveryWindow(distanceKm, Number(r.averagePreparationMinutes ?? 25))
+    : { min: r.deliveryTimeMin, max: r.deliveryTimeMax };
   return {
     id: String(r._id),
     name: r.name,
@@ -29,14 +36,12 @@ function toRestaurantDTO(r: any, customerLocation?: CustomerLocation) {
     rating: r.rating,
     ratingCount: r.ratingCount,
     cuisines: r.cuisines ?? [],
-    deliveryTimeMin: r.deliveryTimeMin,
-    deliveryTimeMax: r.deliveryTimeMax,
+    deliveryTimeMin: eta.min,
+    deliveryTimeMax: eta.max,
     // Distance is calculated per request from the customer's current GPS
     // location. The stored legacy value is retained only for clients that
     // have not yet started sending customer coordinates.
-    distanceKm: customerLocation
-      ? Math.round(haversineKm(customerLocation, { latitude: r.latitude, longitude: r.longitude }) * 10) / 10
-      : r.distanceKm,
+    distanceKm,
     priceForOne: r.priceForOne,
     priceForTwo: r.priceForTwo,
     vegOnly: r.vegOnly,
@@ -91,13 +96,15 @@ catalogRouter.get("/restaurants", async (req, res) => {
 
     if (q) filter.$or = [{ name: { $regex: escapeRegex(q), $options: "i" } }, { cuisines: { $regex: escapeRegex(q), $options: "i" } }];
     if (req.query.minRating) filter.rating = { $gte: Number(req.query.minRating) };
-    if (req.query.maxDeliveryMinutes) filter.deliveryTimeMax = { $lte: Number(req.query.maxDeliveryMinutes) };
     if (req.query.vegOnly === "true") filter.vegOnly = true;
     if (req.query.cuisine) filter.cuisines = { $regex: escapeRegex(String(req.query.cuisine)), $options: "i" };
     if (req.query.withOffers === "true") filter["offers.0"] = { $exists: true };
 
     const rows = await Restaurant.find(filter).sort({ isOpen: -1, rating: -1 }).lean();
-    res.json(ok({ restaurants: rows.map((row: any) => toRestaurantDTO(row, customerLocation)) }));
+    const restaurants = rows
+      .map((row: any) => toRestaurantDTO(row, customerLocation))
+      .filter((row: any) => !req.query.maxDeliveryMinutes || row.deliveryTimeMax <= Number(req.query.maxDeliveryMinutes));
+    res.json(ok({ restaurants }));
   } catch (e) {
     if (e instanceof Error && e.message === "INVALID_CUSTOMER_LOCATION") return res.status(400).json(fail("INVALID_LOCATION", "Provide valid customer latitude and longitude."));
     res.status(500).json(fail("CATALOG_UNAVAILABLE", e instanceof Error ? e.message : "Unable to load restaurants"));

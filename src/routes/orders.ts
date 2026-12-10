@@ -10,6 +10,7 @@ import { emitOrderUpdate, emitToPartner } from "../lib/realtime.js";
 import { notifyUser, notifyUsers } from "../lib/push.js";
 import { getAutomationSettings } from "../lib/automationSettings.js";
 import { applyBannerDeal, loadBannerForCheckout, recordBannerClaim } from "../lib/bannerOffers.js";
+import { estimateDeliveryWindow, haversineKm, isValidCoordinate } from "../lib/geo.js";
 
 export const ordersRouter = Router();
 
@@ -210,6 +211,14 @@ ordersRouter.post("/", requireAuth, async (req: AuthedRequest, res) => {
 
     const orderNumber = generateOrderNumber(await nextSequence("orderNumber"));
     const now = new Date();
+    const addressCoordinates = body.deliveryAddress && typeof body.deliveryAddress === "object"
+      ? { latitude: Number(body.deliveryAddress.latitude), longitude: Number(body.deliveryAddress.longitude) }
+      : null;
+    const vendorCoordinates = { latitude: Number(restaurant.latitude), longitude: Number(restaurant.longitude) };
+    const estimatedDelivery = addressCoordinates && isValidCoordinate(addressCoordinates.latitude, addressCoordinates.longitude)
+      && isValidCoordinate(vendorCoordinates.latitude, vendorCoordinates.longitude)
+      ? estimateDeliveryWindow(haversineKm(addressCoordinates, vendorCoordinates), Number(restaurant.averagePreparationMinutes ?? 25)).max
+      : Number(restaurant.deliveryTimeMax ?? 45);
 
     // Spec sections 15-18: the vendor's own setting decides whether this
     // order needs a human to press Accept, or the backend accepts it for
@@ -249,7 +258,7 @@ ordersRouter.post("/", requireAuth, async (req: AuthedRequest, res) => {
           deliveryAddress: body.deliveryAddress,
           deliveryOtp: generateOtp(),
           pickupOtp: generateOtp(),
-          estimatedDeliveryMinutes: restaurant.deliveryTimeMax,
+          estimatedDeliveryMinutes: estimatedDelivery,
           predictedReadyAt,
           dispatchAt,
           items: lines,
