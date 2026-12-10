@@ -10,7 +10,7 @@ import { emitOrderUpdate, emitToPartner } from "../lib/realtime.js";
 import { notifyUser, notifyUsers } from "../lib/push.js";
 import { getAutomationSettings } from "../lib/automationSettings.js";
 import { applyBannerDeal, loadBannerForCheckout, recordBannerClaim } from "../lib/bannerOffers.js";
-import { estimateDeliveryWindow, haversineKm, isValidCoordinate } from "../lib/geo.js";
+import { estimateDeliveryWindow, haversineKm, isValidCoordinate, ORDER_PREPARATION_MINUTES } from "../lib/geo.js";
 
 export const ordersRouter = Router();
 
@@ -30,7 +30,7 @@ async function resolveVendorAutomation(restaurant: any): Promise<{ mode: "MANUAL
   const settings = await getAutomationSettings();
   const rawMode = restaurant.autoAcceptanceMode as "MANUAL" | "AUTOMATIC" | "SMART_AUTOMATIC" | undefined;
   const mode = (restaurant.manualOrderAcceptance === false && (!rawMode || rawMode === "MANUAL") ? "AUTOMATIC" : rawMode ?? "MANUAL") as "MANUAL" | "AUTOMATIC" | "SMART_AUTOMATIC";
-  const preparationMinutes = Number(restaurant.averagePreparationMinutes ?? settings.vendor.defaultAveragePreparationMinutes) || settings.vendor.defaultAveragePreparationMinutes;
+  const preparationMinutes = ORDER_PREPARATION_MINUTES;
 
   if (mode === "AUTOMATIC") return { mode, preparationMinutes, reason: "Restaurant configured for automatic acceptance." };
   if (mode !== "SMART_AUTOMATIC" || !settings.vendor.smartAutoAcceptEnabled) return { mode: "MANUAL", preparationMinutes, reason: "Restaurant configured for manual acceptance." };
@@ -46,7 +46,7 @@ async function resolveVendorAutomation(restaurant: any): Promise<{ mode: "MANUAL
   const maxQueue = Number(restaurant.maximumQueue ?? settings.vendor.defaultMaximumQueue);
   if (activeCount >= Math.min(maxActive, maxQueue)) return { mode: "MANUAL", preparationMinutes, reason: "Kitchen queue is full." };
 
-  return { mode, preparationMinutes: preparationMinutes + Math.floor(activeCount / 3) * 5, reason: "Kitchen is open and below configured capacity." };
+  return { mode, preparationMinutes, reason: "Kitchen is open and below configured capacity." };
 }
 
 /**
@@ -215,10 +215,12 @@ ordersRouter.post("/", requireAuth, async (req: AuthedRequest, res) => {
       ? { latitude: Number(body.deliveryAddress.latitude), longitude: Number(body.deliveryAddress.longitude) }
       : null;
     const vendorCoordinates = { latitude: Number(restaurant.latitude), longitude: Number(restaurant.longitude) };
-    const estimatedDelivery = addressCoordinates && isValidCoordinate(addressCoordinates.latitude, addressCoordinates.longitude)
+    const hasCoordinates = addressCoordinates && isValidCoordinate(addressCoordinates.latitude, addressCoordinates.longitude)
       && isValidCoordinate(vendorCoordinates.latitude, vendorCoordinates.longitude)
-      ? estimateDeliveryWindow(haversineKm(addressCoordinates, vendorCoordinates), Number(restaurant.averagePreparationMinutes ?? 25)).max
-      : Number(restaurant.deliveryTimeMax ?? 45);
+    const initialDistanceKm = hasCoordinates ? haversineKm(addressCoordinates!, vendorCoordinates) : null;
+    const estimatedDelivery = initialDistanceKm !== null
+      ? estimateDeliveryWindow(initialDistanceKm).max
+      : ORDER_PREPARATION_MINUTES;
 
     // Spec sections 15-18: the vendor's own setting decides whether this
     // order needs a human to press Accept, or the backend accepts it for
@@ -259,6 +261,9 @@ ordersRouter.post("/", requireAuth, async (req: AuthedRequest, res) => {
           deliveryOtp: generateOtp(),
           pickupOtp: generateOtp(),
           estimatedDeliveryMinutes: estimatedDelivery,
+          liveEtaMinutes: estimatedDelivery,
+          remainingDistanceKm: initialDistanceKm === null ? null : Math.round(initialDistanceKm * 10) / 10,
+          averagePreparationMinutes: ORDER_PREPARATION_MINUTES,
           predictedReadyAt,
           dispatchAt,
           items: lines,
@@ -465,7 +470,7 @@ ordersRouter.post("/:id/transition", requireAuth, async (req: AuthedRequest, res
     const now = new Date();
     const update: Record<string, unknown> = { status: to };
     if (to === "PREPARING" || to === "VENDOR_ACCEPTED") {
-      const prep = Number(order.averagePreparationMinutes ?? order.estimatedDeliveryMinutes ?? 25) || 25;
+      const prep = ORDER_PREPARATION_MINUTES;
       update.predictedReadyAt = new Date(now.getTime() + prep * 60_000);
     }
     const push: Record<string, unknown> = {
@@ -715,6 +720,8 @@ export function toOrderDTO(o: any, viewer: any) {
     deliveryOtp: seesOtp ? o.deliveryOtp : null,
     pickupOtp: seesPickupOtp ? o.pickupOtp : null,
     estimatedDeliveryMinutes: o.estimatedDeliveryMinutes,
+    liveEtaMinutes: o.liveEtaMinutes ?? null,
+    remainingDistanceKm: o.remainingDistanceKm ?? null,
     deliveryPartner: o.partnerId
       ? { id: String(o.partnerId), name: o.partnerName, latitude: null as number | null, longitude: null as number | null }
       : null,

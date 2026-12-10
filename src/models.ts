@@ -995,7 +995,7 @@ const restaurantSchema = new Schema(
     autoAcceptanceMode: { type: String, enum: ["MANUAL", "AUTOMATIC", "SMART_AUTOMATIC"], default: "MANUAL" },
     temporaryBusyMode: { type: Boolean, default: false },
     maxSimultaneousOrders: { type: Number, default: 12 },
-    averagePreparationMinutes: { type: Number, default: 25 },
+    averagePreparationMinutes: { type: Number, default: 10 },
     maximumQueue: { type: Number, default: 20 },
   },
   opts,
@@ -1136,7 +1136,10 @@ const orderSchema = new Schema(
     // accepted, so a partner cannot self-report a collection that never
     // happened. Never sent to the customer or an unassigned partner.
     pickupOtp: { type: String, required: true },
-    estimatedDeliveryMinutes: { type: Number, default: 30 },
+    estimatedDeliveryMinutes: { type: Number, default: 10 },
+    liveEtaMinutes: { type: Number, default: null },
+    remainingDistanceKm: { type: Number, default: null },
+    averagePreparationMinutes: { type: Number, default: 10 },
     predictedReadyAt: { type: Date, default: null },
     dispatchAt: { type: Date, default: null },
     partnerEtaToStoreMinutes: { type: Number, default: null },

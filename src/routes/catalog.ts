@@ -3,7 +3,7 @@ import { Banner, Coupon, FoodItem, Restaurant } from "../models.js";
 import { ok, fail, escapeRegex } from "../lib/http.js";
 import { getPricingSettings } from "../lib/pricingSettings.js";
 import { bannerDealLabel, isBannerOfferOpen, loadBannerOfferItems, remainingClaims } from "../lib/bannerOffers.js";
-import { estimateDeliveryWindow, haversineKm, isValidCoordinate } from "../lib/geo.js";
+import { estimateDeliveryWindow, haversineKm, isValidCoordinate, ORDER_PREPARATION_MINUTES } from "../lib/geo.js";
 
 export const catalogRouter = Router();
 
@@ -25,10 +25,10 @@ function toRestaurantDTO(r: any, customerLocation?: CustomerLocation) {
   const hasVendorLocation = isValidCoordinate(Number(r.latitude), Number(r.longitude));
   const distanceKm = customerLocation && hasVendorLocation
     ? Math.round(haversineKm(customerLocation, { latitude: Number(r.latitude), longitude: Number(r.longitude) }) * 10) / 10
-    : r.distanceKm;
-  const eta = customerLocation && hasVendorLocation
-    ? estimateDeliveryWindow(distanceKm, Number(r.averagePreparationMinutes ?? 25))
-    : { min: r.deliveryTimeMin, max: r.deliveryTimeMax };
+    : null;
+  const eta = distanceKm !== null
+    ? estimateDeliveryWindow(distanceKm)
+    : { min: ORDER_PREPARATION_MINUTES, max: ORDER_PREPARATION_MINUTES + 10 };
   return {
     id: String(r._id),
     name: r.name,
@@ -38,9 +38,8 @@ function toRestaurantDTO(r: any, customerLocation?: CustomerLocation) {
     cuisines: r.cuisines ?? [],
     deliveryTimeMin: eta.min,
     deliveryTimeMax: eta.max,
-    // Distance is calculated per request from the customer's current GPS
-    // location. The stored legacy value is retained only for clients that
-    // have not yet started sending customer coordinates.
+    // Never show the stored legacy static distance; a value is present only
+    // when both this customer's location and the restaurant GPS are available.
     distanceKm,
     priceForOne: r.priceForOne,
     priceForTwo: r.priceForTwo,
@@ -55,7 +54,7 @@ function toRestaurantDTO(r: any, customerLocation?: CustomerLocation) {
     autoAcceptanceMode: r.autoAcceptanceMode ?? (r.manualOrderAcceptance === false ? "AUTOMATIC" : "MANUAL"),
     temporaryBusyMode: Boolean(r.temporaryBusyMode),
     maxSimultaneousOrders: r.maxSimultaneousOrders ?? 12,
-    averagePreparationMinutes: r.averagePreparationMinutes ?? 25,
+    averagePreparationMinutes: ORDER_PREPARATION_MINUTES,
     maximumQueue: r.maximumQueue ?? 20,
     status: r.status ?? "ACTIVE",
   };
