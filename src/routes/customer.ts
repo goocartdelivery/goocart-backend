@@ -1,5 +1,5 @@
 import { Router } from "express";
-import { AuditLog, CatalogCategory, Order, OrderRating, PricingRule, Product, Restaurant, ServiceConfig, ServiceOrder, SupportTicket, User, nextSequence } from "../models.js";
+import { AuditLog, CatalogCategory, Order, OrderRating, PricingRule, Product, Restaurant, ServiceConfig, ServiceOrder, Setting, SupportTicket, User, nextSequence } from "../models.js";
 import { requireAuth, type AuthedRequest } from "../lib/auth.js";
 import { ok, fail } from "../lib/http.js";
 import { haversineKm, isValidCoordinate } from "../lib/geo.js";
@@ -310,6 +310,7 @@ const SERVICE_NAMES: Record<string, string> = {
 // way food-order tracking already does.
 const serviceOrderDTO = (o: any, partnerMap?: Map<string, any>) => {
   const partnerExtra = o.partnerId ? partnerMap?.get(String(o.partnerId)) : null;
+  const trackingActive = !["DELIVERED", "COMPLETED", "CANCELLED", "CANCELED", "REJECTED", "FAILED", "EXPIRED"].includes(String(o.status ?? "").toUpperCase());
   return {
     id: String(o._id), reference: o.reference, service: o.service, vendorName: o.vendorName, status: o.status,
     total: o.total, details: o.details ?? {},
@@ -320,6 +321,9 @@ const serviceOrderDTO = (o: any, partnerMap?: Map<string, any>) => {
           vehicleType: partnerExtra?.vehicleType ?? null,
           vehicleNumber: partnerExtra?.vehicleNumber ?? null,
           partnerRating: partnerExtra?.partnerRating ?? null,
+          latitude: trackingActive && isValidCoordinate(partnerExtra?.currentLatitude, partnerExtra?.currentLongitude) ? partnerExtra.currentLatitude : null,
+          longitude: trackingActive && isValidCoordinate(partnerExtra?.currentLatitude, partnerExtra?.currentLongitude) ? partnerExtra.currentLongitude : null,
+          locationUpdatedAt: trackingActive ? partnerExtra?.locationUpdatedAt ?? null : null,
         }
       : null,
     createdAt: o.createdAt, updatedAt: o.updatedAt,
@@ -499,12 +503,22 @@ customerRouter.get("/service-orders", requireAuth, async (req: AuthedRequest, re
     const orders: any[] = await ServiceOrder.find({ customerId: req.user!._id }).sort({ createdAt: -1 }).limit(200).lean();
     const partnerIds = [...new Set(orders.map((o) => o.partnerId).filter(Boolean).map(String))];
     const partners = partnerIds.length
-      ? await User.find({ _id: { $in: partnerIds } }, { photoUrl: 1, vehicleType: 1, vehicleNumber: 1, partnerRating: 1, partnerRatingCount: 1 }).lean()
+      ? await User.find({ _id: { $in: partnerIds } }, { photoUrl: 1, vehicleType: 1, vehicleNumber: 1, partnerRating: 1, partnerRatingCount: 1, currentLatitude: 1, currentLongitude: 1, locationUpdatedAt: 1 }).lean()
       : [];
     const partnerMap = new Map(partners.map((p: any) => [String(p._id), p]));
     res.json(ok({ orders: orders.map((o) => serviceOrderDTO(o, partnerMap)) }));
   } catch (e) {
     res.status(500).json(fail("SERVICE_ORDERS_UNAVAILABLE", e instanceof Error ? e.message : "Unable to load your activity"));
+  }
+});
+
+customerRouter.get("/store-location", async (_req, res) => {
+  try {
+    const row: any = await Setting.findById("store_location").lean();
+    const value = row?.value;
+    res.json(ok({ location: value ? { name: value.name, address: value.address, latitude: value.latitude, longitude: value.longitude } : null }));
+  } catch (e) {
+    res.status(500).json(fail("STORE_LOCATION_UNAVAILABLE", e instanceof Error ? e.message : "Unable to load the store location"));
   }
 });
 
@@ -557,6 +571,11 @@ customerRouter.post("/service-orders", requireAuth, async (req: AuthedRequest, r
     // vendor — preserving the existing per-service and single-vendor rules.
     const STORE_SERVICES = new Set(["Grocery", "Vegetables", "Mart", "Medicine", "Meat"]);
     const isStoreOrder = STORE_SERVICES.has(service);
+    const storeLocationRow: any = isStoreOrder ? await Setting.findById("store_location").lean() : null;
+    const storeLocation = storeLocationRow?.value;
+    if (isStoreOrder && !isValidCoordinate(storeLocation?.latitude, storeLocation?.longitude)) {
+      return res.status(409).json(fail("STORE_LOCATION_NOT_CONFIGURED", "Goocart's store pickup location is not set yet. Please contact support."));
+    }
 
     const lines: any[] = [];
     for (const entry of requested) {
@@ -637,6 +656,14 @@ customerRouter.post("/service-orders", requireAuth, async (req: AuthedRequest, r
           services: distinctServices, serviceGroup: "GoCart Store",
           prescriptionRequired: rxLines.length > 0, prescriptionProvided: rxLines.length ? body.prescriptionProvided === true : undefined,
           address: body.address ?? null,
+          ...(isStoreOrder ? {
+            pickup: storeLocation.address || "Goocart Store",
+            pickupLatitude: storeLocation.latitude,
+            pickupLongitude: storeLocation.longitude,
+            drop: [body.address?.house, body.address?.street, body.address?.area, body.address?.city, body.address?.pincode].filter(Boolean).join(", "),
+            dropLatitude: body.address?.latitude,
+            dropLongitude: body.address?.longitude,
+          } : {}),
           bill: {
             itemTotal: subtotal,
             restaurantDiscount: 0,

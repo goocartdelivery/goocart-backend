@@ -1,7 +1,7 @@
 import { Router } from "express";
 import multer from "multer";
 import crypto from "node:crypto";
-import { AuditLog, Banner, CatalogCategory, CatalogServiceCategory, Coupon, FoodItem, Order, PricingRule, Product, Restaurant, ServiceOrder, Session, SupportTicket, User, nextSequence } from "../models.js";
+import { AuditLog, Banner, CatalogCategory, CatalogServiceCategory, Coupon, FoodItem, Order, PricingRule, Product, Restaurant, ServiceOrder, Session, Setting, SupportTicket, User, nextSequence } from "../models.js";
 import { canAdmin, canTelecaller, hashPassword, revokeAllSessions, type AuthedRequest } from "../lib/auth.js";
 import { ok, fail } from "../lib/http.js";
 import { isBannerService, uploadBannerImage } from "../lib/s3.js";
@@ -47,6 +47,36 @@ adminRouter.use((req: AuthedRequest, res, next) => {
     return res.status(403).json(fail("FORBIDDEN", "Telecallers can only place and manage phone orders."));
   }
   return res.status(403).json(fail("FORBIDDEN", "Admin access required"));
+});
+
+adminRouter.get("/store-location", async (_req, res) => {
+  try {
+    const row: any = await Setting.findById("store_location").lean();
+    const value = row?.value;
+    res.json(ok({ location: value ? { name: value.name, address: value.address, latitude: value.latitude, longitude: value.longitude } : null }));
+  } catch (e) {
+    res.status(500).json(fail("STORE_LOCATION_UNAVAILABLE", e instanceof Error ? e.message : "Unable to load store location"));
+  }
+});
+
+adminRouter.patch("/store-location", async (req: AuthedRequest, res) => {
+  try {
+    const latitude = Number(req.body?.latitude);
+    const longitude = Number(req.body?.longitude);
+    if (!isValidCoordinate(latitude, longitude)) return res.status(400).json(fail("INVALID_LOCATION", "A valid latitude and longitude are required."));
+    const location = {
+      name: "Goocart Office / Store",
+      address: String(req.body?.address ?? "Goocart Office / Store").trim().slice(0, 200) || "Goocart Office / Store",
+      latitude,
+      longitude,
+      updatedAt: new Date(),
+      updatedBy: String(req.user!._id),
+    };
+    await Setting.findOneAndUpdate({ _id: "store_location" }, { $set: { value: location } }, { upsert: true, new: true });
+    res.json(ok({ location }, "Goocart store location saved"));
+  } catch (e) {
+    res.status(500).json(fail("STORE_LOCATION_SAVE_FAILED", e instanceof Error ? e.message : "Could not save store location"));
+  }
 });
 
 const VENDOR_ROLES = ["VENDOR_OWNER", "VENDOR_MANAGER", "VENDOR_STAFF"];
