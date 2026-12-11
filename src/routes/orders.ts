@@ -10,7 +10,7 @@ import { emitOrderUpdate, emitToPartner } from "../lib/realtime.js";
 import { notifyUser, notifyUsers } from "../lib/push.js";
 import { getAutomationSettings } from "../lib/automationSettings.js";
 import { applyBannerDeal, loadBannerForCheckout, recordBannerClaim } from "../lib/bannerOffers.js";
-import { estimateDeliveryWindow, haversineKm, isValidCoordinate, ORDER_PREPARATION_MINUTES } from "../lib/geo.js";
+import { estimateDeliveryWindow, haversineKm, isValidCoordinate, ORDER_PREPARATION_MINUTES, parseCoordinate } from "../lib/geo.js";
 
 export const ordersRouter = Router();
 
@@ -212,12 +212,15 @@ ordersRouter.post("/", requireAuth, async (req: AuthedRequest, res) => {
     const orderNumber = generateOrderNumber(await nextSequence("orderNumber"));
     const now = new Date();
     const addressCoordinates = body.deliveryAddress && typeof body.deliveryAddress === "object"
-      ? { latitude: Number(body.deliveryAddress.latitude), longitude: Number(body.deliveryAddress.longitude) }
+      ? { latitude: parseCoordinate(body.deliveryAddress.latitude), longitude: parseCoordinate(body.deliveryAddress.longitude) }
       : null;
     const vendorCoordinates = { latitude: Number(restaurant.latitude), longitude: Number(restaurant.longitude) };
-    const hasCoordinates = addressCoordinates && isValidCoordinate(addressCoordinates.latitude, addressCoordinates.longitude)
+    const hasCoordinates = addressCoordinates && addressCoordinates.latitude !== null && addressCoordinates.longitude !== null
+      && isValidCoordinate(addressCoordinates.latitude, addressCoordinates.longitude)
       && isValidCoordinate(vendorCoordinates.latitude, vendorCoordinates.longitude)
-    const initialDistanceKm = hasCoordinates ? haversineKm(addressCoordinates!, vendorCoordinates) : null;
+    const initialDistanceKm = hasCoordinates
+      ? haversineKm({ latitude: addressCoordinates!.latitude!, longitude: addressCoordinates!.longitude! }, vendorCoordinates)
+      : null;
     const estimatedDelivery = initialDistanceKm !== null
       ? estimateDeliveryWindow(initialDistanceKm).max
       : ORDER_PREPARATION_MINUTES;

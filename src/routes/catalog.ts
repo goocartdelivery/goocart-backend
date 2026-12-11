@@ -3,7 +3,7 @@ import { Banner, Coupon, FoodItem, Restaurant } from "../models.js";
 import { ok, fail, escapeRegex } from "../lib/http.js";
 import { getPricingSettings } from "../lib/pricingSettings.js";
 import { bannerDealLabel, isBannerOfferOpen, loadBannerOfferItems, remainingClaims } from "../lib/bannerOffers.js";
-import { estimateDeliveryWindow, haversineKm, isValidCoordinate, ORDER_PREPARATION_MINUTES } from "../lib/geo.js";
+import { estimateDeliveryWindow, haversineKm, isValidCoordinate, ORDER_PREPARATION_MINUTES, parseCoordinate } from "../lib/geo.js";
 
 export const catalogRouter = Router();
 
@@ -15,9 +15,9 @@ export function customerLocationFromQuery(query: Record<string, unknown>): Custo
   const rawLat = query.latitude ?? query.lat;
   const rawLng = query.longitude ?? query.lng;
   if (rawLat === undefined && rawLng === undefined) return undefined;
-  const latitude = Number(rawLat);
-  const longitude = Number(rawLng);
-  if (!isValidCoordinate(latitude, longitude)) throw new Error("INVALID_CUSTOMER_LOCATION");
+  const latitude = parseCoordinate(rawLat);
+  const longitude = parseCoordinate(rawLng);
+  if (latitude === null || longitude === null || !isValidCoordinate(latitude, longitude)) throw new Error("INVALID_CUSTOMER_LOCATION");
   return { latitude, longitude };
 }
 
@@ -51,6 +51,8 @@ function toRestaurantDTO(r: any, customerLocation?: CustomerLocation) {
     address: r.address ?? "",
     latitude: r.latitude,
     longitude: r.longitude,
+    locationSource: r.locationSource ?? "UNKNOWN",
+    locationCapturedAt: r.locationCapturedAt ?? null,
     offers: (r.offers ?? []).map((o: any) => ({ id: String(o._id), title: o.title, description: o.description ?? null })),
     manualOrderAcceptance: r.manualOrderAcceptance !== false,
     autoAcceptanceMode: r.autoAcceptanceMode ?? (r.manualOrderAcceptance === false ? "AUTOMATIC" : "MANUAL"),
@@ -102,9 +104,10 @@ catalogRouter.get("/restaurants", async (req, res) => {
     if (req.query.withOffers === "true") filter["offers.0"] = { $exists: true };
 
     const rows = await Restaurant.find(filter).sort({ isOpen: -1, rating: -1 }).lean();
-    const restaurants = rows
+    let restaurants = rows
       .map((row: any) => toRestaurantDTO(row, customerLocation))
       .filter((row: any) => !req.query.maxDeliveryMinutes || row.deliveryTimeMax <= Number(req.query.maxDeliveryMinutes));
+    if (customerLocation) restaurants = restaurants.sort((a: any, b: any) => (a.distanceKm ?? Number.POSITIVE_INFINITY) - (b.distanceKm ?? Number.POSITIVE_INFINITY));
     res.json(ok({ restaurants }));
   } catch (e) {
     if (e instanceof Error && e.message === "INVALID_CUSTOMER_LOCATION") return res.status(400).json(fail("INVALID_LOCATION", "Provide valid customer latitude and longitude."));
@@ -157,7 +160,11 @@ catalogRouter.get("/search", async (req, res) => {
 
     res.json(
       ok({
-        restaurants: restaurants.map((row: any) => toRestaurantDTO(row, customerLocation)),
+        restaurants: restaurants
+          .map((row: any) => toRestaurantDTO(row, customerLocation))
+          .sort((a: any, b: any) => customerLocation
+            ? (a.distanceKm ?? Number.POSITIVE_INFINITY) - (b.distanceKm ?? Number.POSITIVE_INFINITY)
+            : b.rating - a.rating),
         items: items.map((i: any) => ({
           id: String(i._id),
           restaurantId: String(i.restaurantId),

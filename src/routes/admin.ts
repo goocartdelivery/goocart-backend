@@ -9,7 +9,7 @@ import { bannerDealLabel, parseBannerDeal } from "../lib/bannerOffers.js";
 import { customerLocationFromQuery, toFoodItemDTO, toRestaurantDTO } from "./catalog.js";
 import { toOrderDTO } from "./orders.js";
 import { VENDOR_PERMISSIONS, TERMINAL_STATUSES, generateOrderNumber, generateOtp, type OrderStatus } from "../lib/orderState.js";
-import { isValidCoordinate } from "../lib/geo.js";
+import { isValidCoordinate, parseCoordinate } from "../lib/geo.js";
 import { resolveVendorLocation } from "../lib/geocode.js";
 import { emitToAdmin, emitOrderUpdate } from "../lib/realtime.js";
 import { notifyUser, notifyUsers } from "../lib/push.js";
@@ -235,13 +235,26 @@ adminRouter.post("/restaurants", async (req: AuthedRequest, res) => {
     if (await User.exists({ email: ownerEmail })) return res.status(409).json(fail("EMAIL_TAKEN", "An account with this owner email already exists."));
     if (ownerUsername && (await User.exists({ username: ownerUsername }))) return res.status(409).json(fail("USERNAME_TAKEN", "This username is already in use."));
 
-    // Coordinates are derived from the address instead of asking an admin to
-    // look them up manually — see lib/geocode.ts. Address text is always stored;
-    // if lookup fails we keep a service-area default so onboarding still succeeds.
-    const locationQuery = [address, area].filter(Boolean).join(", ");
-    const location = await resolveVendorLocation(locationQuery);
-    if (!isValidCoordinate(location.latitude, location.longitude)) {
-      return res.status(400).json(fail("GEOCODE_FAILED", "Could not determine this vendor's location from the address. Include the city and pincode."));
+    const hasLatitude = body.latitude !== undefined && body.latitude !== "";
+    const hasLongitude = body.longitude !== undefined && body.longitude !== "";
+    if (hasLatitude !== hasLongitude) return res.status(400).json(fail("INVALID_LOCATION", "Provide both latitude and longitude."));
+    let location: { latitude: number; longitude: number };
+    let locationSource: "MANUAL" | "GEOCODED";
+    if (hasLatitude && hasLongitude) {
+      const latitude = parseCoordinate(body.latitude);
+      const longitude = parseCoordinate(body.longitude);
+      if (latitude === null || longitude === null || !isValidCoordinate(latitude, longitude)) {
+        return res.status(400).json(fail("INVALID_LOCATION", "Enter valid decimal latitude and longitude for the business location."));
+      }
+      location = { latitude, longitude };
+      locationSource = "MANUAL";
+    } else {
+      const locationQuery = [address, area].filter(Boolean).join(", ");
+      location = await resolveVendorLocation(locationQuery);
+      if (!isValidCoordinate(location.latitude, location.longitude)) {
+        return res.status(400).json(fail("GEOCODE_FAILED", "Could not determine this vendor's location from the address. Include the city and pincode or provide exact coordinates."));
+      }
+      locationSource = "GEOCODED";
     }
 
     const slugBase = name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "") || "vendor";
@@ -256,6 +269,8 @@ adminRouter.post("/restaurants", async (req: AuthedRequest, res) => {
       address,
       latitude: location.latitude,
       longitude: location.longitude,
+      locationSource,
+      locationCapturedAt: null,
       businessType: body.businessType ?? null,
       gst: body.gst ?? null,
       pan: body.pan ?? null,
@@ -318,10 +333,20 @@ adminRouter.patch("/restaurants/:id", async (req: AuthedRequest, res) => {
       if (!Number.isFinite(commissionPercent) || commissionPercent < 0 || commissionPercent > 100) return res.status(400).json(fail("INVALID_COMMISSION", "Commission rate must be between 0 and 100."));
     }
 
-    // Coordinates are derived from the address, not editable directly — see
-    // lib/geocode.ts. Re-geocode only when the address/area actually changed.
+    const hasLatitude = req.body?.latitude !== undefined;
+    const hasLongitude = req.body?.longitude !== undefined;
+    if (hasLatitude !== hasLongitude) return res.status(400).json(fail("INVALID_LOCATION", "Provide both latitude and longitude."));
     let newLocation: { latitude: number; longitude: number } | null = null;
-    if (req.body?.address !== undefined || req.body?.area !== undefined) {
+    let newLocationSource: "MANUAL" | "GEOCODED" | null = null;
+    if (hasLatitude && hasLongitude) {
+      const latitude = parseCoordinate(req.body.latitude);
+      const longitude = parseCoordinate(req.body.longitude);
+      if (latitude === null || longitude === null || !isValidCoordinate(latitude, longitude)) {
+        return res.status(400).json(fail("INVALID_LOCATION", "Enter valid decimal latitude and longitude for the business location."));
+      }
+      newLocation = { latitude, longitude };
+      newLocationSource = "MANUAL";
+    } else if (req.body?.address !== undefined || req.body?.area !== undefined) {
       const address = req.body?.address !== undefined ? String(req.body.address).trim() : restaurant.address;
       const area = req.body?.area !== undefined ? String(req.body.area).trim() : restaurant.area;
       if (!address) return res.status(400).json(fail("INVALID_ADDRESS", "Enter the vendor's address."));
@@ -330,6 +355,7 @@ adminRouter.patch("/restaurants/:id", async (req: AuthedRequest, res) => {
       if (!isValidCoordinate(newLocation.latitude, newLocation.longitude)) {
         return res.status(400).json(fail("GEOCODE_FAILED", "Could not determine this vendor's location from the address. Include the city and pincode."));
       }
+      newLocationSource = "GEOCODED";
     }
 
     const before = restaurant.toObject();
@@ -339,6 +365,8 @@ adminRouter.patch("/restaurants/:id", async (req: AuthedRequest, res) => {
     if (newLocation) {
       restaurant.latitude = newLocation.latitude;
       restaurant.longitude = newLocation.longitude;
+      restaurant.locationSource = newLocationSource!;
+      restaurant.locationCapturedAt = null;
     }
     await restaurant.save();
     await audit(req, "vendor.edit", "restaurant", req.params.id, before, restaurant.toObject());

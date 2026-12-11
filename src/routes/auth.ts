@@ -20,7 +20,7 @@ import {
 } from "../lib/auth.js";
 import { ok, fail, EMAIL_RE, PHONE_RE, normalizePhoneNumber } from "../lib/http.js";
 import { verifyFirebaseIdToken } from "../lib/firebase.js";
-import { isValidCoordinate } from "../lib/geo.js";
+import { isValidCoordinate, parseCoordinate } from "../lib/geo.js";
 import { uploadVendorLogo } from "../lib/s3.js";
 import { VENDOR_PERMISSIONS } from "../lib/orderState.js";
 import {
@@ -162,9 +162,9 @@ authRouter.post("/login", authAttemptLimiter, handleLogin);
 
 // Vendor self-registration is multipart/form-data: ownerName, businessName,
 // phone, email, password, confirmPassword, latitude, longitude,
-// gpsCapturedAt (ISO timestamp), and file (business logo). Coordinates must
-// come from a fresh device GPS capture; this endpoint never geocodes a typed
-// address or accepts a fallback location.
+// locationSource (GPS or MANUAL), gpsCapturedAt for GPS captures, and file
+// (business logo). Manual coordinates must be supplied as exact decimal
+// latitude/longitude; addresses are never geocoded.
 authRouter.post("/vendor/register", authAttemptLimiter, (req, res, next) => {
   vendorLogoUpload.single("file")(req as never, res as never, (err: unknown) => {
     if (err) return res.status(400).json(fail("UPLOAD_FAILED", err instanceof Error ? err.message : "Logo upload failed"));
@@ -179,8 +179,9 @@ authRouter.post("/vendor/register", authAttemptLimiter, (req, res, next) => {
     const password = String(body.password ?? "");
     const confirmPassword = String(body.confirmPassword ?? "");
     const phoneResult = normalizePhoneNumber(String(body.phone ?? ""));
-    const latitude = Number(body.latitude);
-    const longitude = Number(body.longitude);
+    const latitude = parseCoordinate(body.latitude);
+    const longitude = parseCoordinate(body.longitude);
+    const locationSource = String(body.locationSource ?? "GPS").trim().toUpperCase();
     const gpsCapturedAt = new Date(String(body.gpsCapturedAt ?? ""));
     const file = (req as Request & { file?: Express.Multer.File }).file;
 
@@ -191,10 +192,15 @@ authRouter.post("/vendor/register", authAttemptLimiter, (req, res, next) => {
     if (password.length < 8) return res.status(400).json(fail("WEAK_PASSWORD", "Password must be at least 8 characters."));
     if (password !== confirmPassword) return res.status(400).json(fail("PASSWORD_MISMATCH", "Password and confirmation do not match."));
     if (!file?.buffer?.length) return res.status(400).json(fail("LOGO_REQUIRED", "Upload a business logo."));
-    if (!isValidCoordinate(latitude, longitude)) return res.status(400).json(fail("LIVE_GPS_REQUIRED", "Allow location access and capture your current GPS location."));
-    const gpsAgeMs = Date.now() - gpsCapturedAt.getTime();
-    if (!Number.isFinite(gpsAgeMs) || gpsAgeMs < -30_000 || gpsAgeMs > 120_000) {
-      return res.status(400).json(fail("STALE_GPS", "Capture your live GPS location again before registering."));
+    if (latitude === null || longitude === null || !isValidCoordinate(latitude, longitude)) return res.status(400).json(fail("INVALID_LOCATION", "Enter valid decimal latitude and longitude for the business location."));
+    if (locationSource !== "GPS" && locationSource !== "MANUAL") {
+      return res.status(400).json(fail("INVALID_LOCATION_SOURCE", "Choose live GPS or enter exact business coordinates."));
+    }
+    if (locationSource === "GPS") {
+      const gpsAgeMs = Date.now() - gpsCapturedAt.getTime();
+      if (!Number.isFinite(gpsAgeMs) || gpsAgeMs < -30_000 || gpsAgeMs > 120_000) {
+        return res.status(400).json(fail("STALE_GPS", "Capture your live GPS location again before registering."));
+      }
     }
     if (await User.exists({ email })) return res.status(409).json(fail("EMAIL_TAKEN", "An account with this email already exists."));
     if (await User.exists({ phone: phoneResult.normalized })) return res.status(409).json(fail("PHONE_TAKEN", "An account with this phone number already exists."));
@@ -208,6 +214,8 @@ authRouter.post("/vendor/register", authAttemptLimiter, (req, res, next) => {
       imageUrl,
       latitude,
       longitude,
+      locationSource,
+      locationCapturedAt: locationSource === "GPS" ? gpsCapturedAt : null,
       address: "",
       area: "",
       status: "ACTIVE",
@@ -231,7 +239,7 @@ authRouter.post("/vendor/register", authAttemptLimiter, (req, res, next) => {
       return res.status(201).json(ok({
         user: publicUser(user),
         token,
-        restaurant: { id: String(restaurant._id), name: restaurant.name, imageUrl: restaurant.imageUrl, latitude, longitude },
+        restaurant: { id: String(restaurant._id), name: restaurant.name, imageUrl: restaurant.imageUrl, latitude, longitude, locationSource },
       }, "Vendor account created"));
     } catch (error) {
       await Restaurant.deleteOne({ _id: restaurant._id });

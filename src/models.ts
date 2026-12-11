@@ -974,6 +974,8 @@ const restaurantSchema = new Schema(
     area: { type: String, default: "" },
     latitude: { type: Number, default: 0 },
     longitude: { type: Number, default: 0 },
+    locationSource: { type: String, enum: ["GPS", "MANUAL", "GEOCODED", "UNKNOWN"], default: "UNKNOWN" },
+    locationCapturedAt: { type: Date, default: null },
     offers: { type: [offerSchema], default: [] },
     categories: { type: [categorySchema], default: [] },
 
