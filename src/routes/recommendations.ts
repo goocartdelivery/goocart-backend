@@ -24,7 +24,7 @@ recommendationsRouter.post("/behavior", requireAuth, async (req: AuthedRequest, 
   try {
     const body: Record<string, unknown> = (req.body ?? {}) as Record<string, unknown>;
     const categoryRaw = String(body.category ?? "").toLowerCase();
-    if (!isRecCategory(categoryRaw)) return res.status(400).json(fail("INVALID_CATEGORY", "category must be food, grocery, vegetables or mart."));
+    if (!isRecCategory(categoryRaw)) return res.status(400).json(fail("INVALID_CATEGORY", "category must be food, grocery, vegetables, mart or meat."));
     const category: RecCategory = categoryRaw;
 
     if (body.type === "search") {
@@ -70,7 +70,7 @@ recommendationsRouter.post("/behavior", requireAuth, async (req: AuthedRequest, 
 recommendationsRouter.get("/recommendations", async (req: AuthedRequest, res) => {
   try {
     const categoryRaw = String(req.query.category ?? "food").toLowerCase();
-    if (!isRecCategory(categoryRaw)) return res.status(400).json(fail("INVALID_CATEGORY", "category must be food, grocery, vegetables or mart."));
+    if (!isRecCategory(categoryRaw)) return res.status(400).json(fail("INVALID_CATEGORY", "category must be food, grocery, vegetables, mart or meat."));
     const category: RecCategory = categoryRaw;
     const result = await getRecommendations(req.user?._id ?? null, category);
     const limit = Math.min(50, Math.max(1, Number(req.query.limit) || result.items.length));

@@ -1340,7 +1340,7 @@ const bannerSchema = new Schema(
     // BUY_X_GET_Y uses buyQty/getQty (e.g. 1/1 = B1G1, 2/1 = B2G1).
     dealType: {
       type: String,
-      enum: ["NONE", "PERCENT_OFF", "FLAT_OFF", "FREE_DELIVERY", "BUY_X_GET_Y"],
+      enum: ["NONE", "PERCENT_OFF", "FLAT_OFF", "FIXED_PRICE", "FREE_DELIVERY", "BUY_X_GET_Y"],
       default: "NONE",
     },
     dealValue: { type: Number, default: 0, min: 0 }, // % or ₹ depending on dealType

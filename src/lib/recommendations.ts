@@ -9,18 +9,19 @@ import {
 
 // --- Personalization engine ------------------------------------------------
 // Deterministic, data-driven "Recommended for You" scoring across Food,
-// Grocery, Vegetables and Mart. Nothing here is randomised or a stale
+// Grocery, Vegetables, Mart and Meat. Nothing here is randomised or a stale
 // "popular-only" list: every personalised score is derived from the user's own
 // persisted search history and behaviour events (view / add-to-cart / purchase
 // / favourite), weighted by recency, isolated per category, and filtered to
 // currently available items only.
 
-export type RecCategory = "food" | "grocery" | "vegetables" | "mart";
+export type RecCategory = "food" | "grocery" | "vegetables" | "mart" | "meat";
 
 const CATEGORY_SERVICE: Record<Exclude<RecCategory, "food">, string> = {
   grocery: "Grocery",
   vegetables: "Vegetables",
   mart: "Mart",
+  meat: "Meat",
 };
 
 // Weight per behaviour type. Purchase is the strongest signal (the user paid
@@ -45,7 +46,7 @@ const REASON_ORDER: [string, string][] = [
 ];
 
 export function isRecCategory(value: string): value is RecCategory {
-  return value === "food" || value === "grocery" || value === "vegetables" || value === "mart";
+  return value === "food" || value === "grocery" || value === "vegetables" || value === "mart" || value === "meat";
 }
 
 // Normalisation used both when persisting search history and when scoring:

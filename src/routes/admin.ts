@@ -2481,6 +2481,9 @@ adminRouter.post("/banners", async (req: AuthedRequest, res) => {
 
     const deal = linkType === "PRODUCTS" ? parseBannerDeal(body) : parseBannerDeal({ dealType: "NONE" });
     if ("error" in deal) return res.status(400).json(fail("INVALID_DEAL", deal.error));
+    if (deal.dealType === "FIXED_PRICE" && (service === "FOOD" || productIds.length !== 15)) {
+      return res.status(400).json(fail("INVALID_BUNDLE", "A fixed-price combo needs exactly 15 selected store products; Food banners cannot use this offer type."));
+    }
 
     const banner = await Banner.create({
       imageUrl,
@@ -2583,6 +2586,9 @@ adminRouter.patch("/banners/:id", async (req: AuthedRequest, res) => {
         getQty: body.getQty ?? banner.getQty,
       });
       if ("error" in deal) return res.status(400).json(fail("INVALID_DEAL", deal.error));
+      if (deal.dealType === "FIXED_PRICE" && (banner.service === "FOOD" || banner.productIds.length !== 15)) {
+        return res.status(400).json(fail("INVALID_BUNDLE", "A fixed-price combo needs exactly 15 selected store products; Food banners cannot use this offer type."));
+      }
       banner.dealType = deal.dealType;
       banner.dealValue = deal.dealValue;
       banner.buyQty = deal.buyQty;

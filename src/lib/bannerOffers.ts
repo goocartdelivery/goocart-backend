@@ -174,7 +174,7 @@ export async function recordBannerClaim(opts: {
   return Boolean(updated);
 }
 
-export const BANNER_DEAL_TYPES = ["NONE", "PERCENT_OFF", "FLAT_OFF", "FREE_DELIVERY", "BUY_X_GET_Y"] as const;
+export const BANNER_DEAL_TYPES = ["NONE", "PERCENT_OFF", "FLAT_OFF", "FIXED_PRICE", "FREE_DELIVERY", "BUY_X_GET_Y"] as const;
 export type BannerDealType = (typeof BANNER_DEAL_TYPES)[number];
 
 export type BannerDeal = {
@@ -204,6 +204,11 @@ export function parseBannerDeal(body: {
   } else if (dealType === "FLAT_OFF") {
     if (dealValue <= 0) return { error: "Enter how much ₹ off this offer gives." };
     dealValue = Math.round(dealValue);
+  } else if (dealType === "FIXED_PRICE") {
+    if (dealValue <= 0) return { error: "Enter the fixed combo price." };
+    dealValue = Math.round(dealValue);
+    buyQty = 15;
+    getQty = 1;
   } else if (dealType === "FREE_DELIVERY" || dealType === "NONE") {
     dealValue = 0;
     buyQty = 1;
@@ -221,6 +226,7 @@ export function bannerDealLabel(deal: Partial<BannerDeal> | null | undefined): s
   if (deal.dealType === "FREE_DELIVERY") return "Free delivery";
   if (deal.dealType === "PERCENT_OFF") return `${Number(deal.dealValue) || 0}% off`;
   if (deal.dealType === "FLAT_OFF") return `₹${Number(deal.dealValue) || 0} off`;
+  if (deal.dealType === "FIXED_PRICE") return `15-item combo for ₹${Number(deal.dealValue) || 0}`;
   if (deal.dealType === "BUY_X_GET_Y") {
     const buy = Number(deal.buyQty) || 1;
     const get = Number(deal.getQty) || 1;
@@ -254,6 +260,14 @@ export function applyBannerDeal(
 
   const eligibleSubtotal = eligible.reduce((s, l) => s + l.lineTotal, 0);
   const label = bannerDealLabel(deal);
+
+  if (deal.dealType === "FIXED_PRICE") {
+    const uniqueEligibleIds = new Set(eligible.map((line) => String(line.productId)));
+    const completePack = offerIds.size === 15 && eligible.length === 15 && uniqueEligibleIds.size === 15 && eligible.every((line) => line.quantity === 1);
+    if (!completePack) return empty;
+    const discount = Math.max(0, Math.round(eligibleSubtotal) - Math.round(deal.dealValue));
+    return { discount, freeDelivery: false, label };
+  }
 
   if (deal.dealType === "FREE_DELIVERY") {
     return { discount: 0, freeDelivery: true, label };
