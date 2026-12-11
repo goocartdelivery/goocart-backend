@@ -234,8 +234,10 @@ async function buildSnapshot(user: any, opts: SnapshotPageOpts = {}) {
       description: p.description,
       image_url: p.imageUrl ?? null,
       price: p.price,
+      comboPrice: p.price,
       mrp: p.mrp ?? null,
       unit: p.unit ?? null,
+      quantity: p.unit ?? null,
       category: p.category ?? "",
       prescription_required: Boolean(p.prescriptionRequired ?? false),
       stock: p.stock,
@@ -315,9 +317,10 @@ portalRouter.post("/", requireAuth, async (req: AuthedRequest, res) => {
         const service = String(body.service);
         const name = String(body.name ?? "").trim();
         const description = String(body.description ?? "").trim();
-        const price = Number(body.price);
+        const price = Number(body.comboPrice ?? body.price);
         const stock = Math.floor(Number(body.stock));
-        if (!COMMERCE.includes(service) || name.length < 2 || description.length < 3 || !Number.isFinite(price) || price <= 0 || !Number.isInteger(stock) || stock < 0) {
+        const mrp = body.mrp === undefined || body.mrp === null || body.mrp === "" ? null : Number(body.mrp);
+        if (!COMMERCE.includes(service) || name.length < 2 || description.length < 3 || !Number.isFinite(price) || price <= 0 || (mrp !== null && (!Number.isFinite(mrp) || mrp < price)) || !Number.isInteger(stock) || stock < 0) {
           return res.status(400).json(fail("INVALID_PRODUCT", "Enter valid product details"));
         }
         const doc = await Product.create({
@@ -328,8 +331,8 @@ portalRouter.post("/", requireAuth, async (req: AuthedRequest, res) => {
           description,
           price,
           stock,
-          mrp: body.mrp ? Number(body.mrp) : null,
-          unit: String(body.unit ?? ""),
+          mrp,
+          unit: String(body.quantity ?? body.unit ?? ""),
           category: String(body.category ?? ""),
           prescriptionRequired: body.prescriptionRequired === true,
           eta: String(body.eta ?? "30–45 min"),

@@ -460,7 +460,7 @@ customerRouter.get("/services/:key/products", async (req, res) => {
     const filter: Record<string, unknown> = { service, stock: { $gt: 0 } };
     if (category) filter.category = category;
     const products = await Product.find(filter).sort({ vendorName: 1, name: 1 }).lean();
-    res.json(ok({ products: (products as any[]).map((p) => ({ id: String(p._id), service: p.service, vendorId: String(p.vendorId), vendorName: p.vendorName, name: p.name, description: p.description, imageUrl: p.imageUrl ?? null, price: p.price, mrp: p.mrp ?? null, unit: p.unit ?? null, category: p.category ?? "", prescriptionRequired: Boolean(p.prescriptionRequired ?? false), stock: p.stock, rating: p.rating, eta: p.eta })) }));
+    res.json(ok({ products: (products as any[]).map((p) => ({ id: String(p._id), service: p.service, vendorId: String(p.vendorId), vendorName: p.vendorName, name: p.name, description: p.description, imageUrl: p.imageUrl ?? null, price: p.price, comboPrice: p.price, mrp: p.mrp ?? null, unit: p.unit ?? null, quantity: p.unit ?? null, category: p.category ?? "", prescriptionRequired: Boolean(p.prescriptionRequired ?? false), stock: p.stock, rating: p.rating, eta: p.eta })) }));
   } catch (e) {
     res.status(500).json(fail("PRODUCTS_UNAVAILABLE", e instanceof Error ? e.message : "Unable to load products"));
   }

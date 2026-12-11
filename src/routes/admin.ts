@@ -2176,8 +2176,14 @@ const productDTO = (p: any) => ({
   description: p.description,
   imageUrl: p.imageUrl ?? null,
   price: p.price,
+  // Keep `price` as the canonical checkout field while exposing the admin
+  // form's clearer combo-price name. Both values always stay in sync.
+  comboPrice: p.price,
   mrp: p.mrp ?? null,
   unit: p.unit ?? null,
+  // `quantity` is the pack/quantity label (for example "2 x 500 g"); stock
+  // remains the separately managed inventory count.
+  quantity: p.unit ?? null,
   category: p.category ?? "",
   prescriptionRequired: Boolean(p.prescriptionRequired ?? false),
   stock: p.stock,
@@ -2233,11 +2239,13 @@ adminRouter.post("/products", async (req: AuthedRequest, res) => {
     const body = req.body ?? {};
     const name = String(body.name ?? "").trim();
     const service = String(body.service ?? "");
-    const price = Number(body.price);
+    const price = Number(body.comboPrice ?? body.price);
+    const mrp = body.mrp === undefined || body.mrp === null || body.mrp === "" ? null : Number(body.mrp);
 
     if (name.length < 2) return res.status(400).json(fail("INVALID_NAME", "Enter a product name."));
     if (!["Grocery", "Vegetables", "Mart", "Medicine", "Meat"].includes(service)) return res.status(400).json(fail("INVALID_SERVICE", "Service must be Grocery, Vegetables, Mart or Medicine."));
     if (!Number.isFinite(price) || price <= 0) return res.status(400).json(fail("INVALID_PRICE", "Enter a valid price."));
+    if (mrp !== null && (!Number.isFinite(mrp) || mrp < price)) return res.status(400).json(fail("INVALID_MRP", "MRP must be greater than or equal to the combo price."));
 
     // Admin acts as the vendor of record for these platform-run catalogs —
     // there is no separate vendor-app login for this legacy service line.
@@ -2249,8 +2257,8 @@ adminRouter.post("/products", async (req: AuthedRequest, res) => {
       description: body.description ?? "",
       imageUrl: body.imageUrl || null,
       price,
-      mrp: body.mrp ? Number(body.mrp) : null,
-      unit: body.unit ? String(body.unit) : "",
+      mrp,
+      unit: String(body.quantity ?? body.unit ?? ""),
       category: body.category ? String(body.category) : "",
       prescriptionRequired: body.prescriptionRequired === true,
       stock: Number(body.stock) || 0,
@@ -2274,8 +2282,8 @@ adminRouter.patch("/products/:id", async (req: AuthedRequest, res) => {
     if (body.name !== undefined) product.name = String(body.name).trim();
     if (body.description !== undefined) product.description = String(body.description);
     if (body.imageUrl !== undefined) product.imageUrl = body.imageUrl || null;
-    if (body.price !== undefined) {
-      const price = Number(body.price);
+    if (body.price !== undefined || body.comboPrice !== undefined) {
+      const price = Number(body.comboPrice ?? body.price);
       if (!Number.isFinite(price) || price <= 0) return res.status(400).json(fail("INVALID_PRICE", "Enter a valid price."));
       product.price = price;
     }
@@ -2289,10 +2297,13 @@ adminRouter.patch("/products/:id", async (req: AuthedRequest, res) => {
       if (mrp !== null && (!Number.isFinite(mrp) || mrp < 0)) return res.status(400).json(fail("INVALID_MRP", "MRP cannot be negative."));
       product.mrp = mrp;
     }
-    if (body.unit !== undefined) product.unit = String(body.unit);
+    if (body.quantity !== undefined || body.unit !== undefined) product.unit = String(body.quantity ?? body.unit ?? "");
     if (body.category !== undefined) product.category = String(body.category);
     if (body.prescriptionRequired !== undefined) product.prescriptionRequired = body.prescriptionRequired === true;
     if (body.eta !== undefined) product.eta = String(body.eta);
+    if (product.mrp !== null && product.mrp !== undefined && product.mrp < product.price) {
+      return res.status(400).json(fail("INVALID_MRP", "MRP must be greater than or equal to the combo price."));
+    }
 
     await product.save();
     await audit(req, "product.edit", "product", req.params.id, before, product.toObject());
