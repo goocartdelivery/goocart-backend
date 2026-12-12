@@ -729,6 +729,7 @@ adminRouter.post("/partners", async (req: AuthedRequest, res) => {
     if (!aadhaarNumber || !AADHAAR_RE.test(aadhaarNumber)) return res.status(400).json(fail("INVALID_AADHAAR", "Enter a valid 12-digit Aadhaar number."));
     if (panNumber && !PAN_RE.test(panNumber)) return res.status(400).json(fail("INVALID_PAN", "Enter a valid PAN (e.g. ABCDE1234F)."));
     if (await User.exists({ email })) return res.status(409).json(fail("EMAIL_TAKEN", "An account with this email already exists."));
+    if (phone && await User.exists({ phone })) return res.status(409).json(fail("PHONE_TAKEN", "This mobile number is already linked to a Goocart account. Use a different number; if it belongs to an existing delivery partner, edit that partner instead."));
 
     const partner = await User.create({
       email,
@@ -762,6 +763,16 @@ adminRouter.post("/partners", async (req: AuthedRequest, res) => {
     );
     res.json(ok({ partner: partnerDTO(partner.toObject()) }, "Delivery partner created — pending approval"));
   } catch (e) {
+    const duplicate = e as { code?: number; keyPattern?: Record<string, number>; keyValue?: Record<string, unknown> };
+    if (duplicate?.code === 11000) {
+      if (duplicate.keyPattern?.phone || duplicate.keyValue?.phone) {
+        return res.status(409).json(fail("PHONE_TAKEN", "This mobile number is already linked to a Goocart account. Use a different number; if it belongs to an existing delivery partner, edit that partner instead."));
+      }
+      if (duplicate.keyPattern?.email || duplicate.keyValue?.email) {
+        return res.status(409).json(fail("EMAIL_TAKEN", "An account with this email already exists."));
+      }
+      return res.status(409).json(fail("PARTNER_ALREADY_EXISTS", "This partner account already exists. Check the email and mobile number."));
+    }
     res.status(500).json(fail("PARTNER_CREATE_FAILED", e instanceof Error ? e.message : "Could not create delivery partner"));
   }
 });
