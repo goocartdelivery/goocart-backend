@@ -292,7 +292,7 @@ catalogRouter.get("/banners", async (req, res) => {
     }
     const rows = await Banner.find({ active: true, service }).sort({ sortOrder: 1, createdAt: 1 }).lean();
     const banners = rows
-      .filter((b: any) => (b.linkType === "PRODUCTS" ? isBannerOfferOpen(b) : true))
+      .filter((b: any) => (b.linkType === "PRODUCTS" || b.dealType === "FOOD_GIFT_TIERS" ? isBannerOfferOpen(b) : true))
       .map((b: any) => {
         const deal = {
           dealType: b.dealType ?? "NONE",
@@ -300,6 +300,9 @@ catalogRouter.get("/banners", async (req, res) => {
           buyQty: Number(b.buyQty ?? 1),
           getQty: Number(b.getQty ?? 1),
         };
+        const giftLabel = b.dealType === "FOOD_GIFT_TIERS"
+          ? [...(b.giftTiers ?? [])].sort((a: any, z: any) => Number(a.minimumOrder) - Number(z.minimumOrder)).map((tier: any) => `${Number(tier.minimumOrder)}+: ${Number(tier.bottleSizeMl) === 1000 ? "1 L" : `${Number(tier.bottleSizeMl)} ml`} free`).join(" · ")
+          : null;
         return {
           id: String(b._id),
           service: b.service,
@@ -310,7 +313,7 @@ catalogRouter.get("/banners", async (req, res) => {
           linkTargetId: b.linkTargetId,
           productCount: Array.isArray(b.productIds) ? b.productIds.length : 0,
           ...deal,
-          dealLabel: bannerDealLabel(deal),
+          dealLabel: giftLabel || bannerDealLabel(deal),
           maxCustomers: Number(b.maxCustomers ?? 0),
           remainingCustomers: remainingClaims(b),
           endsAt: b.endsAt ? new Date(b.endsAt).toISOString() : null,
@@ -330,7 +333,7 @@ catalogRouter.get("/banners/:id", async (req, res) => {
     if (!banner || !banner.active) {
       return res.status(404).json(fail("BANNER_NOT_FOUND", "This offer is no longer available."));
     }
-    const open = banner.linkType === "PRODUCTS" ? isBannerOfferOpen(banner) : true;
+    const open = banner.linkType === "PRODUCTS" || banner.dealType === "FOOD_GIFT_TIERS" ? isBannerOfferOpen(banner) : true;
     const products = banner.linkType === "PRODUCTS" && open ? await loadBannerOfferItems(banner) : [];
 
     res.json(

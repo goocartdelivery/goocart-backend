@@ -174,7 +174,7 @@ export async function recordBannerClaim(opts: {
   return Boolean(updated);
 }
 
-export const BANNER_DEAL_TYPES = ["NONE", "PERCENT_OFF", "FLAT_OFF", "FIXED_PRICE", "FREE_DELIVERY", "BUY_X_GET_Y"] as const;
+export const BANNER_DEAL_TYPES = ["NONE", "PERCENT_OFF", "FLAT_OFF", "FIXED_PRICE", "FREE_DELIVERY", "BUY_X_GET_Y", "FOOD_GIFT_TIERS"] as const;
 export type BannerDealType = (typeof BANNER_DEAL_TYPES)[number];
 
 export type BannerDeal = {
@@ -209,7 +209,7 @@ export function parseBannerDeal(body: {
     dealValue = Math.round(dealValue);
     buyQty = 15;
     getQty = 1;
-  } else if (dealType === "FREE_DELIVERY" || dealType === "NONE") {
+  } else if (dealType === "FREE_DELIVERY" || dealType === "NONE" || dealType === "FOOD_GIFT_TIERS") {
     dealValue = 0;
     buyQty = 1;
     getQty = 1;
@@ -224,6 +224,7 @@ export function parseBannerDeal(body: {
 export function bannerDealLabel(deal: Partial<BannerDeal> | null | undefined): string {
   if (!deal?.dealType || deal.dealType === "NONE") return "No extra discount";
   if (deal.dealType === "FREE_DELIVERY") return "Free delivery";
+  if (deal.dealType === "FOOD_GIFT_TIERS") return "Free drink on eligible food orders";
   if (deal.dealType === "PERCENT_OFF") return `${Number(deal.dealValue) || 0}% off`;
   if (deal.dealType === "FLAT_OFF") return `₹${Number(deal.dealValue) || 0} off`;
   if (deal.dealType === "FIXED_PRICE") return `15-item combo for ₹${Number(deal.dealValue) || 0}`;

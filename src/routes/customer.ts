@@ -335,7 +335,7 @@ customerRouter.get("/services", async (_req, res) => {
     const [configs, pricing] = await Promise.all([ServiceConfig.find().lean(), PricingRule.find().lean()]);
     res.json(ok({
       services: Object.entries(SERVICE_NAMES).map(([key, name]) => ({ key, name, enabled: (configs as any[]).find((row) => row._id === name)?.enabled !== false })),
-      pricing: (pricing as any[]).map((row) => ({ service: row._id, baseFare: row.baseFare, perKm: row.perKm, platformFee: row.platformFee, partnerPayoutPercent: row.partnerPayoutPercent ?? 80 })),
+      pricing: (pricing as any[]).map((row) => ({ service: row._id, baseFare: row.baseFare, perKm: row.perKm, platformFee: row.platformFee, partnerPayoutPercent: row.partnerPayoutPercent ?? 80, ...(row._id === "Bike Taxi" ? { firstRidePromoEnabled: row.firstRidePromoEnabled !== false, firstRidePromoTotal: row.firstRidePromoTotal ?? 9, firstRidePromoMaxKm: row.firstRidePromoMaxKm ?? 3 } : {}) })),
     }));
   } catch (e) {
     res.status(500).json(fail("SERVICES_UNAVAILABLE", e instanceof Error ? e.message : "Unable to load services"));
@@ -393,8 +393,13 @@ customerRouter.get("/services/fare-preview", async (req, res) => {
     const rule: any = await PricingRule.findById(service).lean();
     if (!rule) return res.status(409).json(fail("PRICING_UNAVAILABLE", `${service} pricing has not been configured by admin.`));
     const fare = Math.round(rule.baseFare + rule.perKm * distanceKm);
-    const total = Math.round(fare + rule.platformFee);
-    res.json(ok({ distanceKm, baseFare: rule.baseFare, perKm: rule.perKm, platformFee: rule.platformFee, fare, total }));
+    const regularTotal = Math.round(fare + rule.platformFee);
+    const promoMaxKm = Number(rule.firstRidePromoMaxKm ?? 3);
+    const promoTotal = Number(rule.firstRidePromoTotal ?? 9);
+    const hasPreviousRide = req.user ? Boolean(await ServiceOrder.exists({ customerId: req.user._id, service: "Bike Taxi" })) : true;
+    const firstRidePromoApplied = service === "Bike Taxi" && rule.firstRidePromoEnabled !== false && Boolean(req.user) && !hasPreviousRide && distanceKm <= promoMaxKm && regularTotal > Math.round(promoTotal);
+    const total = firstRidePromoApplied ? Math.min(regularTotal, Math.round(promoTotal)) : regularTotal;
+    res.json(ok({ distanceKm, baseFare: rule.baseFare, perKm: rule.perKm, platformFee: rule.platformFee, fare, regularTotal, total, firstRidePromo: { eligible: firstRidePromoApplied, applied: firstRidePromoApplied, total: firstRidePromoApplied ? total : null, maxDistanceKm: promoMaxKm, discount: firstRidePromoApplied ? regularTotal - total : 0, label: firstRidePromoApplied ? `First ride offer: ₹${total} total` : null } }));
   } catch (e) {
     res.status(500).json(fail("FARE_PREVIEW_FAILED", e instanceof Error ? e.message : "Could not calculate a fare"));
   }
@@ -542,23 +547,40 @@ customerRouter.post("/service-orders", requireAuth, async (req: AuthedRequest, r
       const rule: any = await PricingRule.findById(service).lean();
       if (!rule) return res.status(409).json(fail("PRICING_UNAVAILABLE", `${service} pricing has not been configured by admin.`));
       const fare = Math.round(rule.baseFare + rule.perKm * distanceKm);
-      const total = Math.round(fare + rule.platformFee);
+      const regularTotal = Math.round(fare + rule.platformFee);
+      const promoMaxKm = Number(rule.firstRidePromoMaxKm ?? 3);
+      const promoTotal = Number(rule.firstRidePromoTotal ?? 9);
+      const hasPreviousRide = service === "Bike Taxi" && Boolean(await ServiceOrder.exists({ customerId: req.user!._id, service: "Bike Taxi" }));
+      let firstRidePromoApplied = service === "Bike Taxi" && rule.firstRidePromoEnabled !== false && !hasPreviousRide && distanceKm <= promoMaxKm && regularTotal > Math.round(promoTotal);
+      let total = firstRidePromoApplied ? Math.min(regularTotal, Math.round(promoTotal)) : regularTotal;
       const partnerPayout = Math.round(fare * Number(rule.partnerPayoutPercent ?? 80) / 100);
       const seq = await nextSequence(service === "Bike Taxi" ? "rideNumber" : "parcelNumber");
       const reference = `GOO-${service === "Bike Taxi" ? "RIDE" : "PCL"}-${new Date().getFullYear()}-${String(seq).padStart(6, "0")}`;
-      const order = await ServiceOrder.create({
+      const details: Record<string, unknown> = {
+        pickup, drop, distanceKm, fare, platformFee: rule.platformFee, partnerPayout, platformNetRevenue: total - partnerPayout,
+        pickupLatitude: trip.pickup.latitude, pickupLongitude: trip.pickup.longitude,
+        dropLatitude: trip.drop.latitude, dropLongitude: trip.drop.longitude,
+        packageType: service === "Parcel" ? String(body.packageType ?? "Small Package") : undefined,
+        verificationCode: String(Math.floor(1000 + Math.random() * 9000)),
+      };
+      if (firstRidePromoApplied) details.firstRidePromo = { applied: true, discount: regularTotal - total, standardTotal: regularTotal, chargedTotal: total, subsidy: regularTotal - total, maxDistanceKm: promoMaxKm };
+      const orderPayload = {
         reference, service, vendorName: service === "Bike Taxi" ? "Goocart Bike" : "Goocart Parcel", customerId: req.user!._id, customerName: req.user!.name,
-        status: "READY_FOR_PICKUP", total,
-        details: {
-          pickup, drop, distanceKm, fare, platformFee: rule.platformFee, partnerPayout, platformNetRevenue: total - partnerPayout,
-          pickupLatitude: trip.pickup.latitude, pickupLongitude: trip.pickup.longitude,
-          dropLatitude: trip.drop.latitude, dropLongitude: trip.drop.longitude,
-          packageType: service === "Parcel" ? String(body.packageType ?? "Small Package") : undefined,
-          verificationCode: String(Math.floor(1000 + Math.random() * 9000)),
-        },
-      });
+        status: "READY_FOR_PICKUP", total, details,
+      };
+      let order;
+      try {
+        order = await ServiceOrder.create(orderPayload);
+      } catch (error: any) {
+        if (!firstRidePromoApplied || error?.code !== 11000 || !error?.keyPattern?.customerId) throw error;
+        firstRidePromoApplied = false;
+        total = regularTotal;
+        delete details.firstRidePromo;
+        details.platformNetRevenue = total - partnerPayout;
+        order = await ServiceOrder.create({ ...orderPayload, total, details });
+      }
       await AuditLog.create({ actorId: req.user!._id, actorRole: req.user!.role, action: "service_order.create", entityType: service, entityId: String(order._id), after: { reference, total } });
-      return res.json(ok({ order: serviceOrderDTO(order.toObject()) }, `${service} booked`));
+      return res.json(ok({ order: serviceOrderDTO(order.toObject()) }, firstRidePromoApplied ? "Bike Taxi booked with the first-ride offer" : service + " booked"));
     }
 
     const requested = Array.isArray(body.items) ? body.items : [];

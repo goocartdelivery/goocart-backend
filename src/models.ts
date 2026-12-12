@@ -1075,6 +1075,7 @@ const orderItemSchema = new Schema(
     quantity: { type: Number, required: true },
     unitPrice: { type: Number, required: true },
     lineTotal: { type: Number, required: true },
+    isFreeGift: { type: Boolean, default: false },
     variant: { type: { key: String, name: String, price: Number }, default: null, _id: false },
     addons: { type: [{ key: String, name: String, price: Number }], default: [], _id: false },
   },
@@ -1324,6 +1325,16 @@ catalogServiceCategorySchema.index({ key: 1 }, { unique: true });
 // Coupon, which is a functional discount code rather than a display banner.
 // `service` scopes banners to the matching customer home tab (Food, Grocery, …).
 const BANNER_SERVICES = ["FOOD", "GROCERY", "VEGETABLES", "MART", "MEDICINE", "BIKE_TAXI", "PARCEL"] as const;
+const foodGiftItemSchema = new Schema({
+  restaurantId: { type: Schema.Types.ObjectId, ref: "Restaurant", required: true },
+  foodItemId: { type: Schema.Types.ObjectId, ref: "FoodItem", required: true },
+  variantKey: { type: String, default: null },
+}, { _id: false });
+const foodGiftTierSchema = new Schema({
+  minimumOrder: { type: Number, required: true, min: 1 },
+  bottleSizeMl: { type: Number, required: true, enum: [250, 500, 1000] },
+  gifts: { type: [foodGiftItemSchema], default: [] },
+}, { _id: false });
 const bannerSchema = new Schema(
   {
     imageUrl: { type: String, required: true },
@@ -1340,12 +1351,13 @@ const bannerSchema = new Schema(
     // BUY_X_GET_Y uses buyQty/getQty (e.g. 1/1 = B1G1, 2/1 = B2G1).
     dealType: {
       type: String,
-      enum: ["NONE", "PERCENT_OFF", "FLAT_OFF", "FIXED_PRICE", "FREE_DELIVERY", "BUY_X_GET_Y"],
+      enum: ["NONE", "PERCENT_OFF", "FLAT_OFF", "FIXED_PRICE", "FREE_DELIVERY", "BUY_X_GET_Y", "FOOD_GIFT_TIERS"],
       default: "NONE",
     },
     dealValue: { type: Number, default: 0, min: 0 }, // % or ₹ depending on dealType
     buyQty: { type: Number, default: 1, min: 1 },
     getQty: { type: Number, default: 1, min: 1 },
+    giftTiers: { type: [foodGiftTierSchema], default: [] },
     // 0 = unlimited. When > 0, only the first N unique customers who order
     // from this offer "claim" it; after that the banner disappears from the
     // carousel and the offer page reports sold out.
@@ -1377,6 +1389,10 @@ const serviceOrderSchema = new Schema(
   opts,
 );
 serviceOrderSchema.index({ createdAt: -1 });
+serviceOrderSchema.index(
+  { customerId: 1 },
+  { unique: true, partialFilterExpression: { service: "Bike Taxi", "details.firstRidePromo.applied": true } },
+);
 
 const vendorOfferSchema = new Schema(
   {
@@ -1400,6 +1416,9 @@ const pricingRuleSchema = new Schema(
     perKm: { type: Number, required: true, min: 0 },
     platformFee: { type: Number, required: true, min: 0 },
     partnerPayoutPercent: { type: Number, required: true, min: 0, max: 100, default: 80 },
+    firstRidePromoEnabled: { type: Boolean, default: true },
+    firstRidePromoTotal: { type: Number, default: 9, min: 0 },
+    firstRidePromoMaxKm: { type: Number, default: 3, min: 0 },
   },
   { versionKey: false, timestamps: true },
 );

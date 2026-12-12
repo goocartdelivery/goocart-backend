@@ -1,5 +1,5 @@
 import { Router } from "express";
-import { AuditLog, Coupon, FoodItem, Order, Restaurant, User, nextSequence } from "../models.js";
+import { AuditLog, Banner, Coupon, FoodItem, Order, Restaurant, User, nextSequence } from "../models.js";
 import { calculateBill, type CouponRule } from "../lib/pricing.js";
 import { getPricingSettings } from "../lib/pricingSettings.js";
 import { canTransition, generateOrderNumber, generateOtp, TERMINAL_STATUSES, type OrderStatus } from "../lib/orderState.js";
@@ -9,7 +9,7 @@ import { claimDelivery, broadcastDeliveryOffer, unassignPartner, clearOrderTimer
 import { emitOrderUpdate, emitToPartner } from "../lib/realtime.js";
 import { notifyUser, notifyUsers } from "../lib/push.js";
 import { getAutomationSettings } from "../lib/automationSettings.js";
-import { applyBannerDeal, loadBannerForCheckout, recordBannerClaim } from "../lib/bannerOffers.js";
+import { applyBannerDeal, isBannerOfferOpen, loadBannerForCheckout, recordBannerClaim } from "../lib/bannerOffers.js";
 import { estimateDeliveryWindow, haversineKm, isValidCoordinate, ORDER_PREPARATION_MINUTES, parseCoordinate } from "../lib/geo.js";
 
 export const ordersRouter = Router();
@@ -164,6 +164,21 @@ ordersRouter.post("/", requireAuth, async (req: AuthedRequest, res) => {
     if (!body.deliveryAddress) return res.status(400).json(fail("ADDRESS_REQUIRED", "A delivery address is required."));
 
     const lines = await priceLines(String(restaurant._id), body.items);
+    const foodSubtotal = lines.reduce((sum: number, line: any) => sum + Number(line.lineTotal || 0), 0);
+    const giftBanners: any[] = await Banner.find({ service: "FOOD", dealType: "FOOD_GIFT_TIERS", active: true }).sort({ createdAt: 1 }).lean();
+    const giftBanner = giftBanners.find((candidate) => isBannerOfferOpen(candidate));
+    if (giftBanner && foodSubtotal > 0) {
+      const tier = [...(giftBanner.giftTiers ?? [])].sort((a: any, b: any) => Number(a.minimumOrder) - Number(b.minimumOrder)).filter((candidate: any) => foodSubtotal >= Number(candidate.minimumOrder)).at(-1);
+      const gift = tier?.gifts?.find((candidate: any) => String(candidate.restaurantId) === String(restaurant._id));
+      if (gift) {
+        const item: any = await FoodItem.findOne({ _id: gift.foodItemId, restaurantId: restaurant._id, available: true }).lean();
+        const variant: any = gift.variantKey ? item?.variants?.find((option: any) => option.key === gift.variantKey) : null;
+        const hasRequiredAddons = (item?.addonGroups ?? []).some((group: any) => group.required);
+        if (item && (!gift.variantKey || variant) && !hasRequiredAddons) {
+          lines.push({ foodItemId: item._id, name: item.name, imageUrl: item.imageUrl, veg: item.veg, quantity: 1, unitPrice: 0, lineTotal: 0, variant: variant ? { key: variant.key, name: variant.name, price: 0 } : null, addons: [], isFreeGift: true } as any);
+        }
+      }
+    }
     const coupon = await resolveCoupon(body.couponCode, String(restaurant._id), lines);
     const pricingSettings = await getPricingSettings();
     let bill = calculateBill(lines, coupon, Number(body.tip) || 0, pricingSettings);
@@ -739,6 +754,7 @@ export function toOrderDTO(o: any, viewer: any) {
       quantity: i.quantity,
       unitPrice: i.unitPrice,
       lineTotal: i.lineTotal,
+      isFreeGift: Boolean(i.isFreeGift),
       selectedVariant: i.variant ? { id: i.variant.key, name: i.variant.name, price: i.variant.price } : null,
       selectedAddons: (i.addons ?? []).map((a: any) => ({ id: a.key, name: a.name, price: a.price })),
     })),

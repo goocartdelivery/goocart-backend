@@ -1782,6 +1782,9 @@ adminRouter.get("/service-pricing", async (_req, res) => {
         perKm: row.perKm,
         platformFee: row.platformFee,
         partnerPayoutPercent: row.partnerPayoutPercent ?? 80,
+        firstRidePromoEnabled: row._id === "Bike Taxi" ? row.firstRidePromoEnabled !== false : false,
+        firstRidePromoTotal: row.firstRidePromoTotal ?? 9,
+        firstRidePromoMaxKm: row.firstRidePromoMaxKm ?? 3,
       })),
     }));
   } catch (e) {
@@ -1794,13 +1797,22 @@ adminRouter.patch("/service-pricing/:service", async (req: AuthedRequest, res) =
     const service = req.params.service === "Bike Taxi" ? "Bike Taxi" : req.params.service === "Parcel" ? "Parcel" : "";
     if (!service) return res.status(400).json(fail("INVALID_SERVICE", "Only Bike Taxi and Parcel pricing can be edited here."));
     const body = req.body ?? {};
-    const patch: Record<string, number> = {};
+    const patch: Record<string, number | boolean> = {};
     for (const field of ["baseFare", "perKm", "platformFee", "partnerPayoutPercent"]) {
       if (body[field] === undefined) continue;
       const value = Number(body[field]);
       if (!Number.isFinite(value) || value < 0) return res.status(400).json(fail("INVALID_VALUE", `${field} must be a non-negative number.`));
       if (field === "partnerPayoutPercent" && value > 100) return res.status(400).json(fail("INVALID_VALUE", "partnerPayoutPercent cannot exceed 100%."));
       patch[field] = value;
+    }
+    if (service === "Bike Taxi") {
+      if (body.firstRidePromoEnabled !== undefined) patch.firstRidePromoEnabled = Boolean(body.firstRidePromoEnabled);
+      for (const field of ["firstRidePromoTotal", "firstRidePromoMaxKm"]) {
+        if (body[field] === undefined) continue;
+        const value = Number(body[field]);
+        if (!Number.isFinite(value) || value < 0) return res.status(400).json(fail("INVALID_VALUE", `${field} must be a non-negative number.`));
+        patch[field] = value;
+      }
     }
     if (!Object.keys(patch).length) return res.status(400).json(fail("NO_CHANGES", "Enter at least one pricing value."));
     const before = await PricingRule.findById(service).lean();
@@ -2220,7 +2232,7 @@ adminRouter.get("/products", async (req, res) => {
 // Flat food-item list for banner offer pickers (FOOD service PRODUCTS banners).
 adminRouter.get("/food-items", async (_req, res) => {
   try {
-    const items = await FoodItem.find({ available: true }).sort({ name: 1 }).limit(500).lean();
+    const items = await FoodItem.find({ available: true }).sort({ name: 1 }).limit(10_000).lean();
     const restaurantIds = [...new Set(items.map((i: any) => String(i.restaurantId)))];
     const restaurants = restaurantIds.length
       ? await Restaurant.find({ _id: { $in: restaurantIds } }, { name: 1 }).lean()
@@ -2237,6 +2249,7 @@ adminRouter.get("/food-items", async (_req, res) => {
           imageUrl: i.imageUrl ?? null,
           veg: Boolean(i.veg),
           available: i.available !== false,
+          variants: (i.variants ?? []).map((variant: any) => ({ key: variant.key, name: variant.name, price: variant.price })),
         })),
       }),
     );
@@ -2380,8 +2393,15 @@ const bannerDTO = (b: any) => {
     linkType: b.linkType,
     linkTargetId: b.linkTargetId,
     productIds: (b.productIds ?? []).map(String),
+    giftTiers: (b.giftTiers ?? []).map((tier: any) => ({
+      minimumOrder: Number(tier.minimumOrder),
+      bottleSizeMl: Number(tier.bottleSizeMl),
+      gifts: (tier.gifts ?? []).map((gift: any) => ({ restaurantId: String(gift.restaurantId), foodItemId: String(gift.foodItemId), variantKey: gift.variantKey ?? null })),
+    })),
     ...deal,
-    dealLabel: bannerDealLabel(deal),
+    dealLabel: b.dealType === "FOOD_GIFT_TIERS"
+      ? [...(b.giftTiers ?? [])].sort((a: any, z: any) => Number(a.minimumOrder) - Number(z.minimumOrder)).map((tier: any) => `${Number(tier.minimumOrder)}+: ${Number(tier.bottleSizeMl) === 1000 ? "1 L" : `${Number(tier.bottleSizeMl)} ml`} free`).join(" · ")
+      : bannerDealLabel(deal),
     maxCustomers,
     claimsCount,
     remainingCustomers: remaining,
@@ -2395,6 +2415,43 @@ const bannerDTO = (b: any) => {
 function parseBannerProductIds(raw: unknown): string[] {
   if (!Array.isArray(raw)) return [];
   return [...new Set(raw.map((id) => String(id ?? "").trim()).filter(Boolean))];
+}
+
+async function parseFoodGiftTiers(raw: unknown, requireAllRestaurants = false) {
+  if (!Array.isArray(raw) || raw.length !== 3) throw new Error("Configure all three drink sizes: 250 ml, 500 ml and 1 L.");
+  const expectedSizes = [250, 500, 1000];
+  const tiers = raw.map((value: any, index) => {
+    const minimumOrder = Number(value?.minimumOrder);
+    const bottleSizeMl = Number(value?.bottleSizeMl);
+    if (bottleSizeMl !== expectedSizes[index]) throw new Error("Drink tiers must be ordered as 250 ml, 500 ml and 1 L.");
+    if (!Number.isFinite(minimumOrder) || minimumOrder < 1) throw new Error("Each drink tier needs a valid minimum order amount.");
+    const gifts = Array.isArray(value?.gifts) ? value.gifts.map((gift: any) => ({
+      restaurantId: String(gift?.restaurantId ?? "").trim(),
+      foodItemId: String(gift?.foodItemId ?? "").trim(),
+      variantKey: gift?.variantKey ? String(gift.variantKey) : null,
+    })) : [];
+    if (gifts.some((gift: any) => !/^[a-f\d]{24}$/i.test(gift.restaurantId) || !/^[a-f\d]{24}$/i.test(gift.foodItemId))) throw new Error("Choose a valid menu item for each restaurant and drink size.");
+    if (new Set(gifts.map((gift: any) => gift.restaurantId)).size !== gifts.length) throw new Error("A restaurant can have only one gift item per drink size.");
+    return { minimumOrder: Math.round(minimumOrder), bottleSizeMl, gifts };
+  });
+  if (!(tiers[0].minimumOrder < tiers[1].minimumOrder && tiers[1].minimumOrder < tiers[2].minimumOrder)) throw new Error("Minimum order amounts must increase with drink size.");
+  if (requireAllRestaurants) {
+    const restaurantIds = (await FoodItem.distinct("restaurantId", { available: true })).map(String);
+    for (const tier of tiers) {
+      const mapped = new Set(tier.gifts.map((gift: any) => gift.restaurantId));
+      if (restaurantIds.some((id: string) => !mapped.has(id))) throw new Error(`Map a ${tier.bottleSizeMl} ml gift item for every restaurant with an available food menu before activating this offer.`);
+    }
+  }
+  const ids = [...new Set(tiers.flatMap((tier: any) => tier.gifts.map((gift: any) => gift.foodItemId)))];
+  const items = ids.length ? await FoodItem.find({ _id: { $in: ids } }, { restaurantId: 1, available: 1, variants: 1, addonGroups: 1 }).lean() : [];
+  const byId = new Map(items.map((item: any) => [String(item._id), item]));
+  for (const tier of tiers) for (const gift of tier.gifts) {
+    const item: any = byId.get(gift.foodItemId);
+    if (!item || item.available === false || String(item.restaurantId) !== gift.restaurantId) throw new Error("A gift menu item is unavailable or belongs to a different restaurant.");
+    if (gift.variantKey && !(item.variants ?? []).some((variant: any) => variant.key === gift.variantKey)) throw new Error("A selected drink size option no longer exists.");
+    if ((item.addonGroups ?? []).some((group: any) => group.required)) throw new Error("Gift items cannot require customers to pay for an add-on.");
+  }
+  return tiers;
 }
 
 function parseMaxCustomers(raw: unknown): number {
@@ -2490,10 +2547,18 @@ adminRouter.post("/banners", async (req: AuthedRequest, res) => {
       }
     }
 
-    const deal = linkType === "PRODUCTS" ? parseBannerDeal(body) : parseBannerDeal({ dealType: "NONE" });
+    const requestedDealType = String(body.dealType ?? "NONE").toUpperCase();
+    if (requestedDealType === "FOOD_GIFT_TIERS" && (service !== "FOOD" || linkType !== "NONE")) return res.status(400).json(fail("INVALID_GIFT_OFFER", "The tiered drink offer is a display-only banner for the Food service."));
+    const deal = linkType === "PRODUCTS" || requestedDealType === "FOOD_GIFT_TIERS" ? parseBannerDeal(body) : parseBannerDeal({ dealType: "NONE" });
     if ("error" in deal) return res.status(400).json(fail("INVALID_DEAL", deal.error));
     if (deal.dealType === "FIXED_PRICE" && (service === "FOOD" || productIds.length !== 15)) {
       return res.status(400).json(fail("INVALID_BUNDLE", "A fixed-price combo needs exactly 15 selected store products; Food banners cannot use this offer type."));
+    }
+    let giftTiers: Awaited<ReturnType<typeof parseFoodGiftTiers>> = [];
+    if (deal.dealType === "FOOD_GIFT_TIERS") {
+      try { giftTiers = await parseFoodGiftTiers(body.giftTiers, body.active !== false); }
+      catch (e) { return res.status(400).json(fail("INVALID_GIFT_OFFER", e instanceof Error ? e.message : "Invalid drink gift configuration.")); }
+      if (body.active !== false && await Banner.exists({ service: "FOOD", dealType: "FOOD_GIFT_TIERS", active: true })) return res.status(409).json(fail("FOOD_GIFT_OFFER_EXISTS", "An active platform-wide Food drink offer already exists. Edit that banner instead."));
     }
 
     const banner = await Banner.create({
@@ -2508,6 +2573,7 @@ adminRouter.post("/banners", async (req: AuthedRequest, res) => {
       dealValue: deal.dealValue,
       buyQty: deal.buyQty,
       getQty: deal.getQty,
+      giftTiers,
       maxCustomers: parseMaxCustomers(body.maxCustomers),
       claimsCount: 0,
       claimedBy: [],
@@ -2578,17 +2644,20 @@ adminRouter.patch("/banners/:id", async (req: AuthedRequest, res) => {
     if (body.endsAt !== undefined) banner.endsAt = parseEndsAt(body.endsAt) as any;
     if (body.active !== undefined) banner.active = Boolean(body.active);
     if (body.sortOrder !== undefined && Number.isFinite(Number(body.sortOrder))) banner.sortOrder = Number(body.sortOrder);
-    if (banner.linkType !== "PRODUCTS") {
+    const requestedDealType = String(body.dealType ?? banner.dealType ?? "NONE").toUpperCase();
+    if (banner.linkType !== "PRODUCTS" && requestedDealType !== "FOOD_GIFT_TIERS") {
       banner.productIds = [] as any;
       banner.dealType = "NONE";
       banner.dealValue = 0;
       banner.buyQty = 1;
       banner.getQty = 1;
+      banner.giftTiers = [] as any;
     } else if (
       body.dealType !== undefined ||
       body.dealValue !== undefined ||
       body.buyQty !== undefined ||
-      body.getQty !== undefined
+      body.getQty !== undefined ||
+      body.giftTiers !== undefined
     ) {
       const deal = parseBannerDeal({
         dealType: body.dealType ?? banner.dealType,
@@ -2597,9 +2666,15 @@ adminRouter.patch("/banners/:id", async (req: AuthedRequest, res) => {
         getQty: body.getQty ?? banner.getQty,
       });
       if ("error" in deal) return res.status(400).json(fail("INVALID_DEAL", deal.error));
+      if (deal.dealType === "FOOD_GIFT_TIERS" && (banner.service !== "FOOD" || banner.linkType !== "NONE")) return res.status(400).json(fail("INVALID_GIFT_OFFER", "The tiered drink offer is a display-only banner for the Food service."));
+      if (deal.dealType === "FOOD_GIFT_TIERS" && body.active !== false && await Banner.exists({ _id: { $ne: banner._id }, service: "FOOD", dealType: "FOOD_GIFT_TIERS", active: true })) return res.status(409).json(fail("FOOD_GIFT_OFFER_EXISTS", "Another active platform-wide Food drink offer already exists."));
       if (deal.dealType === "FIXED_PRICE" && (banner.service === "FOOD" || banner.productIds.length !== 15)) {
         return res.status(400).json(fail("INVALID_BUNDLE", "A fixed-price combo needs exactly 15 selected store products; Food banners cannot use this offer type."));
       }
+      if (deal.dealType === "FOOD_GIFT_TIERS") {
+        try { banner.giftTiers = await parseFoodGiftTiers(body.giftTiers ?? banner.giftTiers, banner.active !== false) as any; }
+        catch (e) { return res.status(400).json(fail("INVALID_GIFT_OFFER", e instanceof Error ? e.message : "Invalid drink gift configuration.")); }
+      } else banner.giftTiers = [] as any;
       banner.dealType = deal.dealType;
       banner.dealValue = deal.dealValue;
       banner.buyQty = deal.buyQty;
