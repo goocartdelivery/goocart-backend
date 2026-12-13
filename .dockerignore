@@ -12,6 +12,8 @@ dist
 coverage
 test
 scripts
+!scripts/
+!scripts/migrate-phone-scopes.mjs
 *.md
 fooditems_backup.json
 restaurants_backup.json
