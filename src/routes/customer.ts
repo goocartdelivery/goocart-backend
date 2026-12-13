@@ -378,7 +378,7 @@ function coordsFromQuery(req: import("express").Request, prefix: "pickup" | "dro
   return isValidCoordinate(latitude, longitude) ? { latitude, longitude } : null;
 }
 
-customerRouter.get("/services/fare-preview", async (req, res) => {
+customerRouter.get("/services/fare-preview", async (req: AuthedRequest, res) => {
   try {
     const service = SERVICE_NAMES[String(req.query.service ?? "").toUpperCase()];
     if (!["Bike Taxi", "Parcel"].includes(service)) return res.status(400).json(fail("INVALID_SERVICE", "Choose Bike Taxi or Parcel."));
