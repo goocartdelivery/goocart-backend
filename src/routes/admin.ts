@@ -4,7 +4,7 @@ import crypto from "node:crypto";
 import { AuditLog, Banner, Branch, CatalogCategory, CatalogServiceCategory, Coupon, FoodItem, Order, PricingRule, Product, Restaurant, ServiceOrder, Session, Setting, SubscriptionPlan, SupportTicket, Tenant, User, nextSequence } from "../models.js";
 import { canAdmin, canTelecaller, hashPassword, revokeAllSessions, type AuthedRequest } from "../lib/auth.js";
 import { ok, fail } from "../lib/http.js";
-import { isBannerService, uploadBannerImage } from "../lib/s3.js";
+import { isBannerService, uploadBannerImage, uploadCatalogImage } from "../lib/s3.js";
 import { bannerDealLabel, parseBannerDeal } from "../lib/bannerOffers.js";
 import { customerLocationFromQuery, toFoodItemDTO, toRestaurantDTO } from "./catalog.js";
 import { toOrderDTO } from "./orders.js";
@@ -46,7 +46,7 @@ function isTenantAdminAllowed(role: string, method: string, path: string): boole
   // only. All other approved routes operate on tenant-keyed collections and
   // are constrained by the model query guards in the request context.
   if (["/store-location", "/pricing-settings", "/recommendations-settings", "/automation/settings", "/service-pricing"].some((p) => path === p || path.startsWith(`${p}/`))) return false;
-  if (/^\/(customers(?:\/[^/]+(?:\/status)?)?|restaurants(?:\/[^/]+(?:\/(?:status|manual-acceptance|automation|owner|users(?:\/[^/]+(?:\/reset-access)?)?|menu(?:\/[^/]+)?|offers(?:\/[^/]+)?)?)?)?|vendors|partners(?:\/[^/]+(?:\/(?:approval|status))?)?|orders\/live|orders\/[^/]+\/detail|orders\/[^/]+\/(?:assign-partner|reassign-partner)|service-orders\/[^/]+\/assign-partner|audit-logs|support-tickets(?:\/[^/]+\/status)?|finance|coupons(?:\/[^/]+)?|catalog-categories(?:\/[^/]+)?|product-categories(?:\/[^/]+)?|products(?:\/[^/]+)?|food-items|banners(?:\/[^/]+)?|uploads\/banner)$/.test(path)) {
+  if (/^\/(customers(?:\/[^/]+(?:\/status)?)?|restaurants(?:\/[^/]+(?:\/(?:status|manual-acceptance|automation|owner|users(?:\/[^/]+(?:\/reset-access)?)?|menu(?:\/[^/]+)?|offers(?:\/[^/]+)?)?)?)?|vendors|partners(?:\/[^/]+(?:\/(?:approval|status))?)?|orders\/live|orders\/[^/]+\/detail|orders\/[^/]+\/(?:assign-partner|reassign-partner)|service-orders\/[^/]+\/assign-partner|audit-logs|support-tickets(?:\/[^/]+\/status)?|finance|coupons(?:\/[^/]+)?|catalog-categories(?:\/[^/]+)?|product-categories(?:\/[^/]+)?|products(?:\/[^/]+)?|food-items|banners(?:\/[^/]+)?|uploads\/(?:banner|catalog-image))$/.test(path)) {
     if (path === "/customers" || /^\/customers\/[^/]+$/.test(path)) { if (m !== "GET") return false; }
     if (/^\/customers\/[^/]+\/status$/.test(path)) return false;
     if (role === "BRANCH_ADMIN" && ["POST", "DELETE"].includes(m) && (/^\/(?:restaurants|partners|coupons|catalog-categories|product-categories|banners)(?:\/|$)/.test(path))) return false;
@@ -739,7 +739,7 @@ function partnerDTO(u: any, rating?: { rating: number; ratingCount: number }) {
     name: u.name,
     email: u.email,
     phone: u.phone ?? null,
-    photoUrl: u.photoUrl,
+    photoUrl: documentImageUrl({ ...u, imageUrl: u.photoUrl ?? u.imageUrl }),
     vehicleType: u.vehicleType,
     vehicleNumber: u.vehicleNumber,
     licenceNumber: u.licenceNumber,
@@ -2178,8 +2178,50 @@ adminRouter.delete("/restaurants/:id/menu/:itemId", async (req: AuthedRequest, r
 // directly like any other catalog entry.
 
 const catalogServices = ["Food", "Grocery", "Vegetables", "Mart", "Medicine", "Meat"] as const;
-const catalogCategoryDTO = (c: any) => ({ id: String(c._id), service: c.service, key: c.key, label: c.label, imageUrl: c.imageUrl ?? null, sortOrder: c.sortOrder ?? 0 });
-const catalogServiceCategoryDTO = (c: any) => ({ id: String(c._id), key: c.key, label: c.label, imageUrl: c.imageUrl ?? null, sortOrder: c.sortOrder ?? 0 });
+function storedImageUrl(value: any): string | null {
+  if (typeof value === "string") return value.trim() || null;
+  if (Array.isArray(value)) { for (const item of value) { const found = storedImageUrl(item); if (found) return found; } return null; }
+  if (!value || typeof value !== "object") return null;
+  for (const key of ["url", "src", "secure_url", "secureUrl", "publicUrl", "imageUrl", "image_url", "image", "icon", "photo", "images", "thumbnail", "path"]) {
+    const found = storedImageUrl(value[key]); if (found) return found;
+  }
+  return null;
+}
+function documentImageUrl(document: any): string | null {
+  for (const key of ["imageUrl", "image_url", "image", "icon", "photo", "images"]) { const found = storedImageUrl(document?.[key]); if (found) return found; }
+  return null;
+}
+const catalogCategoryDTO = (c: any) => ({ id: String(c._id), service: c.service, key: c.key, label: c.label, imageUrl: documentImageUrl(c), sortOrder: c.sortOrder ?? 0 });
+const catalogServiceCategoryDTO = (c: any) => ({ id: String(c._id), key: c.key, label: c.label, imageUrl: documentImageUrl(c), sortOrder: c.sortOrder ?? 0 });
+
+const catalogImageUpload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 5 * 1024 * 1024 },
+  fileFilter: (_req, file, cb) => {
+    if (/^image\/(jpeg|jpg|png|webp)$/i.test(file.mimetype)) cb(null, true);
+    else cb(new Error("Only JPEG, PNG, or WebP images are allowed."));
+  },
+});
+
+adminRouter.post("/uploads/catalog-image", (req, res, next) => {
+  catalogImageUpload.single("file")(req as never, res as never, (err: unknown) => {
+    if (err) return res.status(400).json(fail("UPLOAD_FAILED", err instanceof Error ? err.message : "Image upload failed."));
+    next();
+  });
+}, async (req: AuthedRequest, res) => {
+  try {
+    const file = (req as AuthedRequest & { file?: Express.Multer.File }).file;
+    if (!file?.buffer?.length) return res.status(400).json(fail("INVALID_IMAGE", "Choose an image file to upload."));
+    const scope = String(req.body?.scope ?? "general");
+    const uploaded = await uploadCatalogImage(file.buffer, file.mimetype, scope);
+    await audit(req, "catalog_image.upload", "image", uploaded.key, null, { imageUrl: uploaded.imageUrl, scope });
+    res.json(ok({ imageUrl: uploaded.imageUrl }, "Catalog image uploaded"));
+  } catch (e) {
+    const message = e instanceof Error ? e.message : "Could not upload this image.";
+    const status = /Unsupported image|Only JPEG/i.test(message) ? 400 : 500;
+    res.status(status).json(fail("UPLOAD_FAILED", message));
+  }
+});
 
 // Top-level catalog shelves are separate from the product subcategories
 // managed below under /product-categories.
@@ -2319,7 +2361,7 @@ const productDTO = (p: any) => ({
   vendorName: p.vendorName,
   name: p.name,
   description: p.description,
-  imageUrl: p.imageUrl ?? null,
+  imageUrl: documentImageUrl(p),
   price: p.price,
   // Keep `price` as the canonical checkout field while exposing the admin
   // form's clearer combo-price name. Both values always stay in sync.
@@ -2368,7 +2410,7 @@ adminRouter.get("/food-items", async (_req, res) => {
           price: i.price,
           restaurantId: String(i.restaurantId),
           restaurantName: names.get(String(i.restaurantId)) ?? "Restaurant",
-          imageUrl: i.imageUrl ?? null,
+          imageUrl: documentImageUrl(i),
           veg: Boolean(i.veg),
           available: i.available !== false,
           variants: (i.variants ?? []).map((variant: any) => ({ key: variant.key, name: variant.name, price: variant.price })),

@@ -8,6 +8,21 @@ import { getRestaurantRatingSummaries } from "../lib/ratings.js";
 
 export const catalogRouter = Router();
 
+function storedImageUrl(value: any): string | null {
+  if (typeof value === "string") return value.trim() || null;
+  if (Array.isArray(value)) { for (const item of value) { const found = storedImageUrl(item); if (found) return found; } return null; }
+  if (!value || typeof value !== "object") return null;
+  for (const key of ["url", "src", "secure_url", "secureUrl", "publicUrl", "imageUrl", "image_url", "image", "icon", "photo", "images", "thumbnail", "path"]) {
+    const found = storedImageUrl(value[key]); if (found) return found;
+  }
+  return null;
+}
+function documentImageUrl(document: any): string | null {
+  if (document && Object.prototype.hasOwnProperty.call(document, "imageUrl") && (document.imageUrl === null || document.imageUrl === "")) return null;
+  for (const key of ["imageUrl", "image_url", "image", "icon", "photo", "images"]) { const found = storedImageUrl(document?.[key]); if (found) return found; }
+  return null;
+}
+
 async function withLiveRestaurantRatings(rows: any[]) {
   const summaries = await getRestaurantRatingSummaries(rows.map((row) => row._id));
   return rows.map((row) => {
@@ -47,7 +62,7 @@ function toRestaurantDTO(r: any, customerLocation?: CustomerLocation) {
   return {
     id: String(r._id),
     name: r.name,
-    imageUrl: r.imageUrl,
+    imageUrl: documentImageUrl(r),
     rating: r.rating,
     ratingCount: r.ratingCount,
     foodRating: r.foodRating ?? 0,
@@ -86,7 +101,7 @@ function toFoodItemDTO(f: any) {
     categoryId: f.categoryKey,
     name: f.name,
     description: f.description,
-    imageUrl: f.imageUrl,
+    imageUrl: documentImageUrl(f),
     price: f.price,
     discountPercent: f.discountPercent || 0,
     veg: f.veg,
@@ -189,7 +204,7 @@ catalogRouter.get("/search", async (req, res) => {
           name: i.name,
           price: i.price,
           veg: i.veg,
-          imageUrl: i.imageUrl,
+          imageUrl: documentImageUrl(i),
         })),
       }),
     );
@@ -235,7 +250,7 @@ catalogRouter.get("/dishes", async (req, res) => {
         categoryId: i.categoryKey,
         name: i.name,
         description: i.description,
-        imageUrl: i.imageUrl,
+        imageUrl: documentImageUrl(i),
         price: i.price,
         discountPercent: i.discountPercent || 0,
         veg: i.veg,
@@ -286,7 +301,7 @@ catalogRouter.get("/coupons", async (_req, res) => {
               name: f.name,
               price: f.price,
               veg: f.veg,
-              imageUrl: f.imageUrl,
+              imageUrl: documentImageUrl(f),
             })),
           showOnHome: c.showOnHome !== false,
         })),

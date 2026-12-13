@@ -85,3 +85,15 @@ export async function uploadVendorLogo(buffer: Buffer, contentType: string): Pro
   await s3Client().send(new PutObjectCommand({ Bucket: bucket, Key: key, Body: buffer, ContentType: mime }));
   return { imageUrl: publicObjectUrl(key), key };
 }
+
+/** Uploads an Admin-managed catalog or profile image and returns its public URL. */
+export async function uploadCatalogImage(buffer: Buffer, contentType: string, scope = "general"): Promise<{ imageUrl: string; key: string }> {
+  const mime = contentType.toLowerCase().split(";")[0]?.trim() || "";
+  const ext = EXT_BY_MIME[mime];
+  if (!ext || mime === "image/gif") throw new Error("Unsupported image. Use JPEG, PNG, or WebP.");
+  const safeScope = scope.toLowerCase().replace(/[^a-z0-9-]/g, "-").slice(0, 40) || "general";
+  const bucket = requireEnv("AWS_BUCKET");
+  const key = `catalog-assets/${safeScope}/${randomUUID()}.${ext}`;
+  await s3Client().send(new PutObjectCommand({ Bucket: bucket, Key: key, Body: buffer, ContentType: mime }));
+  return { imageUrl: publicObjectUrl(key), key };
+}
