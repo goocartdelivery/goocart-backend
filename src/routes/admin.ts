@@ -1480,6 +1480,57 @@ adminRouter.post("/orders/:id/assign-partner", async (req: AuthedRequest, res) =
   }
 });
 
+adminRouter.post("/service-orders/:id/assign-partner", async (req: AuthedRequest, res) => {
+  let reservedPartnerId: unknown = null;
+  try {
+    const partnerId = String(req.body?.partnerId ?? "");
+    if (!partnerId) return res.status(400).json(fail("PARTNER_REQUIRED", "Choose a delivery partner."));
+
+    const job: any = await ServiceOrder.findById(req.params.id).lean();
+    if (!job) return res.status(404).json(fail("SERVICE_ORDER_NOT_FOUND", "Bike Taxi or Parcel request not found."));
+    if (!["Bike Taxi", "Parcel"].includes(job.service)) return res.status(400).json(fail("INVALID_SERVICE", "Manual rider assignment is only available for Bike Taxi and Parcel."));
+    if (["DELIVERED", "COMPLETED", "CANCELLED_BY_ADMIN", "CANCELLED_BY_CUSTOMER", "AUTO_CANCELLED"].includes(job.status)) return res.status(409).json(fail("SERVICE_ORDER_FINISHED", "This request is already finished."));
+    if (job.partnerId) return res.status(409).json(fail("SERVICE_ORDER_ALREADY_ASSIGNED", "A delivery partner has already accepted this request."));
+    if (job.status !== "READY_FOR_PICKUP") return res.status(409).json(fail("SERVICE_ORDER_NOT_READY", "This request is not waiting for a rider."));
+
+    const activeStatuses = { $nin: ["DELIVERED", "COMPLETED", "CANCELLED_BY_ADMIN", "CANCELLED_BY_CUSTOMER", "AUTO_CANCELLED"] };
+    const [foodTask, serviceTask] = await Promise.all([
+      Order.exists({ partnerId, status: activeStatuses }),
+      ServiceOrder.exists({ partnerId, status: activeStatuses }),
+    ]);
+    if (foodTask || serviceTask) return res.status(409).json(fail("PARTNER_HAS_ACTIVE_TASK", "That rider already has an active delivery or ride."));
+
+    const partner = await User.findOneAndUpdate(
+      { _id: partnerId, role: "DELIVERY_PARTNER", status: "ACTIVE", partnerApprovalStatus: "APPROVED", partnerOnline: true, partnerBusy: false },
+      { $set: { partnerBusy: true } },
+      { new: true },
+    );
+    if (!partner) return res.status(409).json(fail("PARTNER_NOT_ELIGIBLE", "Choose an active, approved rider who is online and not busy."));
+    reservedPartnerId = partner._id;
+
+    const assigned = await ServiceOrder.findOneAndUpdate(
+      { _id: job._id, service: { $in: ["Bike Taxi", "Parcel"] }, partnerId: null, status: "READY_FOR_PICKUP" },
+      { $set: { partnerId: partner._id, partnerName: partner.name, status: "PARTNER_ASSIGNED" } },
+      { new: true },
+    ).lean();
+    if (!assigned) {
+      await User.updateOne({ _id: partner._id, partnerBusy: true }, { $set: { partnerBusy: false } });
+      reservedPartnerId = null;
+      const current: any = await ServiceOrder.findById(job._id).lean();
+      if (!current) return res.status(404).json(fail("SERVICE_ORDER_NOT_FOUND", "Bike Taxi or Parcel request not found."));
+      if (current.partnerId) return res.status(409).json(fail("SERVICE_ORDER_ALREADY_ASSIGNED", "A delivery partner has already accepted this request."));
+      return res.status(409).json(fail("SERVICE_ORDER_NOT_READY", "This request is no longer waiting for a rider."));
+    }
+
+    await writeAuditLog({ actorId: req.user!._id, actorRole: req.user!.role, action: "service_order.assign_partner", entityType: job.service, entityId: String(job._id), before: { partnerId: null, status: job.status }, after: { partnerId: String(partner._id), partnerName: partner.name, status: assigned.status } });
+    void notifyUser(partner._id, `New ${job.service} assignment`, `${job.reference} has been assigned to you.`, { type: "SERVICE_JOB_ASSIGNED", jobId: String(job._id), service: job.service });
+    res.json(ok({ job: assigned, partner: { id: String(partner._id), name: partner.name } }, "Rider assigned"));
+  } catch (e) {
+    if (reservedPartnerId) await User.updateOne({ _id: reservedPartnerId, partnerBusy: true }, { $set: { partnerBusy: false } }).catch(() => undefined);
+    res.status(500).json(fail("SERVICE_PARTNER_ASSIGN_FAILED", e instanceof Error ? e.message : "Could not assign rider"));
+  }
+});
+
 // --- Admin overrides (spec section 37) --------------------------------------
 
 adminRouter.post("/orders/:id/reassign-partner", async (req: AuthedRequest, res) => {
