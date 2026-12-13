@@ -5,6 +5,7 @@ import cors from "cors";
 import helmet from "helmet";
 import { connectDb, dbName } from "./lib/db.js";
 import { attachUser } from "./lib/auth.js";
+import { runWithTenantScope } from "./lib/tenantContext.js";
 import { authRouter } from "./routes/auth.js";
 import { catalogRouter } from "./routes/catalog.js";
 import { ordersRouter } from "./routes/orders.js";
@@ -15,6 +16,9 @@ import { partnerRouter } from "./routes/partner.js";
 import { customerRouter } from "./routes/customer.js";
 import { recommendationsRouter } from "./routes/recommendations.js";
 import { notificationsRouter } from "./routes/notifications.js";
+import { tenantsRouter } from "./routes/tenants.js";
+import { configurationRouter } from "./routes/configuration.js";
+import { Branch, Order, ServiceOrder, SubscriptionPlan, Tenant } from "./models.js";
 import { fail, ok } from "./lib/http.js";
 import { initRealtime } from "./lib/realtime.js";
 import { startAcceptanceWatchdog } from "./lib/acceptanceWatchdog.js";
@@ -69,6 +73,69 @@ app.use(async (_req, res, next) => {
 });
 
 app.use(attachUser);
+// Tenant context is derived only from the authenticated account. The models
+// use this context to add tenant predicates to reads, writes and aggregations.
+app.use(async (req: any, res, next) => {
+  const user = req.user;
+  const tenantRoles = ["FRANCHISE_ADMIN", "BRANCH_ADMIN", "VENDOR_OWNER", "VENDOR_MANAGER", "VENDOR_STAFF", "DELIVERY_PARTNER"];
+  if (user && tenantRoles.includes(user.role) && !user.tenantId) {
+    if (["FRANCHISE_ADMIN", "BRANCH_ADMIN"].includes(user.role)) return res.status(403).json(fail("TENANT_SCOPE_MISSING", "This administrator is not assigned to a franchise."));
+    return runWithTenantScope({ tenantId: null, role: user.role, branchIds: [], userId: String(user._id), legacyOnly: true }, next);
+  }
+  if (user?.tenantId) {
+    try {
+      const tenant: any = await Tenant.findOne({ tenantId: user.tenantId }).lean();
+      if (!tenant) return res.status(403).json(fail("TENANT_INVALID", "This account is not assigned to a valid franchise."));
+      const tenantAppRole = ["VENDOR_OWNER", "VENDOR_MANAGER", "VENDOR_STAFF", "DELIVERY_PARTNER"].includes(user.role);
+      if (tenantAppRole && (tenant.status !== "ACTIVE" || !["ACTIVE", "TRIAL"].includes(tenant.subscriptionStatus ?? "TRIAL") || (tenant.subscriptionEndsAt && tenant.subscriptionEndsAt <= new Date()))) {
+        return res.status(403).json(fail("TENANT_INACTIVE", "This franchise is not currently active."));
+      }
+      if (tenantAppRole && tenant.planId) {
+        const plan: any = await SubscriptionPlan.findById(tenant.planId, { active: 1 }).lean();
+        if (!plan?.active) return res.status(403).json(fail("PLAN_INACTIVE", "This franchise subscription plan is inactive."));
+      }
+    } catch {
+      return res.status(503).json(fail("TENANT_LOOKUP_FAILED", "Unable to verify franchise access."));
+    }
+    const assigned = (user.assignedBranchIds ?? []).map((id: unknown) => String(id));
+    if (user.role === "BRANCH_ADMIN" && assigned.length === 0) return res.status(403).json(fail("BRANCH_SCOPE_MISSING", "No branches are assigned to this account."));
+    const roleBranches = ["BRANCH_ADMIN"].includes(user.role)
+      ? assigned
+      : ["VENDOR_OWNER", "VENDOR_MANAGER", "VENDOR_STAFF", "DELIVERY_PARTNER"].includes(user.role)
+        ? [...new Set([...assigned, ...(user.branchId ? [String(user.branchId)] : [])])]
+        : [];
+    return runWithTenantScope({ tenantId: user.tenantId, role: user.role, branchIds: roleBranches, userId: String(user._id), ...(user.vendorId ? { vendorId: String(user.vendorId) } : {}) }, next);
+  }
+  // Customers and anonymous catalog requests may opt into a public branch.
+  // Resolve that branch server-side; never accept a tenant ID as authority.
+  let requestedBranch = (!user || user?.role === "CUSTOMER")
+    ? String(req.get("x-goocart-branch") ?? req.query?.branchId ?? req.body?.branchId ?? "").trim()
+    : "";
+  const ownedOrderId = req.params?.id ?? req.body?.orderId ?? req.query?.orderId;
+  if (!requestedBranch && user?.role === "CUSTOMER" && ownedOrderId) {
+    const [foodOrder, serviceOrder]: any[] = await Promise.all([
+      Order.findOne({ _id: ownedOrderId, customerId: user._id }, { branchId: 1 }).lean().catch(() => null),
+      ServiceOrder.findOne({ _id: ownedOrderId, customerId: user._id }, { branchId: 1 }).lean().catch(() => null),
+    ]);
+    const ownedOrder = foodOrder ?? serviceOrder;
+    if (ownedOrder?.branchId) requestedBranch = String(ownedOrder.branchId);
+  }
+  if (requestedBranch) {
+    try {
+      const branch: any = await Branch.findById(requestedBranch).lean();
+      const tenant: any = branch ? await Tenant.findOne({ tenantId: branch.tenantId }).lean() : null;
+      const plan: any = tenant?.planId ? await SubscriptionPlan.findById(tenant.planId, { active: 1, services: 1 }).lean() : null;
+      if (!branch || branch.status !== "ACTIVE" || tenant?.status !== "ACTIVE" || (tenant.subscriptionStatus && !["ACTIVE", "TRIAL"].includes(tenant.subscriptionStatus)) || (tenant.subscriptionEndsAt && tenant.subscriptionEndsAt <= new Date()) || (tenant.planId && !plan?.active)) return res.status(404).json(fail("BRANCH_UNAVAILABLE", "The selected branch is unavailable."));
+      return runWithTenantScope({ tenantId: branch.tenantId, role: user?.role ?? "PUBLIC", branchIds: [String(branch._id)], ...(user ? { userId: String(user._id) } : {}) }, next);
+    } catch {
+      return res.status(400).json(fail("INVALID_BRANCH", "The selected branch is invalid."));
+    }
+  }
+  if (!user || user.role === "CUSTOMER" || ["VENDOR_OWNER", "VENDOR_MANAGER", "VENDOR_STAFF", "DELIVERY_PARTNER"].includes(user.role)) {
+    return runWithTenantScope({ tenantId: null, role: user?.role ?? "PUBLIC", branchIds: [], ...(user ? { userId: String(user._id) } : {}), legacyOnly: true }, next);
+  }
+  next();
+});
 
 // Liveness probe that also reports whether Mongo is actually reachable, so a
 // deploy that starts but can't reach Atlas is visible rather than silent.
@@ -96,6 +163,8 @@ app.use("/api/v1/customer", customerRouter);
 // context serves both the store/food APIs and the recommendation engine.
 app.use("/api/v1/customer", recommendationsRouter);
 app.use("/api/v1/notifications", notificationsRouter);
+app.use("/api/v1/tenants", tenantsRouter);
+app.use("/api/v1/configuration", configurationRouter);
 
 // Vendor / delivery-partner / admin web portal. Kept on the legacy
 // /api/goocart path so the existing UI needs no change.

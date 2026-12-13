@@ -1,7 +1,7 @@
 import { Router } from "express";
 import { AuditLog, Banner, Coupon, FoodItem, Order, Restaurant, User, nextSequence } from "../models.js";
 import { calculateBill, type CouponRule } from "../lib/pricing.js";
-import { getPricingSettings } from "../lib/pricingSettings.js";
+import { getPricingSnapshotForVendor } from "../lib/pricingSettings.js";
 import { canTransition, generateOrderNumber, generateOtp, TERMINAL_STATUSES, type OrderStatus } from "../lib/orderState.js";
 import { canAdmin, canPartner, canTelecaller, canVendor, hasVendorPermission, requireAuth, type AuthedRequest } from "../lib/auth.js";
 import { ok, fail } from "../lib/http.js";
@@ -13,6 +13,7 @@ import { applyBannerDeal, isBannerOfferOpen, loadBannerForCheckout, recordBanner
 import { estimateDeliveryWindow, haversineKm, isValidCoordinate, ORDER_PREPARATION_MINUTES, parseCoordinate } from "../lib/geo.js";
 
 export const ordersRouter = Router();
+const canTenantAdmin = (user: { role: string }) => user.role === "FRANCHISE_ADMIN" || user.role === "BRANCH_ADMIN";
 
 const VALID_PAYMENT = ["UPI", "GPAY", "PHONEPE", "PAYTM", "CARD", "NETBANKING", "WALLET", "COD"];
 
@@ -180,7 +181,9 @@ ordersRouter.post("/", requireAuth, async (req: AuthedRequest, res) => {
       }
     }
     const coupon = await resolveCoupon(body.couponCode, String(restaurant._id), lines);
-    const pricingSettings = await getPricingSettings();
+    const pricingSnapshot = await getPricingSnapshotForVendor(String(restaurant._id));
+    const pricingSettings = { ...pricingSnapshot.pricing, ...(restaurant.commissionPercent === null || restaurant.commissionPercent === undefined ? {} : { vendorCommissionPercent: restaurant.commissionPercent }) };
+    pricingSnapshot.pricing = pricingSettings;
     let bill = calculateBill(lines, coupon, Number(body.tip) || 0, pricingSettings);
 
     // Banner PRODUCTS deals (%, ₹ off, free delivery, buy-X-get-Y) stack after
@@ -262,6 +265,8 @@ ordersRouter.post("/", requireAuth, async (req: AuthedRequest, res) => {
       [order] = await Order.create([
         {
           orderNumber,
+          configVersion: pricingSnapshot.configVersion,
+          pricingSnapshot: { ...pricingSnapshot, capturedAt: new Date() },
           customerId: req.user!._id,
           customerName: req.user!.name,
           restaurantId: restaurant._id,
@@ -366,7 +371,7 @@ ordersRouter.get("/", requireAuth, async (req: AuthedRequest, res) => {
     const limit = Math.min(Number(req.query.limit) || 50, 200);
     let filter: Record<string, unknown>;
 
-    if (canAdmin(user)) filter = {};
+    if (canAdmin(user) || canTenantAdmin(user)) filter = {};
     else if (canVendor(user)) {
       const owned = await Restaurant.find({ $or: [{ ownerUserId: user._id }, { _id: (user as any).vendorId ?? null }] }, { _id: 1 }).lean();
       filter = { restaurantId: { $in: owned.map((r: any) => r._id) } };
@@ -554,7 +559,7 @@ ordersRouter.post("/:id/cancel", requireAuth, async (req: AuthedRequest, res) =>
     const order: any = await Order.findById(req.params.id);
     if (!order) return res.status(404).json(fail("ORDER_NOT_FOUND", "Order not found"));
 
-    const group = canAdmin(user) || canTelecaller(user) ? "admin" : String(user._id) === String(order.customerId) ? "customer" : null;
+    const group = canAdmin(user) || canTenantAdmin(user) || canTelecaller(user) ? "admin" : String(user._id) === String(order.customerId) ? "customer" : null;
     if (!group) return res.status(403).json(fail("FORBIDDEN", "This order is outside your scope"));
 
     const to: OrderStatus = group === "admin" ? "CANCELLED_BY_ADMIN" : "CANCELLED_BY_CUSTOMER";
@@ -623,7 +628,7 @@ ordersRouter.post("/:id/release-partner", requireAuth, async (req: AuthedRequest
     const order: any = await Order.findById(req.params.id).lean();
     if (!order) return res.status(404).json(fail("ORDER_NOT_FOUND", "Order not found"));
     const isOwnJob = canPartner(user) && String(order.partnerId) === String(user._id);
-    if (!isOwnJob && !canAdmin(user)) return res.status(403).json(fail("FORBIDDEN", "This order is outside your scope"));
+    if (!isOwnJob && !canAdmin(user) && !canTenantAdmin(user)) return res.status(403).json(fail("FORBIDDEN", "This order is outside your scope"));
 
     await unassignPartner(order._id, req.body?.reason ?? "PARTNER_RELEASED");
     if (isOwnJob) await User.updateOne({ _id: user._id }, { $set: { partnerBusy: false } });
@@ -682,7 +687,7 @@ function eventTypeForStatus(status: OrderStatus): string {
 }
 
 async function mayView(user: any, order: any): Promise<boolean> {
-  if (canAdmin(user)) return true;
+  if (canAdmin(user) || canTenantAdmin(user)) return true;
   if (String(user._id) === String(order.customerId)) return true;
   if (canPartner(user)) return String(order.partnerId) === String(user._id) || (order.deliveryOfferedPartnerIds ?? []).some((id: unknown) => String(id) === String(user._id));
   if (canVendor(user)) return Boolean(await Restaurant.exists({ _id: order.restaurantId, ownerUserId: user._id })) || String(user.vendorId) === String(order.restaurantId);
@@ -694,7 +699,7 @@ async function transitionGroup(user: any, order: any): Promise<string | null> {
   const ownsVendor = String(user.vendorId ?? "") === String(order.restaurantId) || (await Restaurant.exists({ _id: order.restaurantId, ownerUserId: user._id }));
   if (canVendor(user) && ownsVendor) return "vendor";
   if (canPartner(user) && (!order.partnerId || String(order.partnerId) === String(user._id))) return "partner";
-  if (canAdmin(user)) return "admin";
+  if (canAdmin(user) || canTenantAdmin(user)) return "admin";
   return null;
 }
 
@@ -707,7 +712,7 @@ export function toOrderDTO(o: any, viewer: any) {
   // it. The partner must be told it in person/on a vendor screen and type it
   // in; an assigned partner reading it from their own order view would make
   // the check meaningless.
-  const seesPickupOtp = canAdmin(viewer) || String(viewer.vendorId ?? "") === String(o.restaurantId);
+  const seesPickupOtp = canAdmin(viewer) || canTenantAdmin(viewer) || String(viewer.vendorId ?? "") === String(o.restaurantId);
   const requiredCodeStep = canPartner(viewer)
     ? o.status === "ARRIVED_AT_VENDOR" ? "PICKUP" : o.status === "ARRIVED" ? "DELIVERY" : null
     : null;

@@ -757,6 +757,7 @@
 // }
 
 import mongoose, { Schema, model, InferSchemaType } from "mongoose";
+import { currentTenantScope } from "./lib/tenantContext.js";
 
 // The relational schema had 25 tables. In MongoDB the tightly-coupled
 // one-to-many relations are embedded (a restaurant's offers and menu
@@ -807,6 +808,12 @@ const userSchema = new Schema(
     name: { type: String, required: true },
     role: { type: String, required: true, default: "CUSTOMER", index: true },
     status: { type: String, required: true, default: "ACTIVE" },
+    // Optional tenant scope. Legacy records remain platform-scoped until a
+    // reviewed backfill assigns them to a franchise.
+    tenantId: { type: String, default: null, index: true },
+    branchId: { type: Schema.Types.ObjectId, ref: "Branch", default: null, index: true },
+    cityId: { type: Schema.Types.ObjectId, ref: "City", default: null, index: true },
+    assignedBranchIds: { type: [Schema.Types.ObjectId], default: [] },
     // Set true when admin creates/resets a telecaller (or other staff) with a
     // temporary password — the portal blocks work until they pick a new one.
     mustChangePassword: { type: Boolean, default: false },
@@ -980,6 +987,10 @@ const categorySchema = new Schema({ key: { type: String, required: true }, name:
 const restaurantSchema = new Schema(
   {
     slug: { type: String, required: true, unique: true },
+    tenantId: { type: String, default: null, index: true },
+    branchId: { type: Schema.Types.ObjectId, ref: "Branch", default: null, index: true },
+    cityId: { type: Schema.Types.ObjectId, ref: "City", default: null, index: true },
+    config: { type: Schema.Types.Mixed, default: {} },
     name: { type: String, required: true, index: true },
     imageUrl: { type: String, default: null },
     ownerUserId: { type: Schema.Types.ObjectId, ref: "User", default: null, index: true },
@@ -1049,6 +1060,8 @@ const addonGroupSchema = new Schema(
 const foodItemSchema = new Schema(
   {
     slug: { type: String, required: true, unique: true },
+    tenantId: { type: String, default: null, index: true },
+    branchId: { type: Schema.Types.ObjectId, ref: "Branch", default: null, index: true },
     restaurantId: { type: Schema.Types.ObjectId, ref: "Restaurant", required: true, index: true },
     categoryKey: { type: String, required: true },
     name: { type: String, required: true, index: true },
@@ -1071,6 +1084,7 @@ foodItemSchema.index({ name: "text" });
 const couponSchema = new Schema(
   {
     code: { type: String, required: true, unique: true, uppercase: true },
+    tenantId: { type: String, default: null, index: true },
     title: String,
     description: { type: String, default: "" },
     type: { type: String, enum: ["PERCENT", "FLAT", "FREE_DELIVERY"], required: true },
@@ -1133,6 +1147,11 @@ const orderEventSchema = new Schema(
 const orderSchema = new Schema(
   {
     orderNumber: { type: String, required: true, unique: true },
+    tenantId: { type: String, default: null, index: true },
+    branchId: { type: Schema.Types.ObjectId, ref: "Branch", default: null, index: true },
+    cityId: { type: Schema.Types.ObjectId, ref: "City", default: null, index: true },
+    configVersion: { type: Number, default: null },
+    pricingSnapshot: { type: Schema.Types.Mixed, default: null },
     customerId: { type: Schema.Types.ObjectId, ref: "User", required: true, index: true },
     customerName: String,
     restaurantId: { type: Schema.Types.ObjectId, ref: "Restaurant", required: true, index: true },
@@ -1247,9 +1266,11 @@ orderSchema.index({ customerId: 1, idempotencyKey: 1 }, { unique: true, partialF
 // --- Platform -------------------------------------------------------------
 
 const settingSchema = new Schema({ _id: { type: String }, value: Schema.Types.Mixed }, { versionKey: false, timestamps: true });
+const platformConfigurationSchema = new Schema({ _id: { type: String }, config: { type: Schema.Types.Mixed, default: {} }, version: { type: Number, default: 0, min: 0 } }, { versionKey: false, timestamps: true });
 const serviceConfigSchema = new Schema({ _id: { type: String }, enabled: { type: Boolean, default: true } }, { versionKey: false });
 const auditLogSchema = new Schema(
   {
+    tenantId: { type: String, default: null, index: true },
     actorId: { type: Schema.Types.ObjectId, default: null },
     actorRole: String,
     action: { type: String, index: true },
@@ -1297,6 +1318,8 @@ notificationSchema.index({ userId: 1, createdAt: -1 });
 
 const productSchema = new Schema(
   {
+    tenantId: { type: String, default: null, index: true },
+    branchId: { type: Schema.Types.ObjectId, ref: "Branch", default: null, index: true },
     service: { type: String, required: true, index: true },
     vendorId: { type: Schema.Types.ObjectId, ref: "User", required: true, index: true },
     vendorName: { type: String, required: true },
@@ -1327,6 +1350,7 @@ productSchema.index({ service: 1, category: 1 });
 
 // Admin-managed product subcategories, including empty shelves and artwork.
 const catalogCategorySchema = new Schema({
+  tenantId: { type: String, default: null, index: true },
   service: { type: String, required: true, enum: ["Food", "Grocery", "Vegetables", "Mart", "Medicine", "Meat"], index: true },
   key: { type: String, required: true, trim: true },
   label: { type: String, required: true, trim: true },
@@ -1338,6 +1362,7 @@ catalogCategorySchema.index({ service: 1, key: 1 }, { unique: true });
 // Top-level shelves shown in the admin catalog. These are separate from
 // CatalogCategory above, which stores a subcategory within one service.
 const catalogServiceCategorySchema = new Schema({
+  tenantId: { type: String, default: null, index: true },
   key: { type: String, required: true, trim: true },
   label: { type: String, required: true, trim: true },
   imageUrl: { type: String, default: null },
@@ -1361,6 +1386,7 @@ const foodGiftTierSchema = new Schema({
 }, { _id: false });
 const bannerSchema = new Schema(
   {
+    tenantId: { type: String, default: null, index: true },
     imageUrl: { type: String, required: true },
     service: { type: String, required: true, enum: BANNER_SERVICES, index: true },
     title: { type: String, default: "" },
@@ -1398,6 +1424,10 @@ bannerSchema.index({ service: 1, active: 1, sortOrder: 1 });
 
 const serviceOrderSchema = new Schema(
   {
+    tenantId: { type: String, default: null, index: true },
+    branchId: { type: Schema.Types.ObjectId, ref: "Branch", default: null, index: true },
+    configVersion: { type: Number, default: null },
+    pricingSnapshot: { type: Schema.Types.Mixed, default: null },
     reference: { type: String, required: true, unique: true },
     service: { type: String, required: true, index: true },
     vendorId: { type: Schema.Types.ObjectId, default: null, index: true },
@@ -1420,6 +1450,7 @@ serviceOrderSchema.index(
 
 const vendorOfferSchema = new Schema(
   {
+    tenantId: { type: String, default: null, index: true },
     vendorId: { type: Schema.Types.ObjectId, ref: "User", required: true, index: true },
     vendorName: { type: String, default: "" },
     title: { type: String, required: true },
@@ -1435,6 +1466,7 @@ vendorOfferSchema.index({ vendorId: 1, code: 1 }, { unique: true });
 
 const pricingRuleSchema = new Schema(
   {
+    tenantId: { type: String, default: null, index: true },
     _id: { type: String },
     baseFare: { type: Number, required: true, min: 0 },
     perKm: { type: Number, required: true, min: 0 },
@@ -1471,6 +1503,8 @@ const pricingSettingsSchema = new Schema(
 // its hold back to stock instead of the item staying short forever.
 const reservationSchema = new Schema(
   {
+    tenantId: { type: String, default: null, index: true },
+    branchId: { type: Schema.Types.ObjectId, ref: "Branch", default: null, index: true },
     productId: { type: Schema.Types.ObjectId, ref: "Product", required: true, index: true },
     vendorId: { type: Schema.Types.ObjectId, ref: "User", required: true, index: true },
     quantity: { type: Number, required: true, min: 1 },
@@ -1489,6 +1523,8 @@ reservationSchema.index({ status: 1, expiresAt: 1 });
 
 const orderRatingSchema = new Schema(
   {
+    tenantId: { type: String, default: null, index: true },
+    branchId: { type: Schema.Types.ObjectId, ref: "Branch", default: null, index: true },
     orderId: { type: Schema.Types.ObjectId, ref: "Order", required: true, index: true },
     customerId: { type: Schema.Types.ObjectId, ref: "User", required: true, index: true },
     restaurantId: { type: Schema.Types.ObjectId, ref: "Restaurant", required: true, index: true },
@@ -1504,6 +1540,8 @@ orderRatingSchema.index({ orderId: 1, customerId: 1 }, { unique: true });
 
 const supportTicketSchema = new Schema(
   {
+    tenantId: { type: String, default: null, index: true },
+    branchId: { type: Schema.Types.ObjectId, ref: "Branch", default: null, index: true },
     ticketNumber: { type: String, required: true, unique: true, index: true },
     customerId: { type: Schema.Types.ObjectId, ref: "User", required: true, index: true },
     orderId: { type: Schema.Types.ObjectId, ref: "Order", default: null, index: true },
@@ -1589,6 +1627,160 @@ const recSettingsSchema = new Schema(
   { versionKey: false, timestamps: true },
 );
 
+// Tenant hierarchy is introduced additively. Existing platform records keep
+// tenantId=null and continue to use the legacy API until explicitly migrated.
+const tenantSchema = new Schema({
+  tenantId: { type: String, required: true, unique: true, lowercase: true, trim: true, match: /^[a-z0-9][a-z0-9-]{1,48}[a-z0-9]$/ },
+  name: { type: String, required: true, trim: true, maxlength: 120 },
+  status: { type: String, enum: ["PENDING", "ACTIVE", "SUSPENDED", "INACTIVE", "ARCHIVED"], default: "PENDING", index: true },
+  plan: { type: String, default: "STANDARD" },
+  planId: { type: Schema.Types.ObjectId, ref: "SubscriptionPlan", default: null, index: true },
+  subscriptionStatus: { type: String, enum: ["TRIAL", "ACTIVE", "PAST_DUE", "SUSPENDED", "CANCELLED"], default: "TRIAL" },
+  subscriptionStartsAt: { type: Date, default: null },
+  subscriptionEndsAt: { type: Date, default: null },
+  services: { type: [String], default: ["FOOD"] },
+  location: { city: { type: String, default: "" }, state: { type: String, default: "" }, country: { type: String, default: "India" }, timezone: { type: String, default: "Asia/Kolkata" } },
+  config: { type: Schema.Types.Mixed, default: {} },
+  configVersion: { type: Number, default: 1, min: 1 },
+  createdBy: { type: Schema.Types.ObjectId, ref: "User", default: null },
+  archivedAt: { type: Date, default: null },
+}, { timestamps: true, versionKey: false });
+tenantSchema.index({ status: 1, createdAt: -1 });
+
+const branchSchema = new Schema({
+  tenantId: { type: String, required: true, index: true },
+  cityId: { type: Schema.Types.ObjectId, ref: "City", default: null, index: true },
+  name: { type: String, required: true, trim: true, maxlength: 120 },
+  status: { type: String, enum: ["ACTIVE", "INACTIVE"], default: "ACTIVE" },
+  city: { type: String, required: true, trim: true },
+  address: { type: String, default: "" },
+  location: { latitude: Number, longitude: Number },
+  config: { type: Schema.Types.Mixed, default: {} },
+}, { timestamps: true, versionKey: false });
+branchSchema.index({ tenantId: 1, name: 1 }, { unique: true });
+
+const citySchema = new Schema({
+  tenantId: { type: String, required: true, index: true },
+  name: { type: String, required: true, trim: true, maxlength: 100 },
+  status: { type: String, enum: ["ACTIVE", "INACTIVE"], default: "ACTIVE" },
+  config: { type: Schema.Types.Mixed, default: {} },
+}, { timestamps: true, versionKey: false });
+citySchema.index({ tenantId: 1, name: 1 }, { unique: true });
+
+const tenantConfigHistorySchema = new Schema({
+  tenantId: { type: String, required: true, index: true },
+  version: { type: Number, required: true },
+  scope: { type: String, enum: ["GLOBAL", "FRANCHISE", "CITY", "BRANCH", "VENDOR"], required: true },
+  scopeId: { type: String, default: null },
+  config: { type: Schema.Types.Mixed, required: true },
+  actorId: { type: Schema.Types.ObjectId, ref: "User", default: null },
+  changedAt: { type: Date, default: Date.now },
+}, { versionKey: false });
+tenantConfigHistorySchema.index({ tenantId: 1, version: -1 }, { unique: true });
+
+const subscriptionPlanSchema = new Schema({
+  code: { type: String, required: true, unique: true, uppercase: true, trim: true },
+  name: { type: String, required: true, trim: true, maxlength: 100 },
+  active: { type: Boolean, default: true, index: true },
+  services: { type: [String], default: [] },
+  features: { type: [String], default: [] },
+  maxBranches: { type: Number, default: null, min: 1 },
+  maxVendors: { type: Number, default: null, min: 1 },
+  billingInterval: { type: String, enum: ["MONTHLY", "QUARTERLY", "YEARLY", "CUSTOM"], default: "MONTHLY" },
+  price: { type: Number, default: 0, min: 0 },
+  currency: { type: String, default: "INR", uppercase: true },
+  createdBy: { type: Schema.Types.ObjectId, ref: "User", default: null },
+}, { timestamps: true, versionKey: false });
+
+// Defense in depth for tenant data access. Route handlers keep their existing
+// ownership checks; this query guard additionally scopes every query/aggregate
+// against tenant-owned collections when the authenticated request has a tenant.
+// It intentionally leaves the singleton platform settings collections alone.
+function installTenantQueryGuard(schema: mongoose.Schema) {
+  schema.pre(/^(find|count|distinct|update|delete|replace)/, function (this: any, next) {
+    const scope = currentTenantScope();
+    if (!scope || !schema.path("tenantId")) return next();
+    const readOnlyOperation = ["find", "findOne", "countDocuments", "distinct"].includes(this.op);
+    const initialFilter = this.getFilter();
+    // Allow a principal to access their own profile by authenticated ID, and
+    // allow tenant admins to read a customer profile only after route-level
+    // scoped-order ownership checks. Other user lookups stay tenant scoped.
+    if (schema === userSchema && scope.userId && initialFilter._id !== undefined && String(initialFilter._id) === scope.userId) return next();
+    if (schema === userSchema && readOnlyOperation && initialFilter.role === "CUSTOMER" && initialFilter._id !== undefined) return next();
+    if ([orderSchema, serviceOrderSchema].includes(schema as any) && scope.role === "CUSTOMER" && String(this.getFilter().customerId ?? "") === scope.userId) return next();
+    const inheritable = [couponSchema, productSchema, catalogCategorySchema, catalogServiceCategorySchema, bannerSchema, pricingRuleSchema, vendorOfferSchema].includes(schema as any);
+    const branchScoped = Boolean(schema.path("branchId") && (scope.role === "BRANCH_ADMIN" || scope.branchIds.length));
+    const predicates: Record<string, unknown>[] = [];
+    if (scope.legacyOnly) {
+      predicates.push({ tenantId: null });
+      if (branchScoped) predicates.push({ branchId: null });
+    } else if (readOnlyOperation && inheritable && branchScoped) {
+      predicates.push({ $or: [
+        { tenantId: scope.tenantId, branchId: { $in: scope.branchIds } },
+        { tenantId: scope.tenantId, branchId: null },
+        { tenantId: null, branchId: null },
+      ] });
+    } else if (readOnlyOperation && inheritable) {
+      predicates.push({ tenantId: { $in: [scope.tenantId, null] } });
+    } else {
+      predicates.push({ tenantId: scope.tenantId });
+      if (branchScoped) predicates.push({ branchId: { $in: scope.branchIds } });
+    }
+    this.setQuery({ $and: [initialFilter, ...predicates] });
+    const update = this.getUpdate() as Record<string, any> | null;
+    if (update) {
+      const isOperatorUpdate = Object.keys(update).some((key) => key.startsWith("$"));
+      if (!isOperatorUpdate) {
+        const replacement: Record<string, any> = { ...update, tenantId: scope.tenantId };
+        if (schema.path("branchId") && scope.branchIds.length === 1) replacement.branchId ??= scope.branchIds[0];
+        this.setUpdate({ $set: replacement });
+      } else {
+        const set = update.$set ?? (update.$set = {});
+        set.tenantId = scope.tenantId;
+        if (update.$unset) delete update.$unset.tenantId;
+        if (schema.path("branchId") && scope.branchIds.length === 1 && !set.branchId) set.branchId = scope.branchIds[0];
+        if (schema.path("branchId") && set.branchId && scope.branchIds.length && !scope.branchIds.includes(String(set.branchId))) return next(new Error("BRANCH_SCOPE_FORBIDDEN"));
+        if (schema.path("branchId") && scope.branchIds.length && update.$unset?.branchId !== undefined) return next(new Error("BRANCH_SCOPE_FORBIDDEN"));
+      }
+    }
+    next();
+  });
+  schema.pre("aggregate", function (this: any, next) {
+    const scope = currentTenantScope();
+    if (!scope || !schema.path("tenantId")) return next();
+    const pipeline = this.pipeline();
+    const inheritable = [couponSchema, productSchema, catalogCategorySchema, catalogServiceCategorySchema, bannerSchema, pricingRuleSchema, vendorOfferSchema].includes(schema as any);
+    const branchScoped = Boolean(schema.path("branchId") && (scope.role === "BRANCH_ADMIN" || scope.branchIds.length));
+    const match = scope.legacyOnly
+      ? { $match: { tenantId: null, ...(branchScoped ? { branchId: null } : {}) } }
+      : { $match: inheritable && branchScoped
+        ? { $or: [{ tenantId: scope.tenantId, branchId: { $in: scope.branchIds } }, { tenantId: scope.tenantId, branchId: null }, { tenantId: null, branchId: null }] }
+        : { tenantId: inheritable ? { $in: [scope.tenantId, null] } : scope.tenantId, ...(branchScoped ? { branchId: { $in: scope.branchIds } } : {}) } };
+    const geoNearIndex = pipeline.findIndex((stage: Record<string, unknown>) => "$geoNear" in stage);
+    pipeline.splice(geoNearIndex === 0 ? 1 : 0, 0, match);
+    next();
+  });
+  schema.pre("save", function (this: any, next) {
+    const scope = currentTenantScope();
+    if (!scope || !schema.path("tenantId")) return next();
+    if (schema === userSchema && scope.role === "PUBLIC") return next();
+    if (!this.isNew && this.get("tenantId") !== scope.tenantId) return next(new Error("INHERITED_RECORD_READ_ONLY"));
+    if (this.get("tenantId") && this.get("tenantId") !== scope.tenantId) return next(new Error("TENANT_SCOPE_FORBIDDEN"));
+    this.set("tenantId", scope.tenantId);
+    if (schema !== userSchema && schema.path("branchId") && scope.branchIds.length === 1 && !this.get("branchId")) this.set("branchId", scope.branchIds[0]);
+    if (schema.path("branchId") && (scope.role === "BRANCH_ADMIN" || scope.branchIds.length)) {
+      const branchId = this.get("branchId");
+      if (branchId && !scope.branchIds.includes(String(branchId))) return next(new Error("BRANCH_SCOPE_FORBIDDEN"));
+      if (scope.role === "BRANCH_ADMIN" && !branchId) return next(new Error("BRANCH_SCOPE_FORBIDDEN"));
+    }
+    next();
+  });
+}
+
+for (const schema of [userSchema, restaurantSchema, foodItemSchema, couponSchema, orderSchema, productSchema, catalogCategorySchema, catalogServiceCategorySchema, bannerSchema, serviceOrderSchema, vendorOfferSchema, pricingRuleSchema, reservationSchema, auditLogSchema, orderRatingSchema, supportTicketSchema]) {
+  installTenantQueryGuard(schema);
+}
+
 export const Product = model("Product", productSchema);
 export const CatalogCategory = model("CatalogCategory", catalogCategorySchema);
 export const CatalogServiceCategory = model("CatalogServiceCategory", catalogServiceCategorySchema);
@@ -1608,6 +1800,7 @@ export const FoodItem = model("FoodItem", foodItemSchema);
 export const Coupon = model("Coupon", couponSchema);
 export const Order = model("Order", orderSchema);
 export const Setting = model("Setting", settingSchema);
+export const PlatformConfiguration = model("PlatformConfiguration", platformConfigurationSchema);
 export const ServiceConfig = model("ServiceConfig", serviceConfigSchema);
 export const AuditLog = model("AuditLog", auditLogSchema);
 export const Counter = model("Counter", counterSchema);
@@ -1618,6 +1811,12 @@ export const SupportTicket = model("SupportTicket", supportTicketSchema);
 export const UserSearchHistory = model("UserSearchHistory", userSearchHistorySchema);
 export const UserBehaviorEvent = model("UserBehaviorEvent", userBehaviorEventSchema);
 export const RecSettings = model("RecSettings", recSettingsSchema);
+export const Tenant = model("Tenant", tenantSchema);
+export const Branch = model("Branch", branchSchema);
+export const City = model("City", citySchema);
+export const TenantConfigHistory = model("TenantConfigHistory", tenantConfigHistorySchema);
+export const SubscriptionPlan = model("SubscriptionPlan", subscriptionPlanSchema);
+
 
 export type UserDoc = InferSchemaType<typeof userSchema> & { _id: mongoose.Types.ObjectId };
 export type RestaurantDoc = InferSchemaType<typeof restaurantSchema> & { _id: mongoose.Types.ObjectId };

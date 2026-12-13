@@ -45,6 +45,8 @@ export async function createFoodItem(restaurant: any, body: any) {
 
   return FoodItem.create({
     slug,
+    tenantId: restaurant.tenantId ?? null,
+    branchId: restaurant.branchId ?? null,
     restaurantId: restaurant._id,
     categoryKey,
     name,

@@ -123,6 +123,16 @@ export async function createSession(userId: unknown, meta: { ip?: string; userAg
   return token;
 }
 
+/** Atomically revoke the presented session before issuing its replacement. */
+export async function rotateSession(token: string, userId: unknown, meta: { ip?: string; userAgent?: string }): Promise<string | null> {
+  const revoked = await Session.updateOne(
+    { tokenHash: sha256(token), userId, revokedAt: null, expiresAt: { $gt: new Date() } },
+    { $set: { revokedAt: new Date() } },
+  );
+  if (revoked.modifiedCount !== 1) return null;
+  return createSession(userId, meta);
+}
+
 /** Revokes every active session for a user — used after a password reset, so a session an attacker already held is cut off immediately. */
 export async function revokeAllSessions(userId: unknown): Promise<void> {
   await Session.updateMany({ userId, revokedAt: null }, { $set: { revokedAt: new Date() } });

@@ -5,6 +5,8 @@ import { isPartnerEligible } from "./auth.js";
 import { emitOrderUpdate, emitToPartner, emitToAdmin } from "./realtime.js";
 import { notifyUser } from "./push.js";
 import { getAutomationSettings, type AutomationSettings } from "./automationSettings.js";
+import { runWithTenantScope } from "./tenantContext.js";
+import { getCurrentBusinessConfig } from "./pricingSettings.js";
 
 // Configurable via env so ops can tune without a redeploy of business logic.
 export const OFFER_TIMEOUT_SECONDS = Number(process.env.DELIVERY_OFFER_TIMEOUT_SECONDS) || 30;
@@ -168,9 +170,14 @@ export async function broadcastDeliveryOffer(orderId: unknown, attempt = 1, radi
     await order.save();
   }
 
-  const settings = await getAutomationSettings();
+  const scope = { tenantId: order.tenantId ?? null, role: "SYSTEM", branchIds: order.branchId ? [String(order.branchId)] : [], legacyOnly: !order.tenantId, vendorId: String(order.restaurantId) };
+  const baseSettings = await getAutomationSettings();
+  const businessConfig = await runWithTenantScope(scope, () => getCurrentBusinessConfig());
+  const dispatchOverride = businessConfig.delivery?.dispatch ?? businessConfig.dispatch ?? {};
+  const settings: AutomationSettings = { ...baseSettings, dispatch: { ...baseSettings.dispatch, ...dispatchOverride } };
   if (attempt === 1) radiusKm = settings.dispatch.initialRadiusKm;
-  const nearby = await eligiblePartnersNear(order.restaurantLatitude, order.restaurantLongitude, radiusKm, [], settings);
+  const nearby = await runWithTenantScope(scope,
+    () => eligiblePartnersNear(order.restaurantLatitude, order.restaurantLongitude, radiusKm, [], settings));
 
   if (!nearby.length) {
     if (attempt >= settings.dispatch.maxOfferAttempts) {

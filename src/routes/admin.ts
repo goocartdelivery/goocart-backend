@@ -1,7 +1,7 @@
 import { Router } from "express";
 import multer from "multer";
 import crypto from "node:crypto";
-import { AuditLog, Banner, CatalogCategory, CatalogServiceCategory, Coupon, FoodItem, Order, PricingRule, Product, Restaurant, ServiceOrder, Session, Setting, SupportTicket, User, nextSequence } from "../models.js";
+import { AuditLog, Banner, Branch, CatalogCategory, CatalogServiceCategory, Coupon, FoodItem, Order, PricingRule, Product, Restaurant, ServiceOrder, Session, Setting, SubscriptionPlan, SupportTicket, Tenant, User, nextSequence } from "../models.js";
 import { canAdmin, canTelecaller, hashPassword, revokeAllSessions, type AuthedRequest } from "../lib/auth.js";
 import { ok, fail } from "../lib/http.js";
 import { isBannerService, uploadBannerImage } from "../lib/s3.js";
@@ -39,9 +39,27 @@ function isTelecallerAllowed(method: string, path: string): boolean {
   return false;
 }
 
+function isTenantAdminAllowed(role: string, method: string, path: string): boolean {
+  const m = method.toUpperCase();
+  // Platform singleton controls and identity provisioning remain Super Admin
+  // only. All other approved routes operate on tenant-keyed collections and
+  // are constrained by the model query guards in the request context.
+  if (["/store-location", "/pricing-settings", "/recommendations-settings", "/automation/settings", "/service-pricing"].some((p) => path === p || path.startsWith(`${p}/`))) return false;
+  if (/^\/(customers(?:\/[^/]+(?:\/status)?)?|restaurants(?:\/[^/]+(?:\/(?:status|manual-acceptance|automation|owner|users(?:\/[^/]+(?:\/reset-access)?)?|menu(?:\/[^/]+)?|offers(?:\/[^/]+)?)?)?)?|vendors|partners(?:\/[^/]+(?:\/(?:approval|status))?)?|orders\/live|orders\/[^/]+\/detail|orders\/[^/]+\/(?:assign-partner|reassign-partner)|service-orders\/[^/]+\/assign-partner|audit-logs|support-tickets(?:\/[^/]+\/status)?|finance|coupons(?:\/[^/]+)?|catalog-categories(?:\/[^/]+)?|product-categories(?:\/[^/]+)?|products(?:\/[^/]+)?|food-items|banners(?:\/[^/]+)?|uploads\/banner)$/.test(path)) {
+    if (path === "/customers" || /^\/customers\/[^/]+$/.test(path)) { if (m !== "GET") return false; }
+    if (/^\/customers\/[^/]+\/status$/.test(path)) return false;
+    if (role === "BRANCH_ADMIN" && ["POST", "DELETE"].includes(m) && (/^\/(?:restaurants|partners|coupons|catalog-categories|product-categories|banners)(?:\/|$)/.test(path))) return false;
+    if (role === "BRANCH_ADMIN" && m === "POST" && ["/products", "/catalog-categories", "/product-categories"].includes(path)) return false;
+    return true;
+  }
+  return false;
+}
+
 adminRouter.use((req: AuthedRequest, res, next) => {
   if (!req.user) return res.status(401).json(fail("AUTH_REQUIRED", "Sign in to continue"));
   if (canAdmin(req.user)) return next();
+  if (["FRANCHISE_ADMIN", "BRANCH_ADMIN"].includes(req.user.role) && isTenantAdminAllowed(req.user.role, req.method, req.path)) return next();
+  if (["FRANCHISE_ADMIN", "BRANCH_ADMIN"].includes(req.user.role)) return res.status(403).json(fail("FORBIDDEN", "This action is outside your franchise permissions."));
   if (canTelecaller(req.user) && isTelecallerAllowed(req.method, req.path)) return next();
   if (canTelecaller(req.user)) {
     return res.status(403).json(fail("FORBIDDEN", "Telecallers can only place and manage phone orders."));
@@ -93,6 +111,11 @@ adminRouter.get("/customers", async (req, res) => {
   try {
     const q = String(req.query.q ?? "").trim();
     const filter: Record<string, unknown> = { role: "CUSTOMER" };
+    if (["FRANCHISE_ADMIN", "BRANCH_ADMIN"].includes((req as AuthedRequest).user!.role)) {
+      const customerIds = await Order.distinct("customerId", { customerId: { $ne: null } });
+      if (!customerIds.length) return res.json(ok({ customers: [] }));
+      filter._id = { $in: customerIds };
+    }
     if (q) filter.$or = [{ name: { $regex: escapeRegex(q), $options: "i" } }, { email: { $regex: escapeRegex(q), $options: "i" } }, { phone: { $regex: escapeRegex(q), $options: "i" } }];
 
     const customers = await User.find(filter, { name: 1, email: 1, phone: 1, status: 1, createdAt: 1, lastLoginAt: 1 }).sort({ createdAt: -1 }).limit(500).lean();
@@ -141,6 +164,7 @@ adminRouter.get("/customers", async (req, res) => {
 
 adminRouter.get("/customers/:id", async (req, res) => {
   try {
+    if (["FRANCHISE_ADMIN", "BRANCH_ADMIN"].includes((req as AuthedRequest).user!.role) && !await Order.exists({ customerId: req.params.id })) return res.status(404).json(fail("CUSTOMER_NOT_FOUND", "Customer not found in your franchise."));
     const customer: any = await User.findOne({ _id: req.params.id, role: "CUSTOMER" }, { name: 1, email: 1, phone: 1, status: 1, createdAt: 1, lastLoginAt: 1, addresses: 1 }).lean();
     if (!customer) return res.status(404).json(fail("CUSTOMER_NOT_FOUND", "Customer not found"));
 
@@ -254,6 +278,19 @@ adminRouter.post("/restaurants", async (req: AuthedRequest, res) => {
     const commissionPercent = body.commissionPercent !== undefined && body.commissionPercent !== null && body.commissionPercent !== "" ? Number(body.commissionPercent) : null;
     const address = String(body.address ?? "").trim();
     const area = String(body.area ?? "").trim();
+    const tenantId = (req.user as any)?.tenantId ?? (req.user?.role === "SUPER_ADMIN" ? String(body.tenantId ?? "").trim().toLowerCase() : "");
+    let branchId: string | null = null;
+    if (tenantId) {
+      const tenant: any = await Tenant.findOne({ tenantId }).lean();
+      if (!tenant) return res.status(404).json(fail("TENANT_NOT_FOUND", "Franchise not found."));
+      const plan: any = tenant.planId ? await SubscriptionPlan.findById(tenant.planId).lean() : null;
+      if (plan?.maxVendors !== null && plan?.maxVendors !== undefined && await Restaurant.countDocuments({ tenantId }) >= plan.maxVendors) return res.status(409).json(fail("PLAN_VENDOR_LIMIT", "This subscription plan has reached its vendor limit."));
+      const requestedBranch = String(body.branchId ?? "").trim();
+      const branch: any = requestedBranch ? await Branch.findOne({ _id: requestedBranch, tenantId, status: "ACTIVE" }).lean() : null;
+      const assigned = (req.user as any)?.assignedBranchIds?.map(String) ?? [];
+      if (!branch || (req.user?.role === "BRANCH_ADMIN" && !assigned.includes(String(branch._id)))) return res.status(400).json(fail("BRANCH_REQUIRED", "Choose an active branch in your authorized franchise."));
+      branchId = String(branch._id);
+    }
     if (name.length < 2) return res.status(400).json(fail("INVALID_NAME", "Enter a business name."));
     if (!address) return res.status(400).json(fail("INVALID_ADDRESS", "Enter the vendor's address."));
     if (ownerName.length < 2) return res.status(400).json(fail("INVALID_OWNER_NAME", "Enter the owner's full name."));
@@ -294,6 +331,7 @@ adminRouter.post("/restaurants", async (req: AuthedRequest, res) => {
 
     const restaurant = await Restaurant.create({
       slug,
+      ...(tenantId ? { tenantId, branchId } : {}),
       name,
       imageUrl: body.imageUrl || null,
       area,
@@ -325,6 +363,7 @@ adminRouter.post("/restaurants", async (req: AuthedRequest, res) => {
         passwordHash: await hashPassword(initialPassword),
         role: "VENDOR_OWNER",
         status: "ACTIVE",
+        ...(tenantId ? { tenantId, branchId } : {}),
         vendorId: restaurant._id,
         vendorPermissions: [...VENDOR_PERMISSIONS],
       });
@@ -352,12 +391,18 @@ adminRouter.post("/restaurants", async (req: AuthedRequest, res) => {
   }
 });
 
-const EDITABLE_RESTAURANT_FIELDS = ["name", "imageUrl", "area", "address", "businessType", "gst", "pan", "bankDetails", "commissionPercent", "openingTime", "closingTime", "serviceRadiusKm", "autoAcceptanceMode", "temporaryBusyMode", "maxSimultaneousOrders", "averagePreparationMinutes", "maximumQueue"];
+const EDITABLE_RESTAURANT_FIELDS = ["name", "imageUrl", "area", "address", "businessType", "gst", "pan", "bankDetails", "commissionPercent", "openingTime", "closingTime", "serviceRadiusKm", "autoAcceptanceMode", "temporaryBusyMode", "maxSimultaneousOrders", "averagePreparationMinutes", "maximumQueue", "branchId"];
 
 adminRouter.patch("/restaurants/:id", async (req: AuthedRequest, res) => {
   try {
     const restaurant = await Restaurant.findById(req.params.id);
     if (!restaurant) return res.status(404).json(fail("RESTAURANT_NOT_FOUND", "Restaurant not found"));
+    if (req.body?.branchId !== undefined && String(req.body.branchId) !== String(restaurant.branchId ?? "")) {
+      const branch: any = await Branch.findOne({ _id: req.body.branchId, tenantId: restaurant.tenantId, status: "ACTIVE" }).lean();
+      const assigned = (req.user as any)?.assignedBranchIds?.map(String) ?? [];
+      if (!branch || (req.user?.role === "BRANCH_ADMIN" && !assigned.includes(String(branch._id)))) return res.status(400).json(fail("INVALID_BRANCH", "Choose an active branch in your authorized franchise."));
+      restaurant.branchId = branch._id;
+    }
 
     if (req.body?.commissionPercent !== undefined && req.body.commissionPercent !== null) {
       const commissionPercent = Number(req.body.commissionPercent);
@@ -725,6 +770,15 @@ adminRouter.post("/partners", async (req: AuthedRequest, res) => {
     const initialPassword = String(body.initialPassword ?? "");
     const aadhaarNumber = body.aadhaarNumber ? String(body.aadhaarNumber).trim() : undefined;
     const panNumber = body.panNumber ? String(body.panNumber).trim().toUpperCase() : undefined;
+    const tenantId = (req.user as any)?.tenantId ?? (req.user?.role === "SUPER_ADMIN" ? String(body.tenantId ?? "").trim().toLowerCase() : "");
+    let branchId: any = null;
+    if (tenantId) {
+      const requestedBranch = String(body.branchId ?? "").trim();
+      const branch: any = requestedBranch ? await Branch.findOne({ _id: requestedBranch, tenantId, status: "ACTIVE" }).lean() : null;
+      const assigned = (req.user as any)?.assignedBranchIds?.map(String) ?? [];
+      if (!branch || (req.user?.role === "BRANCH_ADMIN" && !assigned.includes(String(branch._id)))) return res.status(400).json(fail("BRANCH_REQUIRED", "Choose an active branch in your authorized franchise."));
+      branchId = branch._id;
+    }
 
     if (!EMAIL_RE.test(email)) return res.status(400).json(fail("INVALID_EMAIL", "Enter a valid email address."));
     if (phoneRaw && !phone) return res.status(400).json(fail("INVALID_PHONE", phoneNormalized && !phoneNormalized.valid ? phoneNormalized.error : "Enter a valid phone number."));
@@ -742,6 +796,7 @@ adminRouter.post("/partners", async (req: AuthedRequest, res) => {
       passwordHash: await hashPassword(initialPassword),
       role: "DELIVERY_PARTNER",
       status: "ACTIVE",
+      ...(tenantId ? { tenantId, branchId, assignedBranchIds: [branchId] } : {}),
       vehicleType: body.vehicleType ?? null,
       vehicleNumber: body.vehicleNumber ?? null,
       licenceNumber: body.licenceNumber ?? null,
@@ -2328,9 +2383,19 @@ adminRouter.post("/products", async (req: AuthedRequest, res) => {
     if (!Number.isFinite(price) || price <= 0) return res.status(400).json(fail("INVALID_PRICE", "Enter a valid price."));
     if (mrp !== null && (!Number.isFinite(mrp) || mrp < price)) return res.status(400).json(fail("INVALID_MRP", "MRP must be greater than or equal to the combo price."));
 
+    let branchId: any = null;
+    const tenantId = (req.user as any)?.tenantId ?? (req.user?.role === "SUPER_ADMIN" ? String(body.tenantId ?? "").trim().toLowerCase() : "");
+    if (tenantId) {
+      const branch: any = body.branchId ? await Branch.findOne({ _id: body.branchId, tenantId, status: "ACTIVE" }).lean() : null;
+      const assigned = (req.user as any)?.assignedBranchIds?.map(String) ?? [];
+      if (!branch || (req.user?.role === "BRANCH_ADMIN" && !assigned.includes(String(branch._id)))) return res.status(400).json(fail("BRANCH_REQUIRED", "Choose an active branch in your authorized franchise."));
+      branchId = branch._id;
+    }
+
     // Admin acts as the vendor of record for these platform-run catalogs —
     // there is no separate vendor-app login for this legacy service line.
     const product = await Product.create({
+      ...(tenantId ? { tenantId, branchId } : {}),
       service,
       vendorId: req.user!._id,
       vendorName: body.vendorName || "Goocart",
@@ -2360,6 +2425,12 @@ adminRouter.patch("/products/:id", async (req: AuthedRequest, res) => {
 
     const before = product.toObject();
     const body = req.body ?? {};
+    if (body.branchId !== undefined && String(body.branchId) !== String(product.branchId ?? "")) {
+      const branch: any = await Branch.findOne({ _id: body.branchId, tenantId: product.tenantId, status: "ACTIVE" }).lean();
+      const assigned = (req.user as any)?.assignedBranchIds?.map(String) ?? [];
+      if (!branch || (req.user?.role === "BRANCH_ADMIN" && !assigned.includes(String(branch._id)))) return res.status(400).json(fail("INVALID_BRANCH", "Choose an active branch in your authorized franchise."));
+      product.branchId = branch._id;
+    }
     if (body.name !== undefined) product.name = String(body.name).trim();
     if (body.description !== undefined) product.description = String(body.description);
     if (body.imageUrl !== undefined) product.imageUrl = body.imageUrl || null;

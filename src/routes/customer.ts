@@ -6,7 +6,7 @@ import { haversineKm, isValidCoordinate } from "../lib/geo.js";
 import { geocodeAddress } from "../lib/geocode.js";
 import { autocompletePlaces, drivingDistanceKm, getDirections, getPlaceDetails } from "../lib/googlePlaces.js";
 import { getOSRMDirections } from "../lib/osrm.js";
-import { getPricingSettings } from "../lib/pricingSettings.js";
+import { getCurrentBusinessConfig, getPricingSnapshot, getPricingSnapshotForVendor, getServicePricing, isServiceEnabled } from "../lib/pricingSettings.js";
 import { reserveLines, consumeReservations, releaseReservations } from "../lib/inventory.js";
 import { applyBannerDeal, loadBannerForCheckout, recordBannerClaim } from "../lib/bannerOffers.js";
 
@@ -333,9 +333,11 @@ const serviceOrderDTO = (o: any, partnerMap?: Map<string, any>) => {
 customerRouter.get("/services", async (_req, res) => {
   try {
     const [configs, pricing] = await Promise.all([ServiceConfig.find().lean(), PricingRule.find().lean()]);
+    const services = await Promise.all(Object.entries(SERVICE_NAMES).map(async ([key, name]) => ({ key, name, enabled: await isServiceEnabled(name, (configs as any[]).find((row) => row._id === name)?.enabled !== false) })));
+    const pricingRows = await Promise.all((pricing as any[]).map(async (row) => ({ ...row, ...(await getServicePricing(row._id) ?? {}) })));
     res.json(ok({
-      services: Object.entries(SERVICE_NAMES).map(([key, name]) => ({ key, name, enabled: (configs as any[]).find((row) => row._id === name)?.enabled !== false })),
-      pricing: (pricing as any[]).map((row) => ({ service: row._id, baseFare: row.baseFare, perKm: row.perKm, platformFee: row.platformFee, partnerPayoutPercent: row.partnerPayoutPercent ?? 80, ...(row._id === "Bike Taxi" ? { firstRidePromoEnabled: row.firstRidePromoEnabled !== false, firstRidePromoTotal: row.firstRidePromoTotal ?? 9, firstRidePromoMaxKm: row.firstRidePromoMaxKm ?? 3 } : {}) })),
+      services,
+      pricing: pricingRows.map((row) => ({ service: row._id, baseFare: row.baseFare, perKm: row.perKm, platformFee: row.platformFee, partnerPayoutPercent: row.partnerPayoutPercent ?? 80, ...(row._id === "Bike Taxi" ? { firstRidePromoEnabled: row.firstRidePromoEnabled !== false, firstRidePromoTotal: row.firstRidePromoTotal ?? 9, firstRidePromoMaxKm: row.firstRidePromoMaxKm ?? 3 } : {}) })),
     }));
   } catch (e) {
     res.status(500).json(fail("SERVICES_UNAVAILABLE", e instanceof Error ? e.message : "Unable to load services"));
@@ -390,7 +392,8 @@ customerRouter.get("/services/fare-preview", async (req: AuthedRequest, res) => 
     if (!trip) return res.status(400).json(fail("GEOCODE_FAILED", "Couldn't locate one of these addresses. Try being more specific."));
     const { distanceKm } = trip;
 
-    const rule: any = await PricingRule.findById(service).lean();
+    if (!await isServiceEnabled(service)) return res.status(409).json(fail("SERVICE_UNAVAILABLE", `${service} is temporarily unavailable.`));
+    const rule: any = await getServicePricing(service);
     if (!rule) return res.status(409).json(fail("PRICING_UNAVAILABLE", `${service} pricing has not been configured by admin.`));
     const fare = Math.round(rule.baseFare + rule.perKm * distanceKm);
     const regularTotal = Math.round(fare + rule.platformFee);
@@ -460,7 +463,7 @@ customerRouter.get("/services/:key/products", async (req, res) => {
     const service = SERVICE_NAMES[String(req.params.key).toUpperCase()];
     if (!["Grocery", "Vegetables", "Mart", "Medicine", "Meat"].includes(service)) return res.status(400).json(fail("INVALID_SERVICE", "This service does not have a product catalog."));
     const config: any = await ServiceConfig.findById(service).lean();
-    if (config?.enabled === false) return res.status(409).json(fail("SERVICE_UNAVAILABLE", `${service} is temporarily unavailable.`));
+    if (!await isServiceEnabled(service, config?.enabled !== false)) return res.status(409).json(fail("SERVICE_UNAVAILABLE", `${service} is temporarily unavailable.`));
     const category = String(req.query.category ?? "").trim();
     const filter: Record<string, unknown> = { service, stock: { $gt: 0 } };
     if (category) filter.category = category;
@@ -533,7 +536,7 @@ customerRouter.post("/service-orders", requireAuth, async (req: AuthedRequest, r
     const service = SERVICE_NAMES[String(body.service ?? "").toUpperCase()];
     if (!service) return res.status(400).json(fail("INVALID_SERVICE", "Choose a valid service."));
     const config: any = await ServiceConfig.findById(service).lean();
-    if (config?.enabled === false) return res.status(409).json(fail("SERVICE_UNAVAILABLE", `${service} is temporarily unavailable.`));
+    if (!await isServiceEnabled(service, config?.enabled !== false)) return res.status(409).json(fail("SERVICE_UNAVAILABLE", `${service} is temporarily unavailable.`));
 
     if (["Bike Taxi", "Parcel"].includes(service)) {
       const pickup = String(body.pickup ?? "").trim();
@@ -544,7 +547,7 @@ customerRouter.post("/service-orders", requireAuth, async (req: AuthedRequest, r
       const trip = await geocodeTrip(pickup, drop, pickupCoords, dropCoords);
       if (!trip) return res.status(400).json(fail("GEOCODE_FAILED", "Couldn't locate one of these addresses. Try being more specific."));
       const { distanceKm } = trip;
-      const rule: any = await PricingRule.findById(service).lean();
+      const rule: any = await getServicePricing(service);
       if (!rule) return res.status(409).json(fail("PRICING_UNAVAILABLE", `${service} pricing has not been configured by admin.`));
       const fare = Math.round(rule.baseFare + rule.perKm * distanceKm);
       const regularTotal = Math.round(fare + rule.platformFee);
@@ -565,9 +568,12 @@ customerRouter.post("/service-orders", requireAuth, async (req: AuthedRequest, r
         verificationCode: String(Math.floor(1000 + Math.random() * 9000)),
       };
       if (firstRidePromoApplied) details.firstRidePromo = { applied: true, discount: regularTotal - total, standardTotal: regularTotal, chargedTotal: total, subsidy: regularTotal - total, maxDistanceKm: promoMaxKm };
+      const pricingContext = await getPricingSnapshot();
       const orderPayload = {
         reference, service, vendorName: service === "Bike Taxi" ? "Goocart Bike" : "Goocart Parcel", customerId: req.user!._id, customerName: req.user!.name,
         status: "READY_FOR_PICKUP", total, details,
+        configVersion: pricingContext.configVersion,
+        pricingSnapshot: { ...pricingContext, serviceRule: rule, capturedAt: new Date() },
       };
       let order;
       try {
@@ -620,7 +626,8 @@ customerRouter.post("/service-orders", requireAuth, async (req: AuthedRequest, r
       return res.status(409).json(fail("PRESCRIPTION_REQUIRED", "Prescription medicines in your cart require a valid prescription. Confirm you have one at checkout."));
     }
 
-    const pricing = await getPricingSettings();
+    const pricingContext = await getPricingSnapshotForVendor(String(lines[0].product.vendorId));
+    const pricing = pricingContext.pricing;
     const rawTip = Math.max(0, Math.round(Number(body.tip ?? 0)) || 0);
     const subtotal = Math.round(lines.reduce((sum, line) => sum + line.product.price * line.quantity, 0));
     let deliveryFee = pricing.deliveryFee;
@@ -672,6 +679,8 @@ customerRouter.post("/service-orders", requireAuth, async (req: AuthedRequest, r
     let order;
     try {
       order = await ServiceOrder.create({
+        configVersion: pricingContext.configVersion,
+        pricingSnapshot: { ...pricingContext, capturedAt: new Date() },
         reference, service, vendorId: lines[0].product.vendorId, vendorName: lines[0].product.vendorName, customerId: req.user!._id, customerName: req.user!.name,
         status: "READY_FOR_PICKUP", total,
         details: {

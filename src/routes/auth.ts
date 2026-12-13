@@ -14,6 +14,7 @@ import {
   issueOtp,
   revokeAllSessions,
   revokeSession,
+  rotateSession,
   sessionTokenFromRequest,
   setSessionCookie,
   verifyPassword,
@@ -82,6 +83,9 @@ const publicUser = (u: any) => ({
   // Only meaningful for Vendor App / Delivery Partner App logins; harmless
   // (and ignored) for a Customer App session.
   vendorId: u.vendorId ? String(u.vendorId) : null,
+  tenantId: u.tenantId ?? null,
+  branchId: u.branchId ? String(u.branchId) : null,
+  assignedBranchIds: (u.assignedBranchIds ?? []).map((id: unknown) => String(id)),
   vendorPermissions: u.vendorPermissions ?? [],
   staffTitle: u.staffTitle ?? null,
   partnerApprovalStatus: u.partnerApprovalStatus ?? null,
@@ -845,4 +849,18 @@ authRouter.post("/logout", async (req, res) => {
   if (token) await revokeSession(token);
   clearSessionCookie(res);
   res.json(ok(null, "Signed out"));
+});
+
+authRouter.post("/refresh", requireAuth, async (req: AuthedRequest, res) => {
+  const currentToken = sessionTokenFromRequest(req);
+  if (!currentToken) return res.status(401).json(fail("SESSION_REQUIRED", "A current session is required to refresh."));
+  try {
+    const token = await rotateSession(currentToken, req.user!._id, { ip: req.ip, userAgent: req.header("user-agent") });
+    if (!token) {
+      clearSessionCookie(res);
+      return res.status(401).json(fail("SESSION_REVOKED", "This session has already expired or been refreshed."));
+    }
+    setSessionCookie(res, token);
+    res.json(ok({ token, user: publicUser(req.user) }, "Session refreshed"));
+  } catch (e) { res.status(500).json(fail("SESSION_REFRESH_FAILED", e instanceof Error ? e.message : "Could not refresh session")); }
 });
