@@ -4,8 +4,23 @@ import { ok, fail, escapeRegex } from "../lib/http.js";
 import { getPricingSettings } from "../lib/pricingSettings.js";
 import { bannerDealLabel, isBannerOfferOpen, loadBannerOfferItems, remainingClaims } from "../lib/bannerOffers.js";
 import { estimateDeliveryWindow, haversineKm, isValidCoordinate, ORDER_PREPARATION_MINUTES, parseCoordinate } from "../lib/geo.js";
+import { getRestaurantRatingSummaries } from "../lib/ratings.js";
 
 export const catalogRouter = Router();
+
+async function withLiveRestaurantRatings(rows: any[]) {
+  const summaries = await getRestaurantRatingSummaries(rows.map((row) => row._id));
+  return rows.map((row) => {
+    const summary = summaries.get(String(row._id));
+    return {
+      ...row,
+      rating: summary?.rating ?? 0,
+      ratingCount: summary?.ratingCount ?? 0,
+      foodRating: summary?.foodRating ?? 0,
+      foodRatingCount: summary?.foodRatingCount ?? 0,
+    };
+  });
+}
 
 // Shapes below match the DTOs the mobile app already consumes, so switching
 // the backend from D1 to MongoDB needs no client changes.
@@ -98,15 +113,16 @@ catalogRouter.get("/restaurants", async (req, res) => {
     const filter: Record<string, unknown> = {};
 
     if (q) filter.$or = [{ name: { $regex: escapeRegex(q), $options: "i" } }, { cuisines: { $regex: escapeRegex(q), $options: "i" } }];
-    if (req.query.minRating) filter.rating = { $gte: Number(req.query.minRating) };
     if (req.query.vegOnly === "true") filter.vegOnly = true;
     if (req.query.cuisine) filter.cuisines = { $regex: escapeRegex(String(req.query.cuisine)), $options: "i" };
     if (req.query.withOffers === "true") filter["offers.0"] = { $exists: true };
 
-    const rows = await Restaurant.find(filter).sort({ isOpen: -1, rating: -1 }).lean();
+    const rows = await withLiveRestaurantRatings(await Restaurant.find(filter).sort({ isOpen: -1 }).lean());
     let restaurants = rows
       .map((row: any) => toRestaurantDTO(row, customerLocation))
+      .filter((row: any) => !req.query.minRating || row.rating >= Number(req.query.minRating))
       .filter((row: any) => !req.query.maxDeliveryMinutes || row.deliveryTimeMax <= Number(req.query.maxDeliveryMinutes));
+    if (!customerLocation) restaurants = restaurants.sort((a: any, b: any) => b.rating - a.rating);
     if (customerLocation) restaurants = restaurants.sort((a: any, b: any) => (a.distanceKm ?? Number.POSITIVE_INFINITY) - (b.distanceKm ?? Number.POSITIVE_INFINITY));
     res.json(ok({ restaurants }));
   } catch (e) {
@@ -118,8 +134,9 @@ catalogRouter.get("/restaurants", async (req, res) => {
 catalogRouter.get("/restaurants/:id", async (req, res) => {
   try {
     const customerLocation = customerLocationFromQuery(req.query as Record<string, unknown>);
-    const restaurant = await Restaurant.findById(req.params.id).lean().catch(() => null);
-    if (!restaurant) return res.status(404).json(fail("RESTAURANT_NOT_FOUND", "Restaurant not found"));
+    const foundRestaurant = await Restaurant.findById(req.params.id).lean().catch(() => null);
+    if (!foundRestaurant) return res.status(404).json(fail("RESTAURANT_NOT_FOUND", "Restaurant not found"));
+    const [restaurant] = await withLiveRestaurantRatings([foundRestaurant]);
 
     const items = await FoodItem.find({ restaurantId: restaurant._id }).sort({ bestseller: -1, name: 1 }).lean();
     const categories = (restaurant.categories ?? [])
@@ -144,7 +161,6 @@ catalogRouter.get("/search", async (req, res) => {
     // hanging until the mobile client aborts with a TIMEOUT redbox.
     const [restaurants, items] = await Promise.all([
       Restaurant.find({ $or: [{ name: { $regex: escapeRegex(q), $options: "i" } }, { cuisines: { $regex: escapeRegex(q), $options: "i" } }] })
-        .sort({ rating: -1 })
         .limit(24)
         .maxTimeMS(8000)
         .lean(),
@@ -158,9 +174,10 @@ catalogRouter.get("/search", async (req, res) => {
       owners.forEach((o: any) => names.set(String(o._id), o.name));
     }
 
+    const liveRestaurants = await withLiveRestaurantRatings(restaurants as any[]);
     res.json(
       ok({
-        restaurants: restaurants
+        restaurants: liveRestaurants
           .map((row: any) => toRestaurantDTO(row, customerLocation))
           .sort((a: any, b: any) => customerLocation
             ? (a.distanceKm ?? Number.POSITIVE_INFINITY) - (b.distanceKm ?? Number.POSITIVE_INFINITY)
@@ -195,10 +212,11 @@ catalogRouter.get("/dishes", async (req, res) => {
     const regex = new RegExp(terms.map(escapeRegex).join("|"), "i");
 
     const [restaurants, items] = await Promise.all([
-      Restaurant.find({ $or: [{ name: regex }, { cuisines: regex }] }).sort({ rating: -1 }).lean(),
+      Restaurant.find({ $or: [{ name: regex }, { cuisines: regex }] }).lean(),
       FoodItem.find({ $or: [{ name: regex }, { description: regex }], available: true }).sort({ bestseller: -1, rating: -1 }).limit(80).lean(),
     ]);
 
+    const liveRestaurants = await withLiveRestaurantRatings(restaurants as any[]);
     const names = new Map<string, string>();
     const restaurantIds = [...new Set([...restaurants.map((r: any) => String(r._id)), ...items.map((i: any) => String(i.restaurantId))])];
     if (restaurantIds.length) {
@@ -206,7 +224,7 @@ catalogRouter.get("/dishes", async (req, res) => {
       owners.forEach((o: any) => names.set(String(o._id), o.name));
     }
 
-    const matchingRestaurantIds = new Set(restaurants.map((r: any) => String(r._id)));
+    const matchingRestaurantIds = new Set(liveRestaurants.map((r: any) => String(r._id)));
     const dishes = items
       .filter((i: any) => matchingRestaurantIds.has(String(i.restaurantId)) || regex.test(i.name))
       .slice(0, 48)

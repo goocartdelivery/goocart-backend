@@ -7,6 +7,7 @@ import { notifyUser } from "./push.js";
 import { getAutomationSettings, type AutomationSettings } from "./automationSettings.js";
 import { runWithTenantScope } from "./tenantContext.js";
 import { getCurrentBusinessConfig } from "./pricingSettings.js";
+import { getPartnerRatingSummaries } from "./ratings.js";
 
 // Configurable via env so ops can tune without a redeploy of business logic.
 export const OFFER_TIMEOUT_SECONDS = Number(process.env.DELIVERY_OFFER_TIMEOUT_SECONDS) || 30;
@@ -101,10 +102,12 @@ async function eligiblePartnersNear(latitude: number, longitude: number, radiusK
     },
   ]);
 
+  const ratingSummaries = await getPartnerRatingSummaries(raw.map((partner: any) => partner._id));
   return raw
     .map((partner: any) => {
       const distanceKm = Math.round((partner.distanceMeters / 1000) * 100) / 100;
-      return scorePartner({ ...partner, currentLatitude: partner.currentLatitude, currentLongitude: partner.currentLongitude }, latitude, longitude, radiusKm, distanceKm, automation);
+      const rating = ratingSummaries.get(String(partner._id))?.rating ?? 0;
+      return scorePartner({ ...partner, partnerRating: rating, currentLatitude: partner.currentLatitude, currentLongitude: partner.currentLongitude }, latitude, longitude, radiusKm, distanceKm, automation);
     })
     .sort((a, b) => b.score - a.score);
 }
@@ -115,7 +118,7 @@ function scorePartner(partner: any, latitude: number, longitude: number, radiusK
   const idleMinutes = partner.partnerLastAssignedAt ? Math.max(0, (now - new Date(partner.partnerLastAssignedAt).getTime()) / 60_000) : 60;
   const acceptanceRate = clamp01(Number(partner.partnerAcceptanceRate ?? 1));
   const rejectionRate = clamp01(Number(partner.partnerRecentRejectionRate ?? 0));
-  const rating = Math.max(0, Math.min(5, Number(partner.partnerRating ?? 5))) / 5;
+  const rating = Math.max(0, Math.min(5, Number(partner.partnerRating ?? 0))) / 5;
 
   const distanceScore = Math.max(0, 1 - distanceKm / Math.max(radiusKm, 1));
   const arrivalScore = Math.max(0, 1 - Math.abs(etaToStoreMinutes - settings.dispatch.targetArrivalBufferMinutes) / 30);

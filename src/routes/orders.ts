@@ -11,6 +11,7 @@ import { notifyUser, notifyUsers } from "../lib/push.js";
 import { getAutomationSettings } from "../lib/automationSettings.js";
 import { applyBannerDeal, isBannerOfferOpen, loadBannerForCheckout, recordBannerClaim } from "../lib/bannerOffers.js";
 import { estimateDeliveryWindow, haversineKm, isValidCoordinate, ORDER_PREPARATION_MINUTES, parseCoordinate } from "../lib/geo.js";
+import { getPartnerRatingSummary } from "../lib/ratings.js";
 
 export const ordersRouter = Router();
 const canTenantAdmin = (user: { role: string }) => user.role === "FRANCHISE_ADMIN" || user.role === "BRANCH_ADMIN";
@@ -406,13 +407,14 @@ ordersRouter.get("/:id", requireAuth, async (req: AuthedRequest, res) => {
     if (dto.deliveryPartner && order.partnerId) {
       const partner: any = await User.findById(order.partnerId, { photoUrl: 1, vehicleType: 1, vehicleNumber: 1, partnerRating: 1, partnerRatingCount: 1 }).lean().catch(() => null);
       if (partner) {
+        const rating = await getPartnerRatingSummary(order.partnerId);
         dto.deliveryPartner = {
           ...dto.deliveryPartner,
           photoUrl: partner.photoUrl ?? null,
           vehicleType: partner.vehicleType ?? null,
           vehicleNumber: partner.vehicleNumber ?? null,
-          partnerRating: partner.partnerRating ?? null,
-          partnerRatingCount: partner.partnerRatingCount ?? 0,
+          partnerRating: rating.rating,
+          partnerRatingCount: rating.ratingCount,
         };
       }
     }

@@ -9,6 +9,7 @@ import { getOSRMDirections } from "../lib/osrm.js";
 import { getCurrentBusinessConfig, getPricingSnapshot, getPricingSnapshotForVendor, getServicePricing, isServiceEnabled } from "../lib/pricingSettings.js";
 import { reserveLines, consumeReservations, releaseReservations } from "../lib/inventory.js";
 import { applyBannerDeal, loadBannerForCheckout, recordBannerClaim } from "../lib/bannerOffers.js";
+import { getPartnerRatingSummaries } from "../lib/ratings.js";
 
 export const customerRouter = Router();
 
@@ -321,6 +322,7 @@ const serviceOrderDTO = (o: any, partnerMap?: Map<string, any>) => {
           vehicleType: partnerExtra?.vehicleType ?? null,
           vehicleNumber: partnerExtra?.vehicleNumber ?? null,
           partnerRating: partnerExtra?.partnerRating ?? null,
+          partnerRatingCount: partnerExtra?.partnerRatingCount ?? 0,
           latitude: trackingActive && isValidCoordinate(partnerExtra?.currentLatitude, partnerExtra?.currentLongitude) ? partnerExtra.currentLatitude : null,
           longitude: trackingActive && isValidCoordinate(partnerExtra?.currentLatitude, partnerExtra?.currentLongitude) ? partnerExtra.currentLongitude : null,
           locationUpdatedAt: trackingActive ? partnerExtra?.locationUpdatedAt ?? null : null,
@@ -513,7 +515,11 @@ customerRouter.get("/service-orders", requireAuth, async (req: AuthedRequest, re
     const partners = partnerIds.length
       ? await User.find({ _id: { $in: partnerIds } }, { photoUrl: 1, vehicleType: 1, vehicleNumber: 1, partnerRating: 1, partnerRatingCount: 1, currentLatitude: 1, currentLongitude: 1, locationUpdatedAt: 1 }).lean()
       : [];
-    const partnerMap = new Map(partners.map((p: any) => [String(p._id), p]));
+    const ratingSummaries = await getPartnerRatingSummaries(partners.map((p: any) => p._id));
+    const partnerMap = new Map(partners.map((p: any) => {
+      const rating = ratingSummaries.get(String(p._id)) ?? { rating: 0, ratingCount: 0 };
+      return [String(p._id), { ...p, partnerRating: rating.rating, partnerRatingCount: rating.ratingCount }];
+    }));
     res.json(ok({ orders: orders.map((o) => serviceOrderDTO(o, partnerMap)) }));
   } catch (e) {
     res.status(500).json(fail("SERVICE_ORDERS_UNAVAILABLE", e instanceof Error ? e.message : "Unable to load your activity"));

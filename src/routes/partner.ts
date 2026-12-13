@@ -6,12 +6,13 @@ import { estimateTravelMinutes, haversineKm, isValidCoordinate, ORDER_PREPARATIO
 import { emitOrderUpdate } from "../lib/realtime.js";
 import { unassignPartner } from "../lib/delivery.js";
 import { ACTIVE_DELIVERY_STATUSES } from "../lib/orderState.js";
+import { getPartnerRatingSummary } from "../lib/ratings.js";
 
 export const partnerRouter = Router();
 partnerRouter.use(requireRole(canPartner, "Delivery partner access required"));
 const PARTNER_LOCATION_MAX_AGE_MS = 90_000;
 
-const publicProfile = (u: any) => ({
+const publicProfile = (u: any, rating: { rating: number; ratingCount: number }) => ({
   id: String(u._id),
   name: u.name,
   email: u.email,
@@ -25,8 +26,8 @@ const publicProfile = (u: any) => ({
   partnerApprovalStatus: u.partnerApprovalStatus,
   partnerOnline: u.partnerOnline,
   partnerBusy: u.partnerBusy,
-  partnerRating: u.partnerRating,
-  partnerRatingCount: u.partnerRatingCount ?? 0,
+  partnerRating: rating.rating,
+  partnerRatingCount: rating.ratingCount,
   partnerCompletedDeliveries: u.partnerCompletedDeliveries,
 });
 
@@ -38,7 +39,12 @@ partnerRouter.get("/status", async (req: AuthedRequest, res) => {
 });
 
 partnerRouter.get("/profile", async (req: AuthedRequest, res) => {
-  res.json(ok({ partner: publicProfile(req.user!) }));
+  try {
+    const rating = await getPartnerRatingSummary(req.user!._id);
+    res.json(ok({ partner: publicProfile(req.user!, rating) }));
+  } catch (e) {
+    res.status(500).json(fail("PROFILE_UNAVAILABLE", e instanceof Error ? e.message : "Could not load partner profile"));
+  }
 });
 
 partnerRouter.post("/online", async (req: AuthedRequest, res) => {

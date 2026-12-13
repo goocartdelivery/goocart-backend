@@ -18,6 +18,7 @@ import { calculateBill } from "../lib/pricing.js";
 import { getPricingSettings, updatePricingSettings } from "../lib/pricingSettings.js";
 import { getRecSettings, updateRecSettings } from "../lib/recommendations.js";
 import { getAutomationSettings, updateAutomationSettings } from "../lib/automationSettings.js";
+import { getPartnerRatingSummaries, getRestaurantRatingSummaries } from "../lib/ratings.js";
 import { createFoodItem, updateFoodItem, MenuItemError } from "../lib/menuItems.js";
 import { EMAIL_RE, PHONE_RE, escapeRegex, normalizePhoneNumber } from "../lib/http.js";
 import { sendWelcomeEmail } from "../lib/email.js";
@@ -222,6 +223,7 @@ adminRouter.get("/restaurants", async (req, res) => {
   try {
     const customerLocation = customerLocationFromQuery(req.query as Record<string, unknown>);
     const [restaurants, currentPricing] = await Promise.all([Restaurant.find().sort({ name: 1 }).lean(), getPricingSettings()]);
+    const ratingSummaries = await getRestaurantRatingSummaries(restaurants.map((r: any) => r._id));
     const ownerIds = restaurants.map((r: any) => r.ownerUserId).filter(Boolean);
     const owners = ownerIds.length ? await User.find({ _id: { $in: ownerIds } }, { name: 1, email: 1, phone: 1, username: 1 }).lean() : [];
     const ownerById = new Map(owners.map((o: any) => [String(o._id), o]));
@@ -241,9 +243,10 @@ adminRouter.get("/restaurants", async (req, res) => {
         restaurants: restaurants.map((r: any) => {
           const owner = r.ownerUserId ? ownerById.get(String(r.ownerUserId)) : null;
           const stat = statsById.get(String(r._id));
+          const rating = ratingSummaries.get(String(r._id)) ?? { rating: 0, ratingCount: 0, foodRating: 0, foodRatingCount: 0 };
           const commissionPercent = r.commissionPercent ?? currentPricing.vendorCommissionPercent;
           return {
-            ...toRestaurantDTO(r, customerLocation),
+            ...toRestaurantDTO({ ...r, ...rating }, customerLocation),
             address: r.address ?? "",
             businessType: r.businessType ?? null,
             commissionPercent: r.commissionPercent ?? null,
@@ -723,13 +726,14 @@ adminRouter.get("/partners", async (req, res) => {
     if (q) filter.$or = [{ name: { $regex: escapeRegex(q), $options: "i" } }, { email: { $regex: escapeRegex(q), $options: "i" } }, { phone: { $regex: escapeRegex(q), $options: "i" } }];
 
     const partners = await User.find(filter).sort({ createdAt: -1 }).limit(500).lean();
-    res.json(ok({ partners: partners.map(partnerDTO) }));
+    const ratingSummaries = await getPartnerRatingSummaries(partners.map((p: any) => p._id));
+    res.json(ok({ partners: partners.map((partner: any) => partnerDTO(partner, ratingSummaries.get(String(partner._id)))) }));
   } catch (e) {
     res.status(500).json(fail("PARTNERS_UNAVAILABLE", e instanceof Error ? e.message : "Unable to load delivery partners"));
   }
 });
 
-function partnerDTO(u: any) {
+function partnerDTO(u: any, rating?: { rating: number; ratingCount: number }) {
   return {
     id: String(u._id),
     name: u.name,
@@ -747,13 +751,19 @@ function partnerDTO(u: any) {
     partnerApprovalStatus: u.partnerApprovalStatus,
     partnerOnline: u.partnerOnline,
     partnerBusy: u.partnerBusy,
-    partnerRating: u.partnerRating ?? 5,
+    partnerRating: rating?.rating ?? 0,
+    partnerRatingCount: rating?.ratingCount ?? 0,
     partnerCompletedDeliveries: u.partnerCompletedDeliveries ?? 0,
     currentLatitude: u.currentLatitude,
     currentLongitude: u.currentLongitude,
     locationUpdatedAt: u.locationUpdatedAt,
     createdAt: u.createdAt,
   };
+}
+
+async function partnerDTOWithLiveRating(u: any) {
+  const rating = await getPartnerRatingSummaries([u._id]);
+  return partnerDTO(u, rating.get(String(u._id)));
 }
 
 const AADHAAR_RE = /^[0-9]{12}$/;
@@ -820,7 +830,7 @@ adminRouter.post("/partners", async (req: AuthedRequest, res) => {
         `Temporary password: <strong>${initialPassword}</strong><br/><br/>` +
         `Sign in from the Goocart Partner app and change your password after your first login. You can go online for deliveries once an admin approves your account.`,
     );
-    res.json(ok({ partner: partnerDTO(partner.toObject()) }, "Delivery partner created — pending approval"));
+    res.json(ok({ partner: await partnerDTOWithLiveRating(partner.toObject()) }, "Delivery partner created — pending approval"));
   } catch (e) {
     const duplicate = e as { code?: number; keyPattern?: Record<string, number>; keyValue?: Record<string, unknown> };
     if (duplicate?.code === 11000) {
@@ -871,7 +881,7 @@ adminRouter.patch("/partners/:id", async (req: AuthedRequest, res) => {
     }
     await partner.save();
     await audit(req, "partner.edit", "user", req.params.id, before, partner.toObject());
-    res.json(ok({ partner: partnerDTO(partner.toObject()) }, "Delivery partner updated"));
+    res.json(ok({ partner: await partnerDTOWithLiveRating(partner.toObject()) }, "Delivery partner updated"));
   } catch (e) {
     res.status(500).json(fail("PARTNER_UPDATE_FAILED", e instanceof Error ? e.message : "Could not update delivery partner"));
   }
@@ -890,7 +900,7 @@ adminRouter.patch("/partners/:id/approval", async (req: AuthedRequest, res) => {
 
     await audit(req, "partner.approval", "user", req.params.id, {}, { approvalStatus });
     void notifyUser(partner._id, "Application update", approvalStatus === "APPROVED" ? "You're approved — go online to start receiving deliveries." : "Your delivery partner application was not approved.", { type: "PARTNER_APPROVAL", approvalStatus });
-    res.json(ok({ partner: partnerDTO(partner.toObject()) }, "Approval status updated"));
+    res.json(ok({ partner: await partnerDTOWithLiveRating(partner.toObject()) }, "Approval status updated"));
   } catch (e) {
     res.status(500).json(fail("PARTNER_APPROVAL_FAILED", e instanceof Error ? e.message : "Could not update approval status"));
   }
@@ -913,7 +923,7 @@ adminRouter.patch("/partners/:id/status", async (req: AuthedRequest, res) => {
     }
 
     await audit(req, "partner.status", "user", req.params.id, {}, { status });
-    res.json(ok({ partner: partnerDTO(partner.toObject()) }, "Delivery partner status updated"));
+    res.json(ok({ partner: await partnerDTOWithLiveRating(partner.toObject()) }, "Delivery partner status updated"));
   } catch (e) {
     res.status(500).json(fail("PARTNER_STATUS_FAILED", e instanceof Error ? e.message : "Could not update delivery partner status"));
   }
