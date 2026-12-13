@@ -468,6 +468,7 @@ ordersRouter.post("/:id/transition", requireAuth, async (req: AuthedRequest, res
           OFFER_EXPIRED: [409, "This delivery offer has expired."],
           ORDER_ALREADY_ASSIGNED: [409, "This delivery has already been accepted by another delivery partner."],
           PARTNER_NOT_ELIGIBLE: [409, "Go online before accepting a delivery."],
+          PARTNER_LOCATION_STALE: [409, "Refresh your GPS location before accepting a delivery."],
           PARTNER_HAS_ACTIVE_TASK: [409, "Complete your current task before accepting another."],
         };
         const [status, message] = messages[result.code] ?? [500, "Could not accept this delivery."];
@@ -707,6 +708,9 @@ export function toOrderDTO(o: any, viewer: any) {
   // in; an assigned partner reading it from their own order view would make
   // the check meaningless.
   const seesPickupOtp = canAdmin(viewer) || String(viewer.vendorId ?? "") === String(o.restaurantId);
+  const requiredCodeStep = canPartner(viewer)
+    ? o.status === "ARRIVED_AT_VENDOR" ? "PICKUP" : o.status === "ARRIVED" ? "DELIVERY" : null
+    : null;
 
   return {
     id: String(o._id),
@@ -720,6 +724,7 @@ export function toOrderDTO(o: any, viewer: any) {
     restaurantLatitude: o.restaurantLatitude,
     restaurantLongitude: o.restaurantLongitude,
     status: o.status,
+    requiredCodeStep,
     manualAcceptanceRequired: o.manualAcceptanceRequired ?? true,
     manualAcceptanceDeadlineAt: o.manualAcceptanceDeadlineAt ?? null,
     autoAccepted: Boolean(o.autoAccepted),

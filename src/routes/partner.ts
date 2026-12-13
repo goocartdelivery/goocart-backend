@@ -9,6 +9,7 @@ import { ACTIVE_DELIVERY_STATUSES } from "../lib/orderState.js";
 
 export const partnerRouter = Router();
 partnerRouter.use(requireRole(canPartner, "Delivery partner access required"));
+const PARTNER_LOCATION_MAX_AGE_MS = 90_000;
 
 const publicProfile = (u: any) => ({
   id: String(u._id),
@@ -30,7 +31,10 @@ const publicProfile = (u: any) => ({
 });
 
 partnerRouter.get("/status", async (req: AuthedRequest, res) => {
-  res.json(ok({ online: Boolean(req.user!.partnerOnline), busy: Boolean(req.user!.partnerBusy), approvalStatus: req.user!.partnerApprovalStatus }));
+  const locationUpdatedAt = req.user!.locationUpdatedAt ? new Date(req.user!.locationUpdatedAt) : null;
+  const locationAge = locationUpdatedAt ? Date.now() - locationUpdatedAt.getTime() : Infinity;
+  const gpsReady = isValidCoordinate(req.user!.currentLatitude, req.user!.currentLongitude) && Number.isFinite(locationAge) && locationAge >= -10_000 && locationAge <= PARTNER_LOCATION_MAX_AGE_MS;
+  res.json(ok({ online: Boolean(req.user!.partnerOnline), busy: Boolean(req.user!.partnerBusy), approvalStatus: req.user!.partnerApprovalStatus, locationUpdatedAt, gpsReady }));
 });
 
 partnerRouter.get("/profile", async (req: AuthedRequest, res) => {
@@ -39,17 +43,30 @@ partnerRouter.get("/profile", async (req: AuthedRequest, res) => {
 
 partnerRouter.post("/online", async (req: AuthedRequest, res) => {
   try {
-    const value = Boolean(req.body?.value);
+    if (req.body?.value !== true && req.body?.value !== false) return res.status(400).json(fail("INVALID_STATUS", "value must be true or false."));
+    const value = req.body.value as boolean;
     const user = req.user!;
 
     if (value && user.partnerApprovalStatus !== "APPROVED") {
       return res.status(403).json(fail("NOT_APPROVED", "Your account is pending admin approval and cannot go online yet."));
     }
 
+    let locationUpdatedAt: Date | null = null;
+    if (value) {
+      if (user.status !== "ACTIVE") return res.status(403).json(fail("PARTNER_INACTIVE", "Your partner account is not active."));
+      const latest: any = await User.findById(user._id, { currentLatitude: 1, currentLongitude: 1, locationUpdatedAt: 1 }).lean();
+      const updatedAt = latest?.locationUpdatedAt ? new Date(latest.locationUpdatedAt) : null;
+      const age = updatedAt ? Date.now() - updatedAt.getTime() : Infinity;
+      if (!latest || !isValidCoordinate(latest.currentLatitude, latest.currentLongitude) || !updatedAt || !Number.isFinite(age) || age < -10_000 || age > PARTNER_LOCATION_MAX_AGE_MS) {
+        return res.status(409).json(fail("FRESH_LOCATION_REQUIRED", "Capture a fresh GPS location before going online."));
+      }
+      locationUpdatedAt = updatedAt;
+    }
+
     // Going offline mid-delivery does not abandon the customer — the active
     // job stays assigned; only the eligibility to receive NEW offers changes.
     await User.updateOne({ _id: user._id }, { $set: { partnerOnline: value, ...(value ? { partnerLastOnlineAt: new Date() } : {}) } });
-    res.json(ok({ online: value }, value ? "You are online" : "You are offline"));
+    res.json(ok({ online: value, locationUpdatedAt }, value ? "You are online" : "You are offline"));
   } catch (e) {
     res.status(500).json(fail("STATUS_UPDATE_FAILED", e instanceof Error ? e.message : "Could not update status"));
   }
@@ -61,11 +78,18 @@ partnerRouter.post("/online", async (req: AuthedRequest, res) => {
 // interpolates movement.
 partnerRouter.post("/location", async (req: AuthedRequest, res) => {
   try {
-    const { latitude, longitude, accuracy, heading, speed } = req.body ?? {};
+    const { latitude, longitude, accuracy, heading, speed, capturedAt } = req.body ?? {};
     if (!isValidCoordinate(latitude, longitude)) return res.status(400).json(fail("INVALID_LOCATION", "A valid latitude and longitude are required."));
+    // Older app builds do not send capturedAt. Treat receipt as the fix time
+    // for compatibility; updated clients should send the device fix timestamp.
+    const capturedAtMs = capturedAt === undefined || capturedAt === null ? Date.now() : Number(capturedAt);
+    const fixAgeMs = Date.now() - capturedAtMs;
+    if (!Number.isFinite(capturedAtMs) || fixAgeMs < -10_000 || fixAgeMs > 60_000) return res.status(400).json(fail("STALE_LOCATION", "Send a fresh GPS fix and try again."));
+    if (accuracy != null && (!Number.isFinite(Number(accuracy)) || Number(accuracy) < 0 || Number(accuracy) > 250)) return res.status(400).json(fail("INACCURATE_LOCATION", "GPS accuracy is too low. Move to an open area and try again."));
 
     const now = new Date();
-     await User.updateOne({ _id: req.user!._id }, { $set: { currentLatitude: latitude, currentLongitude: longitude, locationUpdatedAt: now, location: { type: "Point", coordinates: [longitude, latitude] } } });
+    const fixTime = new Date(capturedAtMs);
+    await User.updateOne({ _id: req.user!._id }, { $set: { currentLatitude: latitude, currentLongitude: longitude, locationUpdatedAt: fixTime, location: { type: "Point", coordinates: [longitude, latitude] } } });
 
     const activeOrder: any = await Order.findOne(
       { partnerId: req.user!._id, status: { $in: ACTIVE_DELIVERY_STATUSES } },
@@ -109,11 +133,11 @@ partnerRouter.post("/location", async (req: AuthedRequest, res) => {
         accuracy: accuracy ?? null,
         heading: heading ?? null,
         speed: speed ?? null,
-        timestamp: now,
+        timestamp: fixTime,
       });
     }
 
-    res.json(ok({ tracked: Boolean(activeOrder) }));
+    res.json(ok({ tracked: Boolean(activeOrder), locationUpdatedAt: fixTime }));
   } catch (e) {
     res.status(500).json(fail("LOCATION_UPDATE_FAILED", e instanceof Error ? e.message : "Could not update location"));
   }
@@ -156,11 +180,23 @@ partnerRouter.get("/earnings", async (req: AuthedRequest, res) => {
   }
 });
 
-const serviceJobDTO = (o: any, pickupDistanceKm: number | null = null) => ({
-  id: String(o._id), reference: o.reference, service: o.service, vendorName: o.vendorName, customerName: o.customerName,
-  status: o.status, total: o.total, details: o.details ?? {}, partnerId: o.partnerId ? String(o.partnerId) : null, partnerName: o.partnerName ?? null,
-  pickupDistanceKm, createdAt: o.createdAt, updatedAt: o.updatedAt,
-});
+const serviceJobDTO = (o: any, pickupDistanceKm: number | null = null) => {
+  // Verification secrets are shown to the customer and checked by this API;
+  // never send them to the partner who must request the codes.
+  const details = { ...(o.details ?? {}) };
+  delete details.pickupVerificationCode;
+  delete details.verificationCode;
+  const requiredCodeStep = o.service === "Parcel"
+    ? o.status === "PARTNER_ASSIGNED" ? "PICKUP" : o.status === "IN_TRANSIT" ? "DELIVERY" : null
+    : o.service === "Bike Taxi"
+      ? o.status === "ARRIVING" ? "START_RIDE" : o.status === "IN_PROGRESS" ? "END_RIDE" : null
+      : null;
+  return {
+    id: String(o._id), reference: o.reference, service: o.service, vendorName: o.vendorName, customerName: o.customerName,
+    status: o.status, total: o.total, details, partnerId: o.partnerId ? String(o.partnerId) : null, partnerName: o.partnerName ?? null,
+    requiredCodeStep, pickupDistanceKm, createdAt: o.createdAt, updatedAt: o.updatedAt,
+  };
+};
 
 partnerRouter.get("/service-jobs", async (req: AuthedRequest, res) => {
   try {
@@ -197,8 +233,12 @@ partnerRouter.get("/service-jobs", async (req: AuthedRequest, res) => {
 partnerRouter.post("/service-jobs/:id/claim", async (req: AuthedRequest, res) => {
   try {
     const partner = await User.findById(req.user!._id).lean();
+    const locationAge = partner?.locationUpdatedAt ? Date.now() - new Date(partner.locationUpdatedAt).getTime() : Infinity;
     if (!partner || partner.status !== "ACTIVE" || partner.partnerApprovalStatus !== "APPROVED" || !partner.partnerOnline || partner.partnerBusy) {
       return res.status(409).json(fail("PARTNER_NOT_ELIGIBLE", "You must be approved, online and free to accept this job."));
+    }
+    if (!isValidCoordinate(partner.currentLatitude, partner.currentLongitude) || !Number.isFinite(locationAge) || locationAge < -10_000 || locationAge > PARTNER_LOCATION_MAX_AGE_MS) {
+      return res.status(409).json(fail("FRESH_LOCATION_REQUIRED", "Refresh your GPS location before accepting this job."));
     }
     const job = await ServiceOrder.findOneAndUpdate(
       { _id: req.params.id, partnerId: null, status: "READY_FOR_PICKUP" },
@@ -222,7 +262,11 @@ partnerRouter.post("/service-jobs/:id/status", async (req: AuthedRequest, res) =
     const deliveryFlow: Record<string, string[]> = { PARTNER_ASSIGNED: ["PICKED_UP"], PICKED_UP: ["IN_TRANSIT"], IN_TRANSIT: ["DELIVERED"] };
     const flow = job.service === "Bike Taxi" ? rideFlow : deliveryFlow;
     if (!(flow[job.status] ?? []).includes(to)) return res.status(409).json(fail("INVALID_TRANSITION", `Cannot move ${job.status} to ${to}.`));
-    if (["COMPLETED", "DELIVERED"].includes(to) && String(req.body?.code ?? "") !== String(job.details?.verificationCode ?? "")) {
+    const pickupCodeRequired = (job.service === "Parcel" && job.status === "PARTNER_ASSIGNED" && to === "PICKED_UP") ||
+      (job.service === "Bike Taxi" && job.status === "ARRIVING" && to === "IN_PROGRESS");
+    const completionCodeRequired = to === "DELIVERED" || (job.service === "Bike Taxi" && to === "COMPLETED");
+    const expectedCode = pickupCodeRequired ? (job.details?.pickupVerificationCode ?? job.details?.verificationCode) : completionCodeRequired ? job.details?.verificationCode : null;
+    if ((pickupCodeRequired || completionCodeRequired) && String(req.body?.code ?? "").trim() !== String(expectedCode ?? "")) {
       return res.status(401).json(fail("INVALID_CODE", "Ask the customer for the correct verification code."));
     }
     job.status = to;

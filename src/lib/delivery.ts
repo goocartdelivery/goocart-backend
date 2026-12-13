@@ -12,6 +12,7 @@ export const INITIAL_RADIUS_KM = Number(process.env.DELIVERY_INITIAL_RADIUS_KM) 
 export const MAX_RADIUS_KM = Number(process.env.DELIVERY_MAX_RADIUS_KM) || 12;
 export const RADIUS_STEP_KM = Number(process.env.DELIVERY_RADIUS_STEP_KM) || 3;
 export const MAX_OFFER_ATTEMPTS = Number(process.env.DELIVERY_MAX_OFFER_ATTEMPTS) || 3;
+const PARTNER_LOCATION_MAX_AGE_MS = 90_000;
 
 // How long a customer waits for a delivery partner before the order is
 // auto-cancelled once the partner search has begun (spec section 14). The
@@ -76,6 +77,7 @@ async function eligiblePartnersNear(latitude: number, longitude: number, radiusK
         partnerOnline: true,
         partnerBusy: false,
         location: { $exists: true, $ne: null },
+        locationUpdatedAt: { $gte: new Date(Date.now() - PARTNER_LOCATION_MAX_AGE_MS) },
         ...(excludeIds.length > 0 ? { _id: { $nin: excludeIds.map((id) => new mongoose.Types.ObjectId(id)) } } : {}),
       },
     },
@@ -277,6 +279,7 @@ export type ClaimResult =
   | { ok: false; code: "ORDER_ALREADY_ASSIGNED" }
   | { ok: false; code: "ORDER_NOT_READY" }
   | { ok: false; code: "PARTNER_NOT_ELIGIBLE" }
+  | { ok: false; code: "PARTNER_LOCATION_STALE" }
   | { ok: false; code: "PARTNER_HAS_ACTIVE_TASK" };
 
 /**
@@ -286,8 +289,12 @@ export type ClaimResult =
  * the race; there is no read-then-write window for two partners to both
  * "win".
  */
-export async function claimDelivery(orderId: string, partner: { _id: unknown; name: string; status: string; partnerApprovalStatus?: string; partnerOnline?: boolean; partnerBusy?: boolean }): Promise<ClaimResult> {
+export async function claimDelivery(orderId: string, partner: { _id: unknown; name: string; status: string; partnerApprovalStatus?: string; partnerOnline?: boolean; partnerBusy?: boolean; currentLatitude?: number | null; currentLongitude?: number | null; locationUpdatedAt?: Date | string | null }): Promise<ClaimResult> {
   if (!isPartnerEligible(partner as any)) return { ok: false, code: "PARTNER_NOT_ELIGIBLE" };
+  const locationAge = partner.locationUpdatedAt ? Date.now() - new Date(partner.locationUpdatedAt).getTime() : Infinity;
+  if (!isValidCoordinate(partner.currentLatitude, partner.currentLongitude) || !Number.isFinite(locationAge) || locationAge < -10_000 || locationAge > PARTNER_LOCATION_MAX_AGE_MS) {
+    return { ok: false, code: "PARTNER_LOCATION_STALE" };
+  }
 
   const activeTask = await Order.exists({
     partnerId: partner._id,

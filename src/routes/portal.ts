@@ -19,10 +19,12 @@ import { getPricingSettings } from "../lib/pricingSettings.js";
 import { reserveLines, consumeReservations, releaseReservations } from "../lib/inventory.js";
 import { writeAuditLog } from "../lib/audit.js";
 import { claimDelivery } from "../lib/delivery.js";
+import { isValidCoordinate } from "../lib/geo.js";
 
 export const portalRouter = Router();
 
 const COMMERCE = ["Food", "Grocery", "Vegetables", "Mart", "Medicine", "Meat"];
+const PARTNER_LOCATION_MAX_AGE_MS = 90_000;
 const SERVICES = [...COMMERCE, "Bike Taxi", "Parcel"];
 const TERMINAL = ["DELIVERED", "COMPLETED", "CANCELLED_BY_ADMIN", "CANCELLED_BY_CUSTOMER", "VENDOR_REJECTED"];
 
@@ -38,7 +40,10 @@ async function audit(user: any, action: string, entityType: string, entityId: st
  * shape here rather than the UI having to understand two models.
  */
 function foodOrderToLegacy(o: any, viewer: any) {
-  const seesOtp = String(viewer._id) === String(o.customerId) || (o.partnerId && String(viewer._id) === String(o.partnerId));
+  const seesOtp = String(viewer._id) === String(o.customerId);
+  const requiredCodeStep = canPartner(viewer)
+    ? o.status === "ARRIVED_AT_VENDOR" ? "PICKUP" : o.status === "ARRIVED" ? "DELIVERY" : null
+    : null;
   const addr: any = o.deliveryAddress ?? {};
   return {
     id: String(o._id),
@@ -51,6 +56,7 @@ function foodOrderToLegacy(o: any, viewer: any) {
     partner: o.partnerName ?? null,
     partner_id: o.partnerId ? String(o.partnerId) : null,
     status: o.status,
+    requiredCodeStep,
     total: o.bill?.total ?? 0,
     details: {
       items: (o.items ?? []).map((i: any) => ({ name: i.variant ? `${i.name} (${i.variant.name})` : i.name, qty: i.quantity })),
@@ -64,9 +70,19 @@ function foodOrderToLegacy(o: any, viewer: any) {
 }
 
 function serviceOrderToLegacy(o: any, viewer: any) {
-  const seesOtp = String(viewer._id) === String(o.customerId) || (o.partnerId && String(viewer._id) === String(o.partnerId));
+  const seesOtp = String(viewer._id) === String(o.customerId);
+  const requiredCodeStep = canPartner(viewer)
+    ? o.service === "Parcel"
+      ? o.status === "PARTNER_ASSIGNED" ? "PICKUP" : o.status === "IN_TRANSIT" ? "DELIVERY" : null
+      : o.service === "Bike Taxi"
+        ? o.status === "ARRIVING" ? "START_RIDE" : o.status === "IN_PROGRESS" ? "END_RIDE" : null
+        : null
+    : null;
   const details = { ...(o.details ?? {}) };
-  if (!seesOtp) delete details.verificationCode;
+  if (!seesOtp) {
+    delete details.verificationCode;
+    delete details.pickupVerificationCode;
+  }
   return {
     id: String(o._id),
     reference: o.reference,
@@ -78,6 +94,7 @@ function serviceOrderToLegacy(o: any, viewer: any) {
     partner: o.partnerName ?? null,
     partner_id: o.partnerId ? String(o.partnerId) : null,
     status: o.status,
+    requiredCodeStep,
     total: o.total,
     details,
     created_at: o.createdAt,
@@ -391,10 +408,22 @@ portalRouter.post("/", requireAuth, async (req: AuthedRequest, res) => {
 
       case "partner.toggle": {
         if (!canPartner(user)) return res.status(403).json(fail("FORBIDDEN", "Partner access required"));
-        await User.updateOne({ _id: user._id }, { $set: { partnerOnline: Boolean(body.value), ...(body.value ? {} : { partnerBusy: false }) } });
-        user.partnerOnline = Boolean(body.value);
-        if (!body.value) user.partnerBusy = false;
-        return res.json(ok(await buildSnapshot(user), body.value ? "You are online" : "You are offline"));
+        const goingOnline = body.value === true || body.value === "true";
+        if (goingOnline) {
+          if (user.status !== "ACTIVE" || user.partnerApprovalStatus !== "APPROVED") {
+            return res.status(403).json(fail("NOT_APPROVED", "An active, approved partner account is required to go online."));
+          }
+          const latest: any = await User.findById(user._id, { currentLatitude: 1, currentLongitude: 1, locationUpdatedAt: 1 }).lean();
+          const updatedAt = latest?.locationUpdatedAt ? new Date(latest.locationUpdatedAt) : null;
+          const age = updatedAt ? Date.now() - updatedAt.getTime() : Infinity;
+          if (!latest || !isValidCoordinate(latest.currentLatitude, latest.currentLongitude) || !updatedAt || !Number.isFinite(age) || age < -10_000 || age > PARTNER_LOCATION_MAX_AGE_MS) {
+            return res.status(409).json(fail("FRESH_LOCATION_REQUIRED", "Capture a fresh GPS location before going online."));
+          }
+        }
+        await User.updateOne({ _id: user._id }, { $set: { partnerOnline: goingOnline, ...(goingOnline ? { partnerLastOnlineAt: new Date() } : { partnerBusy: false }) } });
+        user.partnerOnline = goingOnline;
+        if (!goingOnline) user.partnerBusy = false;
+        return res.json(ok(await buildSnapshot(user), goingOnline ? "You are online" : "You are offline"));
       }
 
       case "vendor.toggle": {
@@ -654,6 +683,10 @@ async function transitionDoc(
     if (expected && code !== String(expected)) {
       return { ok: false, status: 401, code: "INVALID_CODE", message: "That verification PIN is incorrect" };
     }
+  }
+
+  if (group === "partner" && Model === Order && to === "PICKED_UP" && code !== String(doc.pickupOtp ?? "")) {
+    return { ok: false, status: 401, code: "INVALID_CODE", message: "That pickup code is incorrect." };
   }
 
   const update: any = { $set: { status: to } };

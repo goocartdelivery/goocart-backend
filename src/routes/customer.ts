@@ -561,6 +561,7 @@ customerRouter.post("/service-orders", requireAuth, async (req: AuthedRequest, r
         pickupLatitude: trip.pickup.latitude, pickupLongitude: trip.pickup.longitude,
         dropLatitude: trip.drop.latitude, dropLongitude: trip.drop.longitude,
         packageType: service === "Parcel" ? String(body.packageType ?? "Small Package") : undefined,
+        pickupVerificationCode: String(Math.floor(1000 + Math.random() * 9000)),
         verificationCode: String(Math.floor(1000 + Math.random() * 9000)),
       };
       if (firstRidePromoApplied) details.firstRidePromo = { applied: true, discount: regularTotal - total, standardTotal: regularTotal, chargedTotal: total, subsidy: regularTotal - total, maxDistanceKm: promoMaxKm };
