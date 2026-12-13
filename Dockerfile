@@ -8,6 +8,7 @@ RUN npm ci
 
 COPY tsconfig.json ./
 COPY src ./src
+COPY scripts/migrate-phone-scopes.mjs ./scripts/migrate-phone-scopes.mjs
 
 RUN npm run build \
   && npm prune --omit=dev
@@ -26,6 +27,7 @@ USER node
 COPY --from=builder --chown=node:node /app/package.json /app/package-lock.json ./
 COPY --from=builder --chown=node:node /app/node_modules ./node_modules
 COPY --from=builder --chown=node:node /app/dist ./dist
+COPY --from=builder --chown=node:node /app/scripts/migrate-phone-scopes.mjs ./scripts/migrate-phone-scopes.mjs
 
 EXPOSE 3001
 

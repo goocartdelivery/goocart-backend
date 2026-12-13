@@ -14,6 +14,7 @@
     "test": "npm run build && node --test test/*.test.mjs",
     "typecheck": "tsc --noEmit -p tsconfig.json",
     "seed": "tsx src/seed.ts",
+    "migrate:phone-scopes": "node scripts/migrate-phone-scopes.mjs",
     "seed:reset": "tsx src/seed.ts --confirm-wipe"
   },
   "dependencies": {

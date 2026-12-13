@@ -264,6 +264,7 @@ adminRouter.post("/restaurants", async (req: AuthedRequest, res) => {
     if (commissionPercent !== null && (!Number.isFinite(commissionPercent) || commissionPercent < 0 || commissionPercent > 100)) return res.status(400).json(fail("INVALID_COMMISSION", "Commission rate must be between 0 and 100."));
     if (await User.exists({ email: ownerEmail })) return res.status(409).json(fail("EMAIL_TAKEN", "An account with this owner email already exists."));
     if (ownerUsername && (await User.exists({ username: ownerUsername }))) return res.status(409).json(fail("USERNAME_TAKEN", "This username is already in use."));
+    if (ownerPhone && await User.exists({ phone: ownerPhone, phoneScope: "VENDOR" })) return res.status(409).json(fail("PHONE_TAKEN", "This phone number is already registered in the Vendor app."));
 
     const hasLatitude = body.latitude !== undefined && body.latitude !== "";
     const hasLongitude = body.longitude !== undefined && body.longitude !== "";
@@ -564,18 +565,21 @@ adminRouter.post("/restaurants/:id/users", async (req: AuthedRequest, res) => {
 
     const body = req.body ?? {};
     const email = String(body.email ?? "").trim().toLowerCase();
-    const phone = body.phone ? String(body.phone).trim() : undefined;
+    const phoneRaw = body.phone ? String(body.phone).trim() : "";
+    const phoneNormalized = phoneRaw ? normalizePhoneNumber(phoneRaw) : null;
+    const phone = phoneNormalized?.valid ? phoneNormalized.normalized : undefined;
     const name = String(body.name ?? "").trim();
     const role = String(body.role ?? "VENDOR_STAFF");
     const initialPassword = String(body.initialPassword ?? "");
     const permissions = Array.isArray(body.permissions) ? body.permissions.filter((p: unknown) => VENDOR_PERMISSIONS.includes(p as any)) : [];
 
     if (!EMAIL_RE.test(email)) return res.status(400).json(fail("INVALID_EMAIL", "Enter a valid email address."));
-    if (phone && !PHONE_RE.test(phone)) return res.status(400).json(fail("INVALID_PHONE", "Enter a valid phone number."));
+    if (phoneRaw && !phone) return res.status(400).json(fail("INVALID_PHONE", phoneNormalized && !phoneNormalized.valid ? phoneNormalized.error : "Enter a valid phone number."));
     if (name.length < 2) return res.status(400).json(fail("INVALID_NAME", "Enter a full name."));
     if (!VENDOR_ROLES.includes(role)) return res.status(400).json(fail("INVALID_ROLE", "Role must be VENDOR_OWNER, VENDOR_MANAGER or VENDOR_STAFF."));
     if (initialPassword.length < 8) return res.status(400).json(fail("WEAK_PASSWORD", "The initial password must be at least 8 characters."));
     if (await User.exists({ email })) return res.status(409).json(fail("EMAIL_TAKEN", "An account with this email already exists."));
+    if (phone && await User.exists({ phone, phoneScope: "VENDOR" })) return res.status(409).json(fail("PHONE_TAKEN", "This phone number is already registered in the Vendor app."));
 
     const user = await User.create({
       email,
@@ -729,7 +733,7 @@ adminRouter.post("/partners", async (req: AuthedRequest, res) => {
     if (!aadhaarNumber || !AADHAAR_RE.test(aadhaarNumber)) return res.status(400).json(fail("INVALID_AADHAAR", "Enter a valid 12-digit Aadhaar number."));
     if (panNumber && !PAN_RE.test(panNumber)) return res.status(400).json(fail("INVALID_PAN", "Enter a valid PAN (e.g. ABCDE1234F)."));
     if (await User.exists({ email })) return res.status(409).json(fail("EMAIL_TAKEN", "An account with this email already exists."));
-    if (phone && await User.exists({ phone })) return res.status(409).json(fail("PHONE_TAKEN", "This mobile number is already linked to a Goocart account. Use a different number; if it belongs to an existing delivery partner, edit that partner instead."));
+    if (phone && await User.exists({ phone, phoneScope: "PARTNER" })) return res.status(409).json(fail("PHONE_TAKEN", "This mobile number is already registered to a delivery partner."));
 
     const partner = await User.create({
       email,
@@ -788,6 +792,8 @@ adminRouter.patch("/partners/:id", async (req: AuthedRequest, res) => {
       const phoneNormalized = normalizePhoneNumber(String(req.body.phone));
       if (!phoneNormalized.valid) return res.status(400).json(fail("INVALID_PHONE", phoneNormalized.error));
       req.body.phone = phoneNormalized.normalized;
+      const duplicate = await User.exists({ _id: { $ne: req.params.id }, phone: phoneNormalized.normalized, phoneScope: "PARTNER" });
+      if (duplicate) return res.status(409).json(fail("PHONE_TAKEN", "This mobile number is already registered to another delivery partner."));
     } else if (req.body?.phone !== undefined) {
       req.body.phone = null;
     }
@@ -918,7 +924,7 @@ adminRouter.post("/telecallers", async (req: AuthedRequest, res) => {
     if (phoneRaw && !phone) return res.status(400).json(fail("INVALID_PHONE", phoneNormalized && !phoneNormalized.valid ? phoneNormalized.error : "Enter a valid phone number."));
     if (initialPassword.length < 8) return res.status(400).json(fail("WEAK_PASSWORD", "Temporary password must be at least 8 characters."));
     if (await User.exists({ email })) return res.status(409).json(fail("EMAIL_TAKEN", "An account with this email already exists."));
-    if (phone && (await User.exists({ phone }))) return res.status(409).json(fail("PHONE_TAKEN", "An account with this mobile number already exists."));
+    if (phone && (await User.exists({ phone, phoneScope: "PLATFORM" }))) return res.status(409).json(fail("PHONE_TAKEN", "This mobile number is already registered to another internal staff account."));
 
     const telecaller = await User.create({
       email,

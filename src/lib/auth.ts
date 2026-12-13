@@ -27,6 +27,21 @@ export function canVendor(u: { role: string }) {
 export function canPartner(u: { role: string }) {
   return u.role === "DELIVERY_PARTNER";
 }
+
+/** Phone numbers are unique within an app's account space, not platform-wide. */
+export function phoneScopeForRole(role: string): "CUSTOMER" | "VENDOR" | "PARTNER" | "PLATFORM" {
+  if (role === "CUSTOMER") return "CUSTOMER";
+  if (["VENDOR_OWNER", "VENDOR_MANAGER", "VENDOR_STAFF"].includes(role)) return "VENDOR";
+  if (role === "DELIVERY_PARTNER") return "PARTNER";
+  return "PLATFORM";
+}
+
+export function phoneScopeForApp(app: string): "CUSTOMER" | "VENDOR" | "PARTNER" | null {
+  if (app === "customer" || app === "CUSTOMER") return "CUSTOMER";
+  if (app === "vendor" || app === "VENDOR") return "VENDOR";
+  if (app === "partner" || app === "PARTNER") return "PARTNER";
+  return null;
+}
 /** Call-center staff who place phone orders in the admin portal (Orders only). */
 export function canTelecaller(u: { role: string }) {
   return u.role === "TELECALLER";

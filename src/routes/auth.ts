@@ -7,6 +7,8 @@ import {
   consumeOtp,
   createSession,
   defaultRoleForEmail,
+  phoneScopeForApp,
+  phoneScopeForRole,
   clearSessionCookie,
   hashPassword,
   issueOtp,
@@ -105,9 +107,10 @@ async function handleSignup(req: Request, res: Response) {
     if (name.length < 2) return res.status(400).json(fail("INVALID_NAME", "Enter your full name"));
     if (await User.exists({ email })) return res.status(409).json(fail("EMAIL_TAKEN", "An account with this email already exists"));
     if (username && (await User.exists({ username }))) return res.status(409).json(fail("USERNAME_TAKEN", "This username is already taken"));
-    if (phone && (await User.exists({ phone }))) return res.status(409).json(fail("PHONE_TAKEN", "An account with this mobile number already exists"));
+    const role = defaultRoleForEmail(email);
+    if (phone && (await User.exists({ phone, phoneScope: phoneScopeForRole(role) }))) return res.status(409).json(fail("PHONE_TAKEN", "This mobile number is already registered in this app."));
 
-    const user = await User.create({ email, ...(username ? { username } : {}), ...(phone ? { phone } : {}), name, passwordHash: await hashPassword(password), role: defaultRoleForEmail(email), status: "ACTIVE" });
+    const user = await User.create({ email, ...(username ? { username } : {}), ...(phone ? { phone } : {}), name, passwordHash: await hashPassword(password), role, status: "ACTIVE" });
     const token = await createSession(user._id, { ip: req.ip, userAgent: req.header("user-agent") });
     setSessionCookie(res, token);
     res.json(ok({ user: publicUser(user), token }, "Account created"));
@@ -129,7 +132,23 @@ async function handleLogin(req: Request, res: Response) {
     const isIdentifier = EMAIL_RE.test(identifier) || PHONE_RE.test(identifier) || USERNAME_RE.test(identifier);
     if (!isIdentifier || !password) return res.status(400).json(fail("INVALID_CREDENTIALS", "Enter your email, phone or username and password"));
 
-    const user: any = await User.findOne({ $or: [{ email: identifier }, { phone: identifier }, { username: identifier }] });
+    const isPhone = PHONE_RE.test(identifier);
+    const appValue = String(req.body?.app ?? "").trim();
+    const requestedScope = appValue ? phoneScopeForApp(appValue) : null;
+    if (appValue && !requestedScope) return res.status(400).json(fail("INVALID_APP", "App must be customer, vendor or partner."));
+    let user: any;
+    if (isPhone && requestedScope) {
+      user = await User.findOne({ phone: identifier, phoneScope: requestedScope });
+    } else if (isPhone) {
+      const matches = await User.find({ phone: identifier }).limit(2);
+      if (matches.length > 1) return res.status(400).json(fail("APP_REQUIRED", "This number is registered in more than one app. Sign in from the correct app."));
+      user = matches[0];
+    } else {
+      user = await User.findOne({ $or: [{ email: identifier }, { username: identifier }] });
+    }
+    if (user && requestedScope && user.phoneScope !== requestedScope) {
+      return res.status(401).json(fail("INVALID_CREDENTIALS", "These credentials do not belong to this app."));
+    }
     // Same generic message whether the account is missing or the password is
     // wrong, so the endpoint can't be used to enumerate registered emails.
     if (!user?.passwordHash || !(await verifyPassword(password, user.passwordHash))) {
@@ -203,7 +222,7 @@ authRouter.post("/vendor/register", authAttemptLimiter, (req, res, next) => {
       }
     }
     if (await User.exists({ email })) return res.status(409).json(fail("EMAIL_TAKEN", "An account with this email already exists."));
-    if (await User.exists({ phone: phoneResult.normalized })) return res.status(409).json(fail("PHONE_TAKEN", "An account with this phone number already exists."));
+    if (await User.exists({ phone: phoneResult.normalized, phoneScope: "VENDOR" })) return res.status(409).json(fail("PHONE_TAKEN", "This phone number is already registered in the Vendor app."));
 
     const { imageUrl } = await uploadVendorLogo(file.buffer, file.mimetype);
     const slugBase = businessName.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "") || "vendor";
@@ -256,6 +275,10 @@ authRouter.post("/otp/request", otpRequestLimiter, async (req, res) => {
     let identifier = String(req.body?.identifier ?? "").trim().toLowerCase();
     const purpose = String(req.body?.purpose ?? "");
     if (purpose !== "SIGNUP" && purpose !== "LOGIN") return res.status(400).json(fail("INVALID_PURPOSE", "Invalid OTP purpose"));
+    const app = String(req.body?.app ?? "customer").trim();
+    const phoneScope = phoneScopeForApp(app);
+    if (!phoneScope) return res.status(400).json(fail("INVALID_APP", "App must be customer, vendor or partner."));
+    if (purpose === "SIGNUP" && phoneScope !== "CUSTOMER") return res.status(403).json(fail("SIGNUP_DISABLED", "Vendor and partner accounts must be created through their approved registration flow."));
 
     const isEmail = EMAIL_RE.test(identifier);
     if (!isEmail) {
@@ -264,8 +287,8 @@ authRouter.post("/otp/request", otpRequestLimiter, async (req, res) => {
       identifier = norm.normalized;
     }
 
-    const field = isEmail ? "email" : "phone";
-    const existing = await User.findOne({ [field]: identifier }).lean();
+    const existing = await User.findOne(isEmail ? { email: identifier } : { phone: identifier, phoneScope }).lean();
+    if (isEmail && existing && existing.phoneScope !== phoneScope) return res.status(404).json(fail("ACCOUNT_NOT_FOUND", "No account found in this app."));
     if (purpose === "SIGNUP" && existing) return res.status(409).json(fail("ACCOUNT_EXISTS", "An account already exists — sign in instead"));
     if (purpose === "LOGIN" && !existing) return res.status(404).json(fail("ACCOUNT_NOT_FOUND", "No account found — sign up instead"));
 
@@ -289,6 +312,10 @@ authRouter.post("/otp/verify", otpVerifyLimiter, async (req, res) => {
   try {
     let identifier = String(req.body?.identifier ?? "").trim().toLowerCase();
     const purpose = String(req.body?.purpose ?? "");
+    const app = String(req.body?.app ?? "customer").trim();
+    const phoneScope = phoneScopeForApp(app);
+    if (!phoneScope) return res.status(400).json(fail("INVALID_APP", "App must be customer, vendor or partner."));
+    if (purpose === "SIGNUP" && phoneScope !== "CUSTOMER") return res.status(403).json(fail("SIGNUP_DISABLED", "Vendor and partner accounts must be created through their approved registration flow."));
     const code = String(req.body?.code ?? "").trim();
     const name = String(req.body?.name ?? "").trim();
 
@@ -301,8 +328,11 @@ authRouter.post("/otp/verify", otpVerifyLimiter, async (req, res) => {
     if (!/^[0-9]{6}$/.test(code)) return res.status(400).json(fail("INVALID_CODE", "Enter the 6-digit code"));
     if (!(await consumeOtp(identifier, purpose, code))) return res.status(401).json(fail("INVALID_OTP", "That code is incorrect or has expired"));
 
-    const field = isEmail ? "email" : "phone";
-    let user: any = await User.findOne({ [field]: identifier });
+    let user: any = await User.findOne(isEmail ? { email: identifier } : { phone: identifier, phoneScope });
+    if (isEmail && user && user.phoneScope !== phoneScope) {
+      if (purpose === "SIGNUP") return res.status(409).json(fail("EMAIL_TAKEN", "An account with this email already exists."));
+      user = null;
+    }
 
     if (purpose === "SIGNUP") {
       if (user) return res.status(409).json(fail("ACCOUNT_EXISTS", "An account already exists — sign in instead"));
@@ -350,12 +380,13 @@ authRouter.post("/password/reset-request", passwordResetLimiter, async (req, res
       return res.status(400).json(fail("INVALID_IDENTIFIER", "Enter a valid email or phone number"));
     }
 
-    const field = isEmail ? "email" : "phone";
-    const existing: any = await User.findOne({ [field]: identifier }).lean();
+    const phoneScope = phoneScopeForApp(String(req.body?.app ?? "customer").trim());
+    if (!isEmail && !phoneScope) return res.status(400).json(fail("INVALID_APP", "App must be customer, vendor or partner."));
+    const existing: any = await User.findOne(isEmail ? { email: identifier } : { phone: identifier, phoneScope }).lean();
     // Same response whether or not the account exists (and whether it's
     // active) so this endpoint can't be used to enumerate registered
     // accounts or find out which ones are disabled.
-    if (existing && existing.status === "ACTIVE") {
+    if (existing && existing.status === "ACTIVE" && (isEmail ? existing.phoneScope === phoneScope : true)) {
       const result = await issueOtp(identifier, "PASSWORD_RESET");
       if (!result.ok) return res.status(429).json(fail(result.code, result.message));
     }
@@ -381,9 +412,11 @@ authRouter.post("/password/reset-confirm", passwordResetLimiter, async (req, res
     if (newPassword.length < 8) return res.status(400).json(fail("WEAK_PASSWORD", "Password must be at least 8 characters"));
     if (!(await consumeOtp(identifier, "PASSWORD_RESET", code))) return res.status(401).json(fail("INVALID_OTP", "That code is incorrect or has expired"));
 
-    const field = isEmail ? "email" : "phone";
-    const user: any = await User.findOne({ [field]: identifier });
+    const phoneScope = phoneScopeForApp(String(req.body?.app ?? "customer").trim());
+    if (!isEmail && !phoneScope) return res.status(400).json(fail("INVALID_APP", "App must be customer, vendor or partner."));
+    const user: any = await User.findOne(isEmail ? { email: identifier } : { phone: identifier, phoneScope });
     if (!user) return res.status(404).json(fail("ACCOUNT_NOT_FOUND", "No account found for this identifier"));
+    if (isEmail && user.phoneScope !== phoneScope) return res.status(404).json(fail("ACCOUNT_NOT_FOUND", "No account found in this app."));
     if (user.status !== "ACTIVE") return res.status(403).json(fail("ACCOUNT_DISABLED", "This account is not active"));
 
     user.passwordHash = await hashPassword(newPassword);
@@ -461,11 +494,11 @@ authRouter.post("/firebase", firebaseAuthLimiter, async (req, res) => {
     const phone = norm.valid ? norm.normalized : verified.phone;
 
     // 1. Try firebaseUid (fast path for returning users)
-    let user: any = await User.findOne({ firebaseUid: verified.uid });
+    let user: any = await User.findOne({ firebaseUid: verified.uid, phoneScope: "CUSTOMER" });
 
     // 2. Fall back to phone lookup (first Firebase login for existing user)
     if (!user) {
-      user = await User.findOne({ phone });
+      user = await User.findOne({ phone, phoneScope: "CUSTOMER" });
       if (user) {
         // Bind this Firebase identity to the Goocart account for future
         // logins.  Guard against the (unlikely) race where another account
@@ -536,7 +569,7 @@ authRouter.post("/firebase/register", firebaseAuthLimiter, async (req, res) => {
     if (existingByUid) {
       return res.status(409).json(fail("ACCOUNT_EXISTS", "An account already exists — sign in instead"));
     }
-    const existingByPhone = await User.findOne({ phone });
+    const existingByPhone = await User.findOne({ phone, phoneScope: "CUSTOMER" });
     if (existingByPhone) {
       return res.status(409).json(fail("PHONE_TAKEN", "An account with this mobile number already exists"));
     }
@@ -615,7 +648,8 @@ authRouter.post("/msg91/verify", msg91AuthLimiter, async (req, res) => {
     await verifyMsg91Otp(phoneNorm.normalized, otp);
     const phone = phoneNorm.normalized;
 
-    let user: any = await User.findOne({ phone });
+    const phoneScope = phoneScopeForApp(app)!;
+    let user: any = await User.findOne({ phone, phoneScope });
 
     if (!user) {
       if (app !== "customer") {
@@ -699,7 +733,7 @@ authRouter.post("/msg91/register", msg91AuthLimiter, async (req, res) => {
       phone = norm.valid ? norm.normalized : verified.phone;
     }
 
-    if (await User.findOne({ phone })) {
+    if (await User.findOne({ phone, phoneScope: "CUSTOMER" })) {
       return res.status(409).json(fail("PHONE_TAKEN", "An account with this mobile number already exists"));
     }
 
@@ -751,7 +785,8 @@ authRouter.post("/msg91", msg91AuthLimiter, async (req, res) => {
     const norm = normalizePhoneNumber(verified.phone);
     const phone = norm.valid ? norm.normalized : verified.phone;
 
-    let user: any = await User.findOne({ phone });
+    const phoneScope = phoneScopeForApp(app)!;
+    let user: any = await User.findOne({ phone, phoneScope });
     if (!user) {
       if (app !== "customer") {
         return res.status(404).json(fail("ACCOUNT_NOT_FOUND", "No account found for this mobile number. Ask your admin to set up your account."));

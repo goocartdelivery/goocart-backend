@@ -800,6 +800,9 @@ const userSchema = new Schema(
     // Leave absent for email-only accounts. A unique sparse index ignores a
     // missing field, but MongoDB treats an explicit null as an indexed value.
     phone: { type: String, default: undefined },
+    // App account space used by the compound unique phone index. Derived from
+    // role in pre-save middleware so separate apps may share a phone number.
+    phoneScope: { type: String, enum: ["CUSTOMER", "VENDOR", "PARTNER", "PLATFORM"], default: "CUSTOMER", index: false },
     passwordHash: { type: String, default: null },
     name: { type: String, required: true },
     role: { type: String, required: true, default: "CUSTOMER", index: true },
@@ -866,7 +869,10 @@ const userSchema = new Schema(
   opts,
 );
 userSchema.index({ username: 1 }, { unique: true, sparse: true });
-userSchema.index({ phone: 1 }, { unique: true, sparse: true });
+userSchema.index(
+  { phoneScope: 1, phone: 1 },
+  { unique: true, partialFilterExpression: { phone: { $type: "string" } }, name: "phone_scope_phone_unique" },
+);
 userSchema.index({ location: "2dsphere" });
 userSchema.index({ role: 1, partnerOnline: 1, partnerApprovalStatus: 1, partnerBusy: 1 });
 userSchema.index({ role: 1, partnerOnline: 1, location: "2dsphere" });
@@ -888,6 +894,14 @@ userSchema.index(
 // pre-save hook only fires for save(); updateOne uses a middleware).
 userSchema.pre("save", function (next) {
   const doc = this as any;
+  const role = String(doc.role ?? "CUSTOMER");
+  doc.phoneScope = role === "CUSTOMER"
+    ? "CUSTOMER"
+    : ["VENDOR_OWNER", "VENDOR_MANAGER", "VENDOR_STAFF"].includes(role)
+      ? "VENDOR"
+      : role === "DELIVERY_PARTNER"
+        ? "PARTNER"
+        : "PLATFORM";
   if (doc.currentLatitude != null && doc.currentLongitude != null) {
     doc.location = { type: "Point", coordinates: [doc.currentLongitude, doc.currentLatitude] };
   } else if (!doc.location?.coordinates?.length) {
@@ -901,6 +915,16 @@ userSchema.pre("updateOne", function (next) {
   const update = this.getUpdate() as any;
   if (!update) { next(); return; }
   const $set = update.$set ?? update;
+  if ($set?.role) {
+    const role = String($set.role);
+    $set.phoneScope = role === "CUSTOMER"
+      ? "CUSTOMER"
+      : ["VENDOR_OWNER", "VENDOR_MANAGER", "VENDOR_STAFF"].includes(role)
+        ? "VENDOR"
+        : role === "DELIVERY_PARTNER"
+          ? "PARTNER"
+          : "PLATFORM";
+  }
   if ($set?.currentLatitude != null && $set?.currentLongitude != null) {
     $set.location = { type: "Point", coordinates: [$set.currentLongitude, $set.currentLatitude] };
   } else if ($set?.currentLatitude != null || $set?.currentLongitude != null) {
