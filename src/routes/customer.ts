@@ -672,8 +672,8 @@ customerRouter.post("/service-orders", requireAuth, async (req: AuthedRequest, r
     }
     const afterDiscount = Math.max(0, subtotal - bannerDiscount);
     const taxes = Math.round(afterDiscount * pricing.taxRatePercent / 100);
-    const vendorCommission = Math.round(afterDiscount * pricing.vendorCommissionPercent / 100);
-    const vendorPayable = afterDiscount - vendorCommission;
+    const vendorCommission = Math.round(subtotal * pricing.vendorCommissionPercent / 100);
+    const vendorPayable = Math.max(0, afterDiscount - vendorCommission);
     const total = afterDiscount + deliveryFee + pricing.platformFee + taxes + rawTip;
     // Reserve is atomic and all-or-nothing across every line (a Mongo
     // transaction): either the whole cart's stock is held, or none of it is

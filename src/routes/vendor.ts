@@ -145,8 +145,9 @@ vendorRouter.get("/dashboard", async (req: AuthedRequest, res) => {
     const restaurant = await ownedRestaurant(req.user!);
     if (!restaurant) return res.status(404).json(fail("NOT_ASSIGNED", "No restaurant is linked to your account yet. Ask an admin to assign one."));
 
+    const commissionFallback = restaurant.commissionPercent ?? (await getPricingSettings()).vendorCommissionPercent;
     const [stats, menuCount] = await Promise.all([
-      computeVendorStats(restaurant._id),
+      computeVendorStats(restaurant._id, new Date(), commissionFallback),
       FoodItem.countDocuments({ restaurantId: restaurant._id }),
     ]);
 

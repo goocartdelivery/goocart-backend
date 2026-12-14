@@ -61,10 +61,12 @@ const COUNTS_GROUP: Record<string, any> = {
   cancelled: { $sum: { $cond: [{ $in: ["$status", ALL_CANCELLED] }, 1, 0] } },
 };
 
-const REVENUE_GROUP: Record<string, any> = {
-  _id: null,
-  revenue: { $sum: { $ifNull: ["$bill.itemTotal", 0] } },
-};
+function vendorEarningsExpression(defaultCommissionPercent: number) {
+  const itemTotal = { $ifNull: ["$bill.itemTotal", 0] };
+  const discounts = { $add: [{ $ifNull: ["$bill.restaurantDiscount", 0] }, { $ifNull: ["$bill.couponDiscount", 0] }] };
+  const commission = { $ifNull: ["$bill.vendorCommission", { $round: [{ $multiply: [itemTotal, { $divide: [{ $ifNull: ["$restaurantCommissionPercent", defaultCommissionPercent] }, 100] }] }, 0] }] };
+  return { $ifNull: ["$bill.vendorPayable", { $max: [0, { $subtract: [{ $max: [0, { $subtract: [itemTotal, discounts] }] }, commission] }] }] };
+}
 
 function zeroCounts() {
   return { orders: 0, pending: 0, active: 0, completed: 0, rejected: 0, cancelled: 0 };
@@ -82,7 +84,7 @@ export type VendorStats = {
   topItems: { name: string; variant: string | null; quantity: number; revenue: number }[];
 };
 
-export async function computeVendorStats(restaurantId: unknown, now: Date = new Date()): Promise<VendorStats> {
+export async function computeVendorStats(restaurantId: unknown, now: Date = new Date(), defaultCommissionPercent = 18): Promise<VendorStats> {
   const startToday = startOfBusinessDay(now);
   const startMonth = startOfBusinessMonth(now);
 
@@ -114,13 +116,13 @@ export async function computeVendorStats(restaurantId: unknown, now: Date = new 
         lifetime: [{ $group: COUNTS_GROUP }],
         todayCounts: [{ $match: { createdAt: { $gte: startToday } } }, { $group: COUNTS_GROUP }],
         monthCounts: [{ $match: { createdAt: { $gte: startMonth } } }, { $group: COUNTS_GROUP }],
-        todayRevenue: [{ $match: { status: { $in: ALL_COMPLETED }, revenueDate: { $gte: startToday } } }, { $group: REVENUE_GROUP }],
-        monthRevenue: [{ $match: { status: { $in: ALL_COMPLETED }, revenueDate: { $gte: startMonth } } }, { $group: REVENUE_GROUP }],
-        lifetimeRevenue: [{ $match: { status: { $in: ALL_COMPLETED } } }, { $group: REVENUE_GROUP }],
+        todayRevenue: [{ $match: { status: { $in: ALL_COMPLETED }, revenueDate: { $gte: startToday } } }, { $group: { _id: null, revenue: { $sum: vendorEarningsExpression(defaultCommissionPercent) } } }],
+        monthRevenue: [{ $match: { status: { $in: ALL_COMPLETED }, revenueDate: { $gte: startMonth } } }, { $group: { _id: null, revenue: { $sum: vendorEarningsExpression(defaultCommissionPercent) } } }],
+        lifetimeRevenue: [{ $match: { status: { $in: ALL_COMPLETED } } }, { $group: { _id: null, revenue: { $sum: vendorEarningsExpression(defaultCommissionPercent) } } }],
         seriesOrders: [{ $match: { createdAt: { $gte: startMonth } } }, { $group: { _id: "$createdDayIST", orders: { $sum: 1 } } }],
         seriesRevenue: [
           { $match: { status: { $in: ALL_COMPLETED }, revenueDate: { $gte: startMonth } } },
-          { $group: { _id: "$revenueDayIST", revenue: { $sum: { $ifNull: ["$bill.itemTotal", 0] } } } },
+          { $group: { _id: "$revenueDayIST", revenue: { $sum: vendorEarningsExpression(defaultCommissionPercent) } } },
         ],
         topItems: [
           { $match: { status: { $nin: ALL_CANCELLED } } },
