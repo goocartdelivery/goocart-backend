@@ -5,7 +5,7 @@ import { getPricingSnapshotForVendor } from "../lib/pricingSettings.js";
 import { canTransition, generateOrderNumber, generateOtp, TERMINAL_STATUSES, type OrderStatus } from "../lib/orderState.js";
 import { canAdmin, canPartner, canTelecaller, canVendor, hasVendorPermission, requireAuth, type AuthedRequest } from "../lib/auth.js";
 import { ok, fail } from "../lib/http.js";
-import { claimDelivery, broadcastDeliveryOffer, unassignPartner, clearOrderTimers } from "../lib/delivery.js";
+import { claimDelivery, broadcastDeliveryOffer, notifyNearbyPartnersOrderAccepted, unassignPartner, clearOrderTimers } from "../lib/delivery.js";
 import { emitOrderUpdate, emitToPartner } from "../lib/realtime.js";
 import { notifyUser, notifyUsers } from "../lib/push.js";
 import { getAutomationSettings } from "../lib/automationSettings.js";
@@ -357,6 +357,7 @@ ordersRouter.post("/", requireAuth, async (req: AuthedRequest, res) => {
       void notifyUsers(viewOnly.map((r) => r._id), "New Order Received", `${orderNumber} • ₹${bill.total}`, { type: "ORDER_NEW", orderId: String(order._id), actionable: false }, "VENDOR");
     } else {
       void notifyUsers(recipients.map((r) => r._id), "New Order Received", `${orderNumber} • Automatically Accepted`, { type: "ORDER_AUTO_ACCEPTED", orderId: String(order._id) }, "VENDOR");
+      void notifyNearbyPartnersOrderAccepted(order.toObject()).catch((error) => console.error("[delivery] partner pre-alert failed", error));
     }
 
     res.json(ok({ order: dto }, "Order placed"));
@@ -541,10 +542,13 @@ ordersRouter.post("/:id/transition", requireAuth, async (req: AuthedRequest, res
     emitOrderUpdate(updated, "order:update", { orderId: String(updated._id), status: to, eventType: eventTypeForStatus(to) });
     void sendTransitionPush(updated, to, group);
 
-    // A vendor marking the order ready is the trigger that opens the
-    // delivery pool to nearby partners (spec section 25) — never earlier,
-    // so a delivery partner cannot see (let alone claim) an order the
-    // vendor hasn't even started preparing yet.
+    if (group === "vendor" && to === "VENDOR_ACCEPTED") {
+      void notifyNearbyPartnersOrderAccepted(updated.toObject()).catch((error) => console.error("[delivery] partner pre-alert failed", error));
+    }
+
+    // Send an early heads-up after acceptance so nearby partners can position
+    // themselves during preparation. The actionable offer and atomic claim
+    // still open only when the vendor marks the food ready.
     if (group === "vendor" && to === "READY_FOR_PICKUP") void broadcastDeliveryOffer(updated._id);
 
     res.json(ok({ order: toOrderDTO(updated, user) }, "Status updated"));

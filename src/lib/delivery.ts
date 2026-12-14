@@ -244,6 +244,76 @@ export async function broadcastDeliveryOffer(orderId: unknown, attempt = 1, radi
   scheduleOrderTimer(order._id, settings.dispatch.offerTimeoutSeconds * 1000 + 500, () => void expireOfferIfStale(order._id));
 }
 
+/** Heads-up notification while the restaurant prepares; actionable offers still start at READY_FOR_PICKUP. */
+export async function notifyNearbyPartnersOrderAccepted(order: {
+  _id: unknown; orderNumber: string; restaurantName?: string | null; restaurantLatitude: number; restaurantLongitude: number;
+  predictedReadyAt?: Date | null;
+}): Promise<void> {
+  const automation = await getAutomationSettings();
+  const nearby = await eligiblePartnersNear(
+    Number(order.restaurantLatitude), Number(order.restaurantLongitude),
+    automation.dispatch.initialRadiusKm, [], automation,
+  );
+  const readyInMinutes = order.predictedReadyAt
+    ? Math.max(0, Math.ceil((new Date(order.predictedReadyAt).getTime() - Date.now()) / 60_000))
+    : null;
+  const restaurantName = order.restaurantName || "Nearby restaurant";
+
+  for (const { partner, distanceKm, etaToStoreMinutes } of nearby) {
+    const data = {
+      type: "UPCOMING_DELIVERY",
+      orderId: String(order._id),
+      orderNumber: order.orderNumber,
+      pickupName: restaurantName,
+      pickupDistanceKm: Math.round(distanceKm * 10) / 10,
+      etaToStoreMinutes,
+      readyInMinutes,
+    };
+    emitToPartner(partner._id, "delivery:upcoming", data);
+    void notifyUser(
+      partner._id,
+      "Upcoming delivery nearby",
+      `${restaurantName} • approximately ${readyInMinutes ?? 0} min preparation`,
+      data,
+      "DELIVERY",
+    );
+  }
+}
+
+/** Notify nearby online partners about immediately claimable ride, parcel, or store jobs. */
+export async function notifyNearbyPartnersServiceJob(job: {
+  _id: unknown; reference: string; service: string; total: number;
+  details?: Record<string, any>;
+}): Promise<void> {
+  const details = job.details ?? {};
+  const latitude = Number(details.pickupLatitude);
+  const longitude = Number(details.pickupLongitude);
+  if (!isValidCoordinate(latitude, longitude)) {
+    console.warn(`[delivery] ${job.reference} has no valid pickup coordinates; partner push was not sent.`);
+    return;
+  }
+  const automation = await getAutomationSettings();
+  const nearby = await eligiblePartnersNear(latitude, longitude, automation.dispatch.initialRadiusKm, [], automation);
+  for (const { partner, distanceKm, etaToStoreMinutes } of nearby) {
+    const data = {
+      type: "SERVICE_JOB_AVAILABLE",
+      jobId: String(job._id),
+      reference: job.reference,
+      service: job.service,
+      pickupDistanceKm: Math.round(distanceKm * 10) / 10,
+      etaToStoreMinutes,
+    };
+    emitToPartner(partner._id, "service:job_available", data);
+    void notifyUser(
+      partner._id,
+      `New ${job.service} request nearby`,
+      `${job.reference} • pickup ${Math.round(distanceKm * 10) / 10} km away • ₹${Math.round(job.total)}`,
+      data,
+      "DELIVERY",
+    );
+  }
+}
+
 function dropDistanceKm(order: any): number {
   const addr = order.deliveryAddress ?? {};
   if (!isValidCoordinate(addr.latitude, addr.longitude)) return 0;

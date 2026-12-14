@@ -10,6 +10,7 @@ import { getCurrentBusinessConfig, getPricingSnapshot, getPricingSnapshotForVend
 import { reserveLines, consumeReservations, releaseReservations } from "../lib/inventory.js";
 import { applyBannerDeal, loadBannerForCheckout, recordBannerClaim } from "../lib/bannerOffers.js";
 import { getPartnerRatingSummaries } from "../lib/ratings.js";
+import { notifyNearbyPartnersServiceJob } from "../lib/delivery.js";
 
 export const customerRouter = Router();
 
@@ -598,6 +599,7 @@ customerRouter.post("/service-orders", requireAuth, async (req: AuthedRequest, r
         order = await ServiceOrder.create({ ...orderPayload, total, details });
       }
       await AuditLog.create({ actorId: req.user!._id, actorRole: req.user!.role, action: "service_order.create", entityType: service, entityId: String(order._id), after: { reference, total } });
+      void notifyNearbyPartnersServiceJob(order.toObject()).catch((error) => console.error("[delivery] service job notification failed", error));
       return res.json(ok({ order: serviceOrderDTO(order.toObject()) }, firstRidePromoApplied ? "Bike Taxi booked with the first-ride offer" : service + " booked"));
     }
 
@@ -763,6 +765,7 @@ customerRouter.post("/service-orders", requireAuth, async (req: AuthedRequest, r
     }
 
     await AuditLog.create({ actorId: req.user!._id, actorRole: req.user!.role, action: "service_order.create", entityType: service, entityId: String(order._id), after: { reference, total } });
+    void notifyNearbyPartnersServiceJob(order.toObject()).catch((error) => console.error("[delivery] service job notification failed", error));
     res.json(ok({ order: serviceOrderDTO(order.toObject()) }, `${service} order placed`));
   } catch (e) {
     res.status(500).json(fail("SERVICE_ORDER_FAILED", e instanceof Error ? e.message : "Could not place this order"));
