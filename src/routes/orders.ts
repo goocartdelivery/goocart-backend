@@ -171,14 +171,32 @@ ordersRouter.post("/", requireAuth, async (req: AuthedRequest, res) => {
     const giftBanner = giftBanners.find((candidate) => isBannerOfferOpen(candidate));
     if (giftBanner && foodSubtotal > 0) {
       const tier = [...(giftBanner.giftTiers ?? [])].sort((a: any, b: any) => Number(a.minimumOrder) - Number(b.minimumOrder)).filter((candidate: any) => foodSubtotal >= Number(candidate.minimumOrder)).at(-1);
-      const gift = tier?.gifts?.find((candidate: any) => String(candidate.restaurantId) === String(restaurant._id));
-      if (gift) {
+      const configuredRestaurants = (giftBanner.giftRestaurantIds ?? []).map(String);
+      const legacyGift = tier?.gifts?.find((candidate: any) => String(candidate.restaurantId) === String(restaurant._id));
+      const restaurantEligible = configuredRestaurants.length
+        ? configuredRestaurants.includes(String(restaurant._id))
+        : Boolean(legacyGift);
+      if (restaurantEligible && legacyGift) {
+        const gift = legacyGift;
         const item: any = await FoodItem.findOne({ _id: gift.foodItemId, restaurantId: restaurant._id, available: true }).lean();
         const variant: any = gift.variantKey ? item?.variants?.find((option: any) => option.key === gift.variantKey) : null;
         const hasRequiredAddons = (item?.addonGroups ?? []).some((group: any) => group.required);
         if (item && (!gift.variantKey || variant) && !hasRequiredAddons) {
           lines.push({ foodItemId: item._id, name: item.name, imageUrl: item.imageUrl, veg: item.veg, quantity: 1, unitPrice: 0, lineTotal: 0, variant: variant ? { key: variant.key, name: variant.name, price: 0 } : null, addons: [], isFreeGift: true } as any);
         }
+      } else if (restaurantEligible && tier) {
+        lines.push({
+          foodItemId: null,
+          name: `Free ${Number(tier.bottleSizeMl) === 1000 ? "1 L" : `${Number(tier.bottleSizeMl)} ml`} drink`,
+          imageUrl: null,
+          veg: true,
+          quantity: 1,
+          unitPrice: 0,
+          lineTotal: 0,
+          variant: null,
+          addons: [],
+          isFreeGift: true,
+        } as any);
       }
     }
     const coupon = await resolveCoupon(body.couponCode, String(restaurant._id), lines);
@@ -337,7 +355,7 @@ ordersRouter.post("/", requireAuth, async (req: AuthedRequest, res) => {
         await recordBannerClaim({
           bannerId,
           customerId: req.user!._id,
-          orderedProductIds: lines.map((line: any) => String(line.foodItemId)).filter(Boolean),
+          orderedProductIds: lines.map((line: any) => line.foodItemId ? String(line.foodItemId) : "").filter(Boolean),
         });
       } catch {
         // Claim bookkeeping must never fail a successful order.
@@ -763,7 +781,7 @@ export function toOrderDTO(o: any, viewer: any) {
       : null,
     items: (o.items ?? []).map((i: any) => ({
       lineId: String(i._id),
-      foodItemId: String(i.foodItemId),
+      foodItemId: i.foodItemId ? String(i.foodItemId) : null,
       name: i.name,
       imageUrl: i.imageUrl,
       veg: i.veg,

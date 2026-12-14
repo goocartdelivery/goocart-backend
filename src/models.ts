@@ -1106,7 +1106,8 @@ const couponSchema = new Schema(
 
 const orderItemSchema = new Schema(
   {
-    foodItemId: { type: Schema.Types.ObjectId, ref: "FoodItem", required: true },
+    // Generic promotional gift rows have no matching catalog item.
+    foodItemId: { type: Schema.Types.ObjectId, ref: "FoodItem", default: null },
     name: String,
     imageUrl: { type: String, default: null },
     veg: Boolean,
@@ -1382,6 +1383,8 @@ const foodGiftItemSchema = new Schema({
 const foodGiftTierSchema = new Schema({
   minimumOrder: { type: Number, required: true, min: 1 },
   bottleSizeMl: { type: Number, required: true, enum: [250, 500, 1000] },
+  // Generic drink gifts apply at restaurant level; the restaurant supplies
+  // the drink and does not need a separate FoodItem in its customer menu.
   gifts: { type: [foodGiftItemSchema], default: [] },
 }, { _id: false });
 const bannerSchema = new Schema(
@@ -1397,6 +1400,7 @@ const bannerSchema = new Schema(
     linkTargetId: { type: String, default: null },
     // Offered catalog products / food items (ids interpreted by service).
     productIds: { type: [{ type: Schema.Types.ObjectId, ref: "Product" }], default: [] },
+    giftRestaurantIds: { type: [{ type: Schema.Types.ObjectId, ref: "Restaurant" }], default: [] },
     // Deal applied when a customer orders from this banner offer.
     // BUY_X_GET_Y uses buyQty/getQty (e.g. 1/1 = B1G1, 2/1 = B2G1).
     dealType: {

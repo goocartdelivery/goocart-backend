@@ -2615,6 +2615,7 @@ const bannerDTO = (b: any) => {
     linkType: b.linkType,
     linkTargetId: b.linkTargetId,
     productIds: (b.productIds ?? []).map(String),
+    giftRestaurantIds: (b.giftRestaurantIds?.length ? b.giftRestaurantIds : (b.giftTiers ?? []).flatMap((tier: any) => (tier.gifts ?? []).map((gift: any) => gift.restaurantId))).map(String),
     giftTiers: (b.giftTiers ?? []).map((tier: any) => ({
       minimumOrder: Number(tier.minimumOrder),
       bottleSizeMl: Number(tier.bottleSizeMl),
@@ -2639,7 +2640,7 @@ function parseBannerProductIds(raw: unknown): string[] {
   return [...new Set(raw.map((id) => String(id ?? "").trim()).filter(Boolean))];
 }
 
-async function parseFoodGiftTiers(raw: unknown, requireAllRestaurants = false) {
+async function parseFoodGiftTiers(raw: unknown, rawRestaurantIds: unknown, requireRestaurants = false) {
   if (!Array.isArray(raw) || raw.length !== 3) throw new Error("Configure all three drink sizes: 250 ml, 500 ml and 1 L.");
   const expectedSizes = [250, 500, 1000];
   const tiers = raw.map((value: any, index) => {
@@ -2657,23 +2658,25 @@ async function parseFoodGiftTiers(raw: unknown, requireAllRestaurants = false) {
     return { minimumOrder: Math.round(minimumOrder), bottleSizeMl, gifts };
   });
   if (!(tiers[0].minimumOrder < tiers[1].minimumOrder && tiers[1].minimumOrder < tiers[2].minimumOrder)) throw new Error("Minimum order amounts must increase with drink size.");
-  if (requireAllRestaurants) {
-    const restaurantIds = (await FoodItem.distinct("restaurantId", { available: true })).map(String);
-    for (const tier of tiers) {
-      const mapped = new Set(tier.gifts.map((gift: any) => gift.restaurantId));
-      if (restaurantIds.some((id: string) => !mapped.has(id))) throw new Error(`Map a ${tier.bottleSizeMl} ml gift item for every restaurant with an available food menu before activating this offer.`);
-    }
-  }
-  const ids = [...new Set(tiers.flatMap((tier: any) => tier.gifts.map((gift: any) => gift.foodItemId)))];
+  const explicitIds = Array.isArray(rawRestaurantIds) ? rawRestaurantIds.map((id) => String(id ?? "").trim()).filter(Boolean) : [];
+  const restaurantIds = [...new Set(explicitIds.length ? explicitIds : tiers.flatMap((tier: any) => tier.gifts.map((gift: any) => gift.restaurantId)))];
+  if (restaurantIds.some((id) => !/^[a-f\d]{24}$/i.test(id))) throw new Error("Choose valid restaurants for this offer.");
+  if (requireRestaurants && !restaurantIds.length) throw new Error("Choose at least one restaurant for this drink offer.");
+  const foundRestaurants = restaurantIds.length ? await Restaurant.countDocuments({ _id: { $in: restaurantIds } }) : 0;
+  if (foundRestaurants !== restaurantIds.length) throw new Error("One or more selected restaurants no longer exist.");
+
+  // Validate legacy per-restaurant menu gift mappings when editing an older offer.
+  const legacyGifts = tiers.flatMap((tier: any) => tier.gifts);
+  const ids = [...new Set(legacyGifts.map((gift: any) => gift.foodItemId))];
   const items = ids.length ? await FoodItem.find({ _id: { $in: ids } }, { restaurantId: 1, available: 1, variants: 1, addonGroups: 1 }).lean() : [];
   const byId = new Map(items.map((item: any) => [String(item._id), item]));
-  for (const tier of tiers) for (const gift of tier.gifts) {
+  for (const gift of legacyGifts) {
     const item: any = byId.get(gift.foodItemId);
-    if (!item || item.available === false || String(item.restaurantId) !== gift.restaurantId) throw new Error("A gift menu item is unavailable or belongs to a different restaurant.");
-    if (gift.variantKey && !(item.variants ?? []).some((variant: any) => variant.key === gift.variantKey)) throw new Error("A selected drink size option no longer exists.");
-    if ((item.addonGroups ?? []).some((group: any) => group.required)) throw new Error("Gift items cannot require customers to pay for an add-on.");
+    if (!item || item.available === false || String(item.restaurantId) !== gift.restaurantId) throw new Error("A selected legacy drink item is unavailable or belongs to a different restaurant.");
+    if (gift.variantKey && !(item.variants ?? []).some((variant: any) => variant.key === gift.variantKey)) throw new Error("A selected legacy drink size option no longer exists.");
+    if ((item.addonGroups ?? []).some((group: any) => group.required)) throw new Error("Legacy gift items cannot require customers to pay for an add-on.");
   }
-  return tiers;
+  return { tiers, restaurantIds };
 }
 
 function parseMaxCustomers(raw: unknown): number {
@@ -2776,9 +2779,14 @@ adminRouter.post("/banners", async (req: AuthedRequest, res) => {
     if (deal.dealType === "FIXED_PRICE" && (service === "FOOD" || productIds.length !== 15)) {
       return res.status(400).json(fail("INVALID_BUNDLE", "A fixed-price combo needs exactly 15 selected store products; Food banners cannot use this offer type."));
     }
-    let giftTiers: Awaited<ReturnType<typeof parseFoodGiftTiers>> = [];
+    let giftTiers: any[] = [];
+    let giftRestaurantIds: string[] = [];
     if (deal.dealType === "FOOD_GIFT_TIERS") {
-      try { giftTiers = await parseFoodGiftTiers(body.giftTiers, body.active !== false); }
+      try {
+        const parsed = await parseFoodGiftTiers(body.giftTiers, body.giftRestaurantIds, body.active !== false);
+        giftTiers = parsed.tiers;
+        giftRestaurantIds = parsed.restaurantIds;
+      }
       catch (e) { return res.status(400).json(fail("INVALID_GIFT_OFFER", e instanceof Error ? e.message : "Invalid drink gift configuration.")); }
       if (body.active !== false && await Banner.exists({ service: "FOOD", dealType: "FOOD_GIFT_TIERS", active: true })) return res.status(409).json(fail("FOOD_GIFT_OFFER_EXISTS", "An active platform-wide Food drink offer already exists. Edit that banner instead."));
     }
@@ -2791,6 +2799,7 @@ adminRouter.post("/banners", async (req: AuthedRequest, res) => {
       linkType,
       linkTargetId: linkType === "NONE" || linkType === "PRODUCTS" ? null : String(body.linkTargetId ?? "").trim() || null,
       productIds,
+      giftRestaurantIds,
       dealType: deal.dealType,
       dealValue: deal.dealValue,
       buyQty: deal.buyQty,
@@ -2869,6 +2878,7 @@ adminRouter.patch("/banners/:id", async (req: AuthedRequest, res) => {
     const requestedDealType = String(body.dealType ?? banner.dealType ?? "NONE").toUpperCase();
     if (banner.linkType !== "PRODUCTS" && requestedDealType !== "FOOD_GIFT_TIERS") {
       banner.productIds = [] as any;
+      banner.giftRestaurantIds = [] as any;
       banner.dealType = "NONE";
       banner.dealValue = 0;
       banner.buyQty = 1;
@@ -2894,9 +2904,16 @@ adminRouter.patch("/banners/:id", async (req: AuthedRequest, res) => {
         return res.status(400).json(fail("INVALID_BUNDLE", "A fixed-price combo needs exactly 15 selected store products; Food banners cannot use this offer type."));
       }
       if (deal.dealType === "FOOD_GIFT_TIERS") {
-        try { banner.giftTiers = await parseFoodGiftTiers(body.giftTiers ?? banner.giftTiers, banner.active !== false) as any; }
+        try {
+          const parsed = await parseFoodGiftTiers(body.giftTiers ?? banner.giftTiers, body.giftRestaurantIds ?? banner.giftRestaurantIds, banner.active !== false);
+          banner.giftTiers = parsed.tiers as any;
+          banner.giftRestaurantIds = parsed.restaurantIds as any;
+        }
         catch (e) { return res.status(400).json(fail("INVALID_GIFT_OFFER", e instanceof Error ? e.message : "Invalid drink gift configuration.")); }
-      } else banner.giftTiers = [] as any;
+      } else {
+        banner.giftTiers = [] as any;
+        banner.giftRestaurantIds = [] as any;
+      }
       banner.dealType = deal.dealType;
       banner.dealValue = deal.dealValue;
       banner.buyQty = deal.buyQty;
