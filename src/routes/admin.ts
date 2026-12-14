@@ -2294,8 +2294,50 @@ adminRouter.get("/product-categories", async (req, res) => {
     const service = String(req.query.service ?? "");
     const filter: Record<string, unknown> = {};
     if (service) filter.service = service;
-    const rows = await CatalogCategory.find(filter).sort({ service: 1, sortOrder: 1, label: 1 }).lean();
-    res.json(ok({ categories: rows.map(catalogCategoryDTO) }));
+    const [rows, productCategories] = await Promise.all([
+      CatalogCategory.find(filter).sort({ service: 1, sortOrder: 1, label: 1 }).lean(),
+      Product.aggregate([
+        { $match: { ...(service ? { service } : {}), category: { $type: "string", $ne: "" } } },
+        { $group: { _id: { service: "$service", key: "$category" }, imageUrl: { $first: "$imageUrl" } } },
+        { $sort: { "_id.service": 1, "_id.key": 1 } },
+      ]).option({ maxTimeMS: 8000 }),
+    ]);
+
+    // Customer shelves include categories directly from products so older
+    // catalogs don't require a separate category document for every key.
+    // Return the same product-derived categories to Admin so each shelf can
+    // be selected and its products managed there too.
+    const categories = new Map<string, any>();
+    for (const row of rows as any[]) {
+      const key = `${row.service}:${row.key}`;
+      categories.set(key, { ...row, imageUrl: documentImageUrl(row) });
+    }
+    for (const row of productCategories as any[]) {
+      const rowService = String(row._id.service);
+      const rowKey = String(row._id.key);
+      const key = `${rowService}:${rowKey}`;
+      const saved = categories.get(key);
+      if (saved) {
+        if (!saved.imageUrl) saved.imageUrl = documentImageUrl({ imageUrl: row.imageUrl });
+        continue;
+      }
+      categories.set(key, {
+        _id: `product-category:${key}`,
+        service: rowService,
+        key: rowKey,
+        label: rowKey.replace(/([a-z0-9])([A-Z])/g, "$1 $2").replace(/[_-]+/g, " ").replace(/\b\w/g, (c: string) => c.toUpperCase()),
+        imageUrl: documentImageUrl({ imageUrl: row.imageUrl }),
+        sortOrder: 10_000,
+        source: "product",
+      });
+    }
+
+    const result = [...categories.values()].sort((a, b) => a.service.localeCompare(b.service) || a.sortOrder - b.sortOrder || a.label.localeCompare(b.label));
+    res.json(ok({ categories: result.map((category) => ({
+      id: String(category._id), service: category.service, key: category.key,
+      label: category.label, imageUrl: category.imageUrl ?? null,
+      sortOrder: category.sortOrder ?? 0, ...(category.source ? { source: category.source } : {}),
+    })) }));
   } catch (e) {
     res.status(500).json(fail("CATEGORIES_UNAVAILABLE", e instanceof Error ? e.message : "Unable to load categories"));
   }
