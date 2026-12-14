@@ -26,6 +26,7 @@ import { startDeliveryAutoCancel } from "./lib/deliveryAutoCancel.js";
 import { startReservationWatchdog } from "./lib/inventory.js";
 import { corsOrigin } from "./lib/cors.js";
 import { requestLog } from "./lib/requestLog.js";
+import { getLegacyCommerceAsset } from "./lib/s3.js";
 
 dotenv.config();
 // Local secrets can be split from the Atlas connection file. Both files are
@@ -143,6 +144,27 @@ app.get("/health", async (_req, res) => {
   const mongoose = await import("mongoose");
   const states = ["disconnected", "connected", "connecting", "disconnecting"];
   res.json(ok({ status: "up", database: dbName(), mongo: states[mongoose.default.connection.readyState] ?? "unknown" }));
+});
+
+// Older catalog records store image URLs under this API path. Serve only
+// simple image filenames from the existing commerce asset prefixes in S3.
+app.get("/api/v1/commerce/assets/:filename", async (req, res) => {
+  const filename = String(req.params.filename ?? "");
+  if (!/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,200}$/.test(filename) || !/\.(?:avif|gif|jpe?g|png|webp)$/i.test(filename)) {
+    return res.status(404).json(fail("ASSET_NOT_FOUND", "Image not found."));
+  }
+  try {
+    const asset = await getLegacyCommerceAsset(filename);
+    if (!asset || !/^image\/(?:avif|gif|jpeg|png|webp)$/i.test(asset.contentType)) {
+      return res.status(404).json(fail("ASSET_NOT_FOUND", "Image not found."));
+    }
+    res.setHeader("Cache-Control", "public, max-age=3600, stale-while-revalidate=86400");
+    res.setHeader("X-Content-Type-Options", "nosniff");
+    res.type(asset.contentType).send(asset.buffer);
+  } catch (error) {
+    console.error("Legacy catalog image lookup failed:", error instanceof Error ? error.message : error);
+    res.status(503).json(fail("ASSET_UNAVAILABLE", "Image storage is temporarily unavailable."));
+  }
 });
 
 app.use("/api/v1/auth", authRouter);

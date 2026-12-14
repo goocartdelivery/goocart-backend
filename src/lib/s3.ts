@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { PutObjectCommand, S3Client } from "@aws-sdk/client-s3";
+import { GetObjectCommand, PutObjectCommand, S3Client } from "@aws-sdk/client-s3";
 
 const BANNER_SERVICES = ["FOOD", "GROCERY", "VEGETABLES", "MART", "MEDICINE", "BIKE_TAXI", "PARCEL"] as const;
 export type BannerServiceKey = (typeof BANNER_SERVICES)[number];
@@ -43,6 +43,31 @@ export function publicObjectUrl(key: string): string {
   const bucket = requireEnv("AWS_BUCKET");
   const region = requireEnv("AWS_REGION");
   return `https://${bucket}.s3.${region}.amazonaws.com/${key}`;
+}
+
+/** Read legacy commerce image files from the existing bucket for old API URLs. */
+export async function getLegacyCommerceAsset(filename: string): Promise<{ buffer: Buffer; contentType: string } | null> {
+  const bucket = requireEnv("AWS_BUCKET");
+  const keys = [
+    `commerce/assets/${filename}`,
+    `assets/${filename}`,
+    `catalog-assets/${filename}`,
+    `uploads/${filename}`,
+    filename,
+  ];
+  for (const key of keys) {
+    try {
+      const object = await s3Client().send(new GetObjectCommand({ Bucket: bucket, Key: key }));
+      if (!object.Body) continue;
+      return { buffer: Buffer.from(await object.Body.transformToByteArray()), contentType: object.ContentType || "application/octet-stream" };
+    } catch (error) {
+      const code = (error as { name?: string; $metadata?: { httpStatusCode?: number } })?.name;
+      const status = (error as { $metadata?: { httpStatusCode?: number } })?.$metadata?.httpStatusCode;
+      if (code === "NoSuchKey" || code === "NotFound" || status === 404) continue;
+      throw error;
+    }
+  }
+  return null;
 }
 
 /**
