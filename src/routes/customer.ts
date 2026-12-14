@@ -296,6 +296,7 @@ customerRouter.post("/support-tickets", requireAuth, async (req: AuthedRequest, 
 // --- Grocery, vegetables, mart, bike taxi and parcel ---------------------
 
 const SERVICE_NAMES: Record<string, string> = {
+  FOOD: "Food",
   GROCERY: "Grocery",
   VEGETABLES: "Vegetables",
   MART: "Mart",
@@ -489,17 +490,21 @@ customerRouter.get("/services/:key/categories", async (req, res) => {
       { $match: { service, category: { $type: "string", $ne: "" } } },
       { $group: { _id: "$category", imageUrl: { $first: "$imageUrl" } } },
       { $sort: { _id: 1 } },
-    ]).option({ maxTimeMS: 8000 }), service === "Food" ? Restaurant.find({ cuisines: { $exists: true, $ne: [] } }, { cuisines: 1 }).lean() : Promise.resolve([])]);
+    ]).option({ maxTimeMS: 8000 }), service === "Food" ? Restaurant.find({ cuisines: { $exists: true, $ne: [] } }, { cuisines: 1, imageUrl: 1 }).lean() : Promise.resolve([])]);
     const categories = new Map(saved.map((row: any) => [row.key, { key: row.key, label: row.label, imageUrl: row.imageUrl ?? null }]));
     for (const row of productRows as any[]) {
       if (categories.has(row._id)) continue;
       categories.set(row._id, { key: row._id, label: String(row._id).replace(/([a-z0-9])([A-Z])/g, "$1 $2").replace(/[_-]+/g, " ").replace(/\b\w/g, (c: string) => c.toUpperCase()), imageUrl: row.imageUrl ?? null });
     }
-    for (const restaurant of restaurants as { cuisines?: string[] }[]) {
+    for (const restaurant of restaurants as { cuisines?: string[]; imageUrl?: string | null }[]) {
       for (const cuisine of restaurant.cuisines ?? []) {
         const label = cuisine.trim();
         const key = label.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "");
-        if (key && !categories.has(key)) categories.set(key, { key, label, imageUrl: null });
+        if (key) {
+          const previous = categories.get(key) as { key: string; label: string; imageUrl: string | null } | undefined;
+          if (!previous) categories.set(key, { key, label, imageUrl: restaurant.imageUrl ?? null });
+          else if (!previous.imageUrl && restaurant.imageUrl) categories.set(key, { ...previous, imageUrl: restaurant.imageUrl });
+        }
       }
     }
     res.json(ok({ categories: [...categories.values()] }));
