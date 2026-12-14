@@ -1,10 +1,12 @@
 import { Router } from "express";
-import { FoodItem, Restaurant } from "../models.js";
+import { FoodItem, Order, Restaurant, VendorSettlement } from "../models.js";
 import { requireRole, canVendor, hasVendorPermission, type AuthedRequest } from "../lib/auth.js";
 import { ok, fail } from "../lib/http.js";
 import { toFoodItemDTO, toRestaurantDTO } from "./catalog.js";
 import { createFoodItem, updateFoodItem, MenuItemError } from "../lib/menuItems.js";
 import { computeVendorStats } from "../lib/vendorStats.js";
+import { getPricingSettings } from "../lib/pricingSettings.js";
+import { financialsForVendorOrders, settlementPeriod, type SettlementFrequency } from "../lib/vendorSettlement.js";
 
 export const vendorRouter = Router();
 vendorRouter.use(requireRole(canVendor, "Vendor access required"));
@@ -160,6 +162,8 @@ vendorRouter.get("/dashboard", async (req: AuthedRequest, res) => {
         location: restaurant.area ?? "",
         imageUrl: restaurant.imageUrl ?? null,
         isAcceptingOrders: restaurant.isOpen ?? true,
+        settlementFrequency: restaurant.settlementFrequency ?? "WEEKLY",
+        commissionPercent: restaurant.commissionPercent ?? (await getPricingSettings()).vendorCommissionPercent,
       },
       stats: {
         // Backward-compatible flat keys (home screen + orders reuse these).
@@ -181,5 +185,39 @@ vendorRouter.get("/dashboard", async (req: AuthedRequest, res) => {
     }, "Dashboard loaded"));
   } catch (e) {
     res.status(500).json(fail("DASHBOARD_UNAVAILABLE", e instanceof Error ? e.message : "Unable to load dashboard"));
+  }
+});
+
+vendorRouter.get("/settlements", requireVendorPermission("CAN_VIEW_REPORTS", "You don't have permission to view vendor settlements."), async (req: AuthedRequest, res) => {
+  try {
+    const restaurant = await ownedRestaurant(req.user!);
+    if (!restaurant) return res.status(404).json(fail("NOT_ASSIGNED", "No restaurant is linked to your account yet."));
+    const pricing = await getPricingSettings();
+    const [orders, payouts] = await Promise.all([
+      Order.find({ restaurantId: restaurant._id, status: "DELIVERED" }).sort({ updatedAt: -1 }).limit(5000).lean(),
+      VendorSettlement.find({ vendorId: restaurant._id }).sort({ paidAt: -1 }).limit(500).lean(),
+    ]);
+    const financials = await financialsForVendorOrders(orders, restaurant.commissionPercent ?? pricing.vendorCommissionPercent);
+    const group = (frequency: SettlementFrequency) => {
+      const rows = new Map<string, any>();
+      for (const order of financials) {
+        const period = settlementPeriod(new Date(order.deliveredAt), frequency);
+        const row = rows.get(period.key) ?? { key: period.key, start: period.start.toISOString(), end: period.end.toISOString(), orders: 0, merchandiseValue: 0, discounts: 0, commission: 0, payable: 0, paid: 0, pending: 0 };
+        row.orders += 1; row.merchandiseValue += order.merchandiseValue; row.discounts += order.discounts; row.commission += order.commission; row.payable += order.payable; row.paid += order.paid; row.pending += order.pending;
+        rows.set(period.key, row);
+      }
+      return [...rows.values()].sort((a, b) => b.start.localeCompare(a.start));
+    };
+    res.json(ok({
+      frequency: (restaurant.settlementFrequency ?? "WEEKLY") as SettlementFrequency,
+      commissionPercent: restaurant.commissionPercent ?? pricing.vendorCommissionPercent,
+      orders: financials,
+      daily: group("DAILY"),
+      weekly: group("WEEKLY"),
+      payouts: payouts.map((payout: any) => ({ id: String(payout._id), frequency: payout.frequency, periodKey: payout.periodKey, amount: payout.payoutAmount, paymentMethod: payout.paymentMethod, paymentReference: payout.paymentReference, notes: payout.notes, paidAt: payout.paidAt, orders: payout.orderAllocations?.length ?? 0 })),
+      totals: financials.reduce((totals, row) => ({ merchandiseValue: totals.merchandiseValue + row.merchandiseValue, discounts: totals.discounts + row.discounts, commission: totals.commission + row.commission, payable: totals.payable + row.payable, paid: totals.paid + row.paid, pending: totals.pending + row.pending }), { merchandiseValue: 0, discounts: 0, commission: 0, payable: 0, paid: 0, pending: 0 }),
+    }));
+  } catch (error) {
+    res.status(500).json(fail("SETTLEMENTS_UNAVAILABLE", error instanceof Error ? error.message : "Unable to load settlements"));
   }
 });

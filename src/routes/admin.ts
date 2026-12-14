@@ -1,7 +1,7 @@
 import { Router } from "express";
 import multer from "multer";
 import crypto from "node:crypto";
-import { AuditLog, Banner, Branch, CatalogCategory, CatalogServiceCategory, Coupon, FoodItem, Order, PricingRule, Product, Restaurant, ServiceOrder, Session, Setting, SubscriptionPlan, SupportTicket, Tenant, User, nextSequence } from "../models.js";
+import { AuditLog, Banner, Branch, CatalogCategory, CatalogServiceCategory, Coupon, FoodItem, Order, PricingRule, Product, Restaurant, ServiceOrder, Session, Setting, SubscriptionPlan, SupportTicket, Tenant, User, VendorSettlement, nextSequence } from "../models.js";
 import { canAdmin, canTelecaller, hashPassword, revokeAllSessions, type AuthedRequest } from "../lib/auth.js";
 import { ok, fail } from "../lib/http.js";
 import { isBannerService, uploadBannerImage, uploadCatalogImage } from "../lib/s3.js";
@@ -23,6 +23,7 @@ import { createFoodItem, updateFoodItem, MenuItemError } from "../lib/menuItems.
 import { EMAIL_RE, PHONE_RE, escapeRegex, normalizePhoneNumber } from "../lib/http.js";
 import { sendWelcomeEmail } from "../lib/email.js";
 import { writeAuditLog } from "../lib/audit.js";
+import { financialsForVendorOrders, orderDeliveredAt, settlementPeriod, type SettlementFrequency } from "../lib/vendorSettlement.js";
 
 export const adminRouter = Router();
 
@@ -234,7 +235,7 @@ adminRouter.get("/restaurants", async (req, res) => {
     // each restaurant's own commissionPercent override when set.
     const stats = await Order.aggregate([
       { $match: { status: "DELIVERED" } },
-      { $group: { _id: "$restaurantId", orders: { $sum: 1 }, value: { $sum: { $ifNull: ["$bill.total", "$total"] } }, netFood: { $sum: { $subtract: [{ $ifNull: ["$bill.itemTotal", 0] }, { $add: [{ $ifNull: ["$bill.restaurantDiscount", 0] }, { $ifNull: ["$bill.couponDiscount", 0] }] }] } } } },
+      { $group: { _id: "$restaurantId", orders: { $sum: 1 }, value: { $sum: { $ifNull: ["$bill.total", "$total"] } }, merchandiseValue: { $sum: { $ifNull: ["$bill.itemTotal", 0] } } } },
     ]);
     const statsById = new Map(stats.map((s: any) => [String(s._id), s]));
 
@@ -250,10 +251,11 @@ adminRouter.get("/restaurants", async (req, res) => {
             address: r.address ?? "",
             businessType: r.businessType ?? null,
             commissionPercent: r.commissionPercent ?? null,
+            settlementFrequency: r.settlementFrequency ?? "WEEKLY",
             effectiveCommissionPercent: commissionPercent,
             totalOrders: stat?.orders ?? 0,
             totalOrderValue: Math.round(stat?.value ?? 0),
-            commissionPayout: Math.round(Math.max(0, stat?.netFood ?? 0) * commissionPercent / 100),
+            commissionPayout: Math.round(Math.max(0, stat?.merchandiseValue ?? 0) * commissionPercent / 100),
             owner: owner ? { id: String(r.ownerUserId), name: owner.name ?? "Unknown", email: owner.email ?? "", phone: owner.phone ?? null, username: owner.username ?? null } : null,
           };
         }),
@@ -348,6 +350,7 @@ adminRouter.post("/restaurants", async (req: AuthedRequest, res) => {
       pan: body.pan ?? null,
       bankDetails: body.bankDetails ?? null,
       commissionPercent,
+      settlementFrequency: ["PER_ORDER", "DAILY", "WEEKLY"].includes(String(body.settlementFrequency)) ? String(body.settlementFrequency) : "WEEKLY",
       openingTime: body.openingTime ?? null,
       closingTime: body.closingTime ?? null,
       serviceRadiusKm: Number(body.serviceRadiusKm) || 8,
@@ -394,7 +397,7 @@ adminRouter.post("/restaurants", async (req: AuthedRequest, res) => {
   }
 });
 
-const EDITABLE_RESTAURANT_FIELDS = ["name", "imageUrl", "area", "address", "businessType", "gst", "pan", "bankDetails", "commissionPercent", "openingTime", "closingTime", "serviceRadiusKm", "autoAcceptanceMode", "temporaryBusyMode", "maxSimultaneousOrders", "averagePreparationMinutes", "maximumQueue", "branchId"];
+const EDITABLE_RESTAURANT_FIELDS = ["name", "imageUrl", "area", "address", "businessType", "gst", "pan", "bankDetails", "commissionPercent", "settlementFrequency", "openingTime", "closingTime", "serviceRadiusKm", "autoAcceptanceMode", "temporaryBusyMode", "maxSimultaneousOrders", "averagePreparationMinutes", "maximumQueue", "branchId"];
 
 adminRouter.patch("/restaurants/:id", async (req: AuthedRequest, res) => {
   try {
@@ -410,6 +413,9 @@ adminRouter.patch("/restaurants/:id", async (req: AuthedRequest, res) => {
     if (req.body?.commissionPercent !== undefined && req.body.commissionPercent !== null) {
       const commissionPercent = Number(req.body.commissionPercent);
       if (!Number.isFinite(commissionPercent) || commissionPercent < 0 || commissionPercent > 100) return res.status(400).json(fail("INVALID_COMMISSION", "Commission rate must be between 0 and 100."));
+    }
+    if (req.body?.settlementFrequency !== undefined && !["PER_ORDER", "DAILY", "WEEKLY"].includes(String(req.body.settlementFrequency))) {
+      return res.status(400).json(fail("INVALID_SETTLEMENT_FREQUENCY", "Settlement frequency must be per order, daily, or weekly."));
     }
 
     const hasLatitude = req.body?.latitude !== undefined;
@@ -1713,11 +1719,13 @@ adminRouter.patch("/support-tickets/:id/status", async (req: AuthedRequest, res)
 
 adminRouter.get("/finance", async (_req, res) => {
   try {
-    const [foodOrders, serviceOrders, currentPricing] = await Promise.all([
+    const [foodOrders, serviceOrders, currentPricing, restaurants] = await Promise.all([
       Order.find({}, { orderNumber: 1, restaurantId: 1, restaurantName: 1, status: 1, paymentStatus: 1, bill: 1, createdAt: 1 }).lean(),
       ServiceOrder.find({}, { reference: 1, service: 1, vendorId: 1, vendorName: 1, status: 1, total: 1, details: 1, createdAt: 1 }).lean(),
       getPricingSettings(),
+      Restaurant.find({}, { commissionPercent: 1 }).lean(),
     ]);
+    const commissionByRestaurant = new Map((restaurants as any[]).map((restaurant) => [String(restaurant._id), restaurant.commissionPercent]));
 
     const successful = new Set(["DELIVERED", "COMPLETED"]);
     const cancelled = new Set(["VENDOR_REJECTED", "CANCELLED_BY_CUSTOMER", "CANCELLED_BY_ADMIN", "AUTO_CANCELLED", "CANCELLED"]);
@@ -1729,7 +1737,8 @@ adminRouter.get("/finance", async (_req, res) => {
       const netFood = Math.max(0, Number(bill.itemTotal ?? 0) - Number(bill.restaurantDiscount ?? 0) - Number(bill.couponDiscount ?? 0));
       const hasSnapshot = bill.vendorPayable !== undefined && bill.vendorCommission !== undefined && bill.deliveryPartnerPayout !== undefined;
       if (!hasSnapshot) legacyEstimatedOrders += 1;
-      const vendorCommission = hasSnapshot ? Number(bill.vendorCommission ?? 0) : Math.round(netFood * currentPricing.vendorCommissionPercent / 100);
+      const commissionPercent = commissionByRestaurant.get(String(order.restaurantId)) ?? currentPricing.vendorCommissionPercent;
+      const vendorCommission = hasSnapshot ? Number(bill.vendorCommission ?? 0) : Math.round(Number(bill.itemTotal ?? 0) * commissionPercent / 100);
       const vendorPayable = hasSnapshot ? Number(bill.vendorPayable ?? 0) : Math.max(0, netFood - vendorCommission);
       const partnerPayout = hasSnapshot ? Number(bill.deliveryPartnerPayout ?? 0) : currentPricing.deliveryPartnerPayout;
       const platformGross = Number(bill.platformFee ?? 0) + Number(bill.deliveryFee ?? 0) + vendorCommission;
@@ -1737,7 +1746,9 @@ adminRouter.get("/finance", async (_req, res) => {
         id: String(order._id), reference: order.orderNumber, service: "Food", vendorId: String(order.restaurantId), vendorName: order.restaurantName,
         status: order.status, total: Number(bill.total ?? 0), itemTotal: Number(bill.itemTotal ?? 0), discounts: Number(bill.restaurantDiscount ?? 0) + Number(bill.couponDiscount ?? 0),
         taxes: Number(bill.taxes ?? 0), platformFees: Number(bill.platformFee ?? 0) + Number(bill.deliveryFee ?? 0), vendorCommission, vendorPayable,
-        partnerPayout, platformGross, platformNet: platformGross - partnerPayout, completed: successful.has(order.status), cancelled: cancelled.has(order.status), createdAt: order.createdAt,
+        partnerPayout, platformGross, platformNet: platformGross - partnerPayout,
+        vendorPaid: Number(bill.settlementPaid ?? 0), vendorPending: Math.max(0, vendorPayable - Number(bill.settlementPaid ?? 0)),
+        completed: successful.has(order.status), cancelled: cancelled.has(order.status), createdAt: order.createdAt,
       });
     }
 
@@ -1756,6 +1767,7 @@ adminRouter.get("/finance", async (_req, res) => {
         status: order.status, total: Number(order.total ?? 0), itemTotal: subtotal, discounts: Number(details.discounts ?? 0), taxes: Number(details.taxes ?? 0),
         platformFees, vendorCommission: Number(details.vendorCommission ?? 0), vendorPayable, partnerPayout,
         platformGross: platformFees + Number(details.vendorCommission ?? 0), platformNet: platformFees + Number(details.vendorCommission ?? 0) - partnerPayout,
+        vendorPaid: 0, vendorPending: 0,
         completed: successful.has(order.status), cancelled: cancelled.has(order.status), createdAt: order.createdAt,
       });
     }
@@ -1768,9 +1780,9 @@ adminRouter.get("/finance", async (_req, res) => {
       const service = byServiceMap.get(row.service) ?? { service: row.service, orders: 0, customerRevenue: 0, platformNetRevenue: 0, vendorPayable: 0, partnerPayout: 0 };
       service.orders += 1; service.customerRevenue += row.total; service.platformNetRevenue += row.platformNet; service.vendorPayable += row.vendorPayable; service.partnerPayout += row.partnerPayout;
       byServiceMap.set(row.service, service);
-      if (row.vendorId) {
-        const vendor = vendorMap.get(row.vendorId) ?? { vendorId: row.vendorId, vendorName: row.vendorName || "Vendor", orders: 0, grossFoodSales: 0, commission: 0, payable: 0 };
-        vendor.orders += 1; vendor.grossFoodSales += row.itemTotal; vendor.commission += row.vendorCommission; vendor.payable += row.vendorPayable;
+      if (row.vendorId && row.service === "Food") {
+        const vendor = vendorMap.get(row.vendorId) ?? { vendorId: row.vendorId, vendorName: row.vendorName || "Vendor", orders: 0, grossFoodSales: 0, commission: 0, payable: 0, paid: 0, pending: 0 };
+        vendor.orders += 1; vendor.grossFoodSales += row.itemTotal; vendor.commission += row.vendorCommission; vendor.payable += row.vendorPayable; vendor.paid += row.vendorPaid; vendor.pending += row.vendorPending;
         vendorMap.set(row.vendorId, vendor);
       }
     }
@@ -1781,15 +1793,106 @@ adminRouter.get("/finance", async (_req, res) => {
         pendingOrders: rows.filter((row) => !row.completed && !row.cancelled).length,
         cancelledOrders: rows.filter((row) => row.cancelled).length,
         customerRevenue: sum("total"), merchandiseValue: sum("itemTotal"), discounts: sum("discounts"), taxes: sum("taxes"),
-        platformGrossRevenue: sum("platformGross"), platformNetRevenue: sum("platformNet"), vendorPayable: sum("vendorPayable"), partnerPayable: sum("partnerPayout"),
+        platformGrossRevenue: sum("platformGross"), platformNetRevenue: sum("platformNet"), vendorPayable: sum("vendorPayable"), vendorPaid: sum("vendorPaid"), vendorPending: sum("vendorPending"), partnerPayable: sum("partnerPayout"),
         legacyEstimatedOrders,
       },
       byService: [...byServiceMap.values()].sort((a, b) => b.customerRevenue - a.customerRevenue),
-      vendorSettlements: [...vendorMap.values()].sort((a, b) => b.payable - a.payable),
+      vendorSettlements: [...vendorMap.values()].sort((a, b) => b.pending - a.pending),
       recent: rows.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()).slice(0, 100),
     }));
   } catch (e) {
     res.status(500).json(fail("FINANCE_UNAVAILABLE", e instanceof Error ? e.message : "Unable to calculate finance"));
+  }
+});
+
+adminRouter.get("/finance/settlements/:vendorId", async (req: AuthedRequest, res) => {
+  if (!canAdmin(req.user!)) return res.status(403).json(fail("FORBIDDEN", "Only Super Admin can view and record vendor payouts."));
+  try {
+    const restaurant: any = await Restaurant.findById(req.params.vendorId).lean();
+    if (!restaurant) return res.status(404).json(fail("VENDOR_NOT_FOUND", "Vendor not found."));
+    const [orders, payouts, pricing] = await Promise.all([
+      Order.find({ restaurantId: restaurant._id, status: "DELIVERED" }).sort({ updatedAt: -1 }).limit(5000).lean(),
+      VendorSettlement.find({ vendorId: restaurant._id }).sort({ paidAt: -1 }).limit(1000).lean(),
+      getPricingSettings(),
+    ]);
+    const rows = await financialsForVendorOrders(orders, restaurant.commissionPercent ?? pricing.vendorCommissionPercent);
+    res.json(ok({
+      vendor: { id: String(restaurant._id), name: restaurant.name, commissionPercent: restaurant.commissionPercent ?? pricing.vendorCommissionPercent, settlementFrequency: restaurant.settlementFrequency ?? "WEEKLY" },
+      orders: rows,
+      payouts: payouts.map((payout: any) => ({ id: String(payout._id), frequency: payout.frequency, periodKey: payout.periodKey, payoutAmount: payout.payoutAmount, paymentMethod: payout.paymentMethod, paymentReference: payout.paymentReference, notes: payout.notes, paidAt: payout.paidAt, orderAllocations: payout.orderAllocations })),
+      totals: rows.reduce((totals: any, row: any) => ({ merchandiseValue: totals.merchandiseValue + row.merchandiseValue, discounts: totals.discounts + row.discounts, commission: totals.commission + row.commission, payable: totals.payable + row.payable, paid: totals.paid + row.paid, pending: totals.pending + row.pending }), { merchandiseValue: 0, discounts: 0, commission: 0, payable: 0, paid: 0, pending: 0 }),
+    }));
+  } catch (error) {
+    res.status(500).json(fail("SETTLEMENTS_UNAVAILABLE", error instanceof Error ? error.message : "Unable to load vendor settlements"));
+  }
+});
+
+adminRouter.post("/finance/settlements", async (req: AuthedRequest, res) => {
+  if (!canAdmin(req.user!)) return res.status(403).json(fail("FORBIDDEN", "Only Super Admin can record vendor payouts."));
+  const body = req.body ?? {};
+  const vendorId = String(body.vendorId ?? "");
+  const frequency = String(body.frequency ?? "") as SettlementFrequency;
+  const orderIds = [...new Set(Array.isArray(body.orderIds) ? body.orderIds.map(String).filter(Boolean) : [])];
+  const paymentMethod = String(body.paymentMethod ?? "");
+  const paymentReference = String(body.paymentReference ?? "").trim().slice(0, 120) || null;
+  const notes = String(body.notes ?? "").trim().slice(0, 500);
+  if (!vendorId || !["PER_ORDER", "DAILY", "WEEKLY"].includes(frequency) || !orderIds.length || orderIds.length > 500) return res.status(400).json(fail("INVALID_SETTLEMENT", "Choose a vendor, settlement period, and between 1 and 500 orders."));
+  if (frequency === "PER_ORDER" && orderIds.length !== 1) return res.status(400).json(fail("INVALID_SETTLEMENT", "Per-order payouts must contain exactly one order."));
+  if (!["BANK_TRANSFER", "UPI", "CASH", "OTHER"].includes(paymentMethod)) return res.status(400).json(fail("INVALID_PAYMENT_METHOD", "Choose a valid payment method."));
+  try {
+    const restaurant: any = await Restaurant.findById(vendorId);
+    if (!restaurant) return res.status(404).json(fail("VENDOR_NOT_FOUND", "Vendor not found."));
+    const [orders, pricing] = await Promise.all([
+      Order.find({ _id: { $in: orderIds }, restaurantId: restaurant._id, status: "DELIVERED" }).lean(),
+      getPricingSettings(),
+    ]);
+    if (orders.length !== orderIds.length) return res.status(409).json(fail("ORDERS_NOT_ELIGIBLE", "One or more orders are missing, belong to another vendor, or are not delivered."));
+    const rows = await financialsForVendorOrders(orders, restaurant.commissionPercent ?? pricing.vendorCommissionPercent);
+    const periods = rows.map((row: any) => settlementPeriod(new Date(row.deliveredAt), frequency));
+    if (new Set(periods.map((period) => period.key)).size !== 1) return res.status(400).json(fail("MIXED_SETTLEMENT_PERIOD", "Select orders from one settlement period at a time."));
+    const requestedAmount = body.amount === undefined || body.amount === null || body.amount === "" ? rows.reduce((sum: number, row: any) => sum + row.pending, 0) : Number(body.amount);
+    const available = rows.reduce((sum: number, row: any) => sum + row.pending, 0);
+    if (!Number.isFinite(requestedAmount) || requestedAmount <= 0 || requestedAmount > available) return res.status(400).json(fail("INVALID_SETTLEMENT_AMOUNT", `Payment must be greater than zero and no more than ₹${available}.`));
+    let unallocated = Math.round(requestedAmount * 100) / 100;
+    const allocations: { orderId: string; orderNumber: string; amount: number }[] = [];
+    for (const row of [...rows].sort((a: any, b: any) => a.deliveredAt.localeCompare(b.deliveredAt))) {
+      if (unallocated <= 0) break;
+      const amount = Math.min(row.pending, unallocated);
+      if (amount > 0) allocations.push({ orderId: row.orderId, orderNumber: row.orderNumber, amount: Math.round(amount * 100) / 100 });
+      unallocated = Math.round((unallocated - amount) * 100) / 100;
+    }
+    if (unallocated > 0) return res.status(409).json(fail("SETTLEMENT_BALANCE_CHANGED", "The outstanding balance changed. Refresh settlements and try again."));
+
+    const period = periods[0];
+    const periodKey = frequency === "PER_ORDER" ? rows[0].orderNumber : period.key;
+    const session = await Order.db.startSession();
+    let settlement: any = null;
+    try {
+      await session.withTransaction(async () => {
+        for (const allocation of allocations) {
+          const row: any = rows.find((item: any) => item.orderId === allocation.orderId);
+          const updated = await Order.updateOne({
+            _id: allocation.orderId, restaurantId: restaurant._id, status: "DELIVERED",
+            $expr: { $lte: [{ $add: [{ $ifNull: ["$bill.settlementPaid", 0] }, allocation.amount] }, row.payable] },
+          }, { $inc: { "bill.settlementPaid": allocation.amount } }, { session });
+          if (updated.modifiedCount !== 1) throw new Error("SETTLEMENT_BALANCE_CHANGED");
+        }
+        [settlement] = await VendorSettlement.create([{
+          tenantId: restaurant.tenantId ?? null, branchId: restaurant.branchId ?? null, vendorId: restaurant._id, vendorName: restaurant.name,
+          frequency, periodKey, periodStart: period.start, periodEnd: period.end, orderAllocations: allocations,
+          merchandiseValue: rows.reduce((sum: number, row: any) => sum + row.merchandiseValue, 0),
+          discounts: rows.reduce((sum: number, row: any) => sum + row.discounts, 0),
+          commission: rows.reduce((sum: number, row: any) => sum + row.commission, 0), payoutAmount: requestedAmount,
+          paymentMethod, paymentReference, notes, paidAt: new Date(), recordedBy: req.user!._id,
+        }], { session });
+      });
+    } finally { await session.endSession(); }
+    await audit(req, "vendor.settlement.record", "vendor_settlement", String(settlement._id), null, { vendorId, frequency, periodKey, amount: requestedAmount, paymentMethod, paymentReference, orderIds });
+    res.status(201).json(ok({ settlement: { id: String(settlement._id), payoutAmount: settlement.payoutAmount, frequency: settlement.frequency, periodKey: settlement.periodKey, paidAt: settlement.paidAt } }, "Vendor payment recorded"));
+  } catch (error) {
+    const message = error instanceof Error ? error.message : "Unable to record payment";
+    const conflict = message === "SETTLEMENT_BALANCE_CHANGED" || (error as any)?.code === 112 || (error as any)?.codeName === "WriteConflict";
+    res.status(conflict ? 409 : 500).json(fail(conflict ? "SETTLEMENT_BALANCE_CHANGED" : "SETTLEMENT_RECORD_FAILED", conflict ? "The outstanding balance changed. Refresh settlements and try again." : message));
   }
 });
 

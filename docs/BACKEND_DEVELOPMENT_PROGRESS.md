@@ -1,6 +1,6 @@
 # Backend development progress
 
-Updated 2026-12-13. Scope: the backend repository only. Sibling Admin, Customer, Vendor and Partner repositories exist on disk, but the current writable area covers only the backend repository; no client repository changes are included in this update.
+Updated 2026-12-14. This progress note records backend capabilities; the corresponding Admin and Vendor app settlement screens are maintained in their own repositories.
 
 ## Implemented in this repository
 
@@ -8,6 +8,8 @@ Updated 2026-12-13. Scope: the backend repository only. Sibling Admin, Customer,
 - Added tenant, city, branch and subscription plan data; franchise lifecycle, service entitlements, admin provisioning, and configuration history/rollback.
 - Added request tenant context and Mongoose query, aggregate and write scoping for the covered models. Tenant identity comes from the authenticated user or a validated public branch selection. Branch admins are limited to assigned branches.
 - Added tenant-aware admin/order paths, vendor association checks, catalog/service configuration resolution, tenant config API, pricing snapshots, session refresh rotation, and tenant-scoped delivery assignment lookup.
+- Vendor order APIs return item value, discounts, commission and vendor payable without customer delivery/tax/platform totals. Vendor commission is based on item menu price before discounts, and historical checkout snapshots retain each order's values.
+- Added vendor payout frequency configuration (per order/daily/weekly), vendor-only settlement summaries, and Super Admin payout recording with order-level balance tracking, transaction protection and audit records.
 - Added test coverage source for tenant query isolation and selected tenant admin routes.
 - Updated backend architecture, schema, API, permission, offer, pricing, tenant and synchronization documentation.
 
@@ -15,7 +17,7 @@ Updated 2026-12-13. Scope: the backend repository only. Sibling Admin, Customer,
 
 - Full product/inventory operations (SKU/variants, stock movement ledger, expiry and low-stock notifications) are not complete across all workflows.
 - Coupons exist, but the unified rule engine in the prompt (stacking, BOGO/combo, segments, redemption counters and transactional eligibility) is not implemented.
-- No verified payment gateway flow, wallet/ledger, partial refund processor, vendor/partner settlement or franchise revenue sharing exists. Refund-pending records are operational markers only.
+- Payout recording is a manual Admin ledger; it does not transfer money or verify bank/UPI transactions. Payment gateway flow, wallet/ledger, partial refund processor, partner settlement and franchise revenue sharing remain incomplete. Refund-pending records are operational markers only.
 - Service configuration supports inheritance and availability checks, but dedicated service-area/geofence CRUD, every tax/cancellation/commission rule, and operational coverage need further work.
 - Partner GPS, assignment and status APIs exist; incentives/penalties, full bike taxi and parcel lifecycle coverage and push delivery are incomplete.
 - JWTs were not introduced: the existing opaque hashed session-token model was retained, with atomic refresh rotation and revocation.

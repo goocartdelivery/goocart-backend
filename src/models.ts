@@ -1023,6 +1023,7 @@ const restaurantSchema = new Schema(
     // Per-vendor commission override, as a percent (0-100). null = use the
     // platform-wide default from pricing settings.
     commissionPercent: { type: Number, default: null },
+    settlementFrequency: { type: String, enum: ["PER_ORDER", "DAILY", "WEEKLY"], default: "WEEKLY" },
     openingTime: { type: String, default: null },
     closingTime: { type: String, default: null },
     serviceRadiusKm: { type: Number, default: 8 },
@@ -1175,6 +1176,7 @@ const orderSchema = new Schema(
       tip: { type: Number, default: 0 },
       vendorCommission: { type: Number, default: 0 },
       vendorPayable: { type: Number, default: 0 },
+      settlementPaid: { type: Number, default: 0, min: 0 },
       deliveryPartnerPayout: { type: Number, default: 0 },
       platformNetRevenue: { type: Number, default: 0 },
       total: Number,
@@ -1269,6 +1271,33 @@ orderSchema.index({ customerId: 1, idempotencyKey: 1 }, { unique: true, partialF
 const settingSchema = new Schema({ _id: { type: String }, value: Schema.Types.Mixed }, { versionKey: false, timestamps: true });
 const platformConfigurationSchema = new Schema({ _id: { type: String }, config: { type: Schema.Types.Mixed, default: {} }, version: { type: Number, default: 0, min: 0 } }, { versionKey: false, timestamps: true });
 const serviceConfigSchema = new Schema({ _id: { type: String }, enabled: { type: Boolean, default: true } }, { versionKey: false });
+const settlementAllocationSchema = new Schema({
+  orderId: { type: Schema.Types.ObjectId, ref: "Order", required: true },
+  orderNumber: { type: String, required: true },
+  amount: { type: Number, required: true, min: 0.01 },
+}, { _id: false });
+const vendorSettlementSchema = new Schema({
+  tenantId: { type: String, default: null, index: true },
+  branchId: { type: Schema.Types.ObjectId, ref: "Branch", default: null, index: true },
+  vendorId: { type: Schema.Types.ObjectId, ref: "Restaurant", required: true, index: true },
+  vendorName: { type: String, required: true },
+  frequency: { type: String, enum: ["PER_ORDER", "DAILY", "WEEKLY"], required: true },
+  periodKey: { type: String, required: true },
+  periodStart: { type: Date, required: true },
+  periodEnd: { type: Date, required: true },
+  orderAllocations: { type: [settlementAllocationSchema], required: true },
+  merchandiseValue: { type: Number, required: true, min: 0 },
+  discounts: { type: Number, required: true, min: 0 },
+  commission: { type: Number, required: true, min: 0 },
+  payoutAmount: { type: Number, required: true, min: 0.01 },
+  paymentMethod: { type: String, enum: ["BANK_TRANSFER", "UPI", "CASH", "OTHER"], required: true },
+  paymentReference: { type: String, default: null, maxlength: 120 },
+  notes: { type: String, default: "", maxlength: 500 },
+  paidAt: { type: Date, required: true, default: Date.now },
+  recordedBy: { type: Schema.Types.ObjectId, ref: "User", required: true },
+}, opts);
+vendorSettlementSchema.index({ vendorId: 1, paidAt: -1 });
+vendorSettlementSchema.index({ "orderAllocations.orderId": 1 });
 const auditLogSchema = new Schema(
   {
     tenantId: { type: String, default: null, index: true },
@@ -1781,7 +1810,7 @@ function installTenantQueryGuard(schema: mongoose.Schema) {
   });
 }
 
-for (const schema of [userSchema, restaurantSchema, foodItemSchema, couponSchema, orderSchema, productSchema, catalogCategorySchema, catalogServiceCategorySchema, bannerSchema, serviceOrderSchema, vendorOfferSchema, pricingRuleSchema, reservationSchema, auditLogSchema, orderRatingSchema, supportTicketSchema]) {
+for (const schema of [userSchema, restaurantSchema, foodItemSchema, couponSchema, orderSchema, productSchema, catalogCategorySchema, catalogServiceCategorySchema, bannerSchema, serviceOrderSchema, vendorOfferSchema, pricingRuleSchema, reservationSchema, auditLogSchema, orderRatingSchema, supportTicketSchema, vendorSettlementSchema]) {
   installTenantQueryGuard(schema);
 }
 
@@ -1806,6 +1835,7 @@ export const Order = model("Order", orderSchema);
 export const Setting = model("Setting", settingSchema);
 export const PlatformConfiguration = model("PlatformConfiguration", platformConfigurationSchema);
 export const ServiceConfig = model("ServiceConfig", serviceConfigSchema);
+export const VendorSettlement = model("VendorSettlement", vendorSettlementSchema);
 export const AuditLog = model("AuditLog", auditLogSchema);
 export const Counter = model("Counter", counterSchema);
 export const DeviceToken = model("DeviceToken", deviceTokenSchema);

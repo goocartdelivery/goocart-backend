@@ -63,7 +63,7 @@ const COUNTS_GROUP: Record<string, any> = {
 
 const REVENUE_GROUP: Record<string, any> = {
   _id: null,
-  revenue: { $sum: { $ifNull: ["$bill.total", 0] } },
+  revenue: { $sum: { $ifNull: ["$bill.itemTotal", 0] } },
 };
 
 function zeroCounts() {
@@ -120,7 +120,7 @@ export async function computeVendorStats(restaurantId: unknown, now: Date = new 
         seriesOrders: [{ $match: { createdAt: { $gte: startMonth } } }, { $group: { _id: "$createdDayIST", orders: { $sum: 1 } } }],
         seriesRevenue: [
           { $match: { status: { $in: ALL_COMPLETED }, revenueDate: { $gte: startMonth } } },
-          { $group: { _id: "$revenueDayIST", revenue: { $sum: { $ifNull: ["$bill.total", 0] } } } },
+          { $group: { _id: "$revenueDayIST", revenue: { $sum: { $ifNull: ["$bill.itemTotal", 0] } } } },
         ],
         topItems: [
           { $match: { status: { $nin: ALL_CANCELLED } } },

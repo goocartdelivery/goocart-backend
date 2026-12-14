@@ -371,8 +371,8 @@ ordersRouter.post("/", requireAuth, async (req: AuthedRequest, res) => {
     if (manualAcceptanceRequired) {
       const actionable = recipients.filter((r) => hasVendorPermission(r, "CAN_ACCEPT_ORDER"));
       const viewOnly = recipients.filter((r) => !hasVendorPermission(r, "CAN_ACCEPT_ORDER"));
-      void notifyUsers(actionable.map((r) => r._id), "New Order — Accept required", `${orderNumber} • ₹${bill.total} • ${lines.length} items`, { type: "ORDER_NEW", orderId: String(order._id), actionable: true }, "VENDOR");
-      void notifyUsers(viewOnly.map((r) => r._id), "New Order Received", `${orderNumber} • ₹${bill.total}`, { type: "ORDER_NEW", orderId: String(order._id), actionable: false }, "VENDOR");
+      void notifyUsers(actionable.map((r) => r._id), "New Order — Accept required", `${orderNumber} • Item value ₹${bill.itemTotal} • ${lines.length} items`, { type: "ORDER_NEW", orderId: String(order._id), actionable: true }, "VENDOR");
+      void notifyUsers(viewOnly.map((r) => r._id), "New Order Received", `${orderNumber} • Item value ₹${bill.itemTotal}`, { type: "ORDER_NEW", orderId: String(order._id), actionable: false }, "VENDOR");
     } else {
       void notifyUsers(recipients.map((r) => r._id), "New Order Received", `${orderNumber} • Automatically Accepted`, { type: "ORDER_AUTO_ACCEPTED", orderId: String(order._id) }, "VENDOR");
       void notifyNearbyPartnersOrderAccepted(order.toObject()).catch((error) => console.error("[delivery] partner pre-alert failed", error));
@@ -769,7 +769,19 @@ export function toOrderDTO(o: any, viewer: any) {
     paymentStatus: o.paymentStatus,
     couponCode: o.couponCode,
     instructions: o.instructions ?? [],
-    bill: o.bill,
+    // Vendors see merchandise sales and their own commission/net payout only.
+    // Customer delivery, tax, platform charges and the customer grand total
+    // must never be presented as vendor earnings.
+    bill: canVendor(viewer)
+      ? {
+          itemTotal: Number(o.bill?.itemTotal ?? 0),
+          restaurantDiscount: Number(o.bill?.restaurantDiscount ?? 0),
+          couponDiscount: Number(o.bill?.couponDiscount ?? 0),
+          vendorCommission: Number(o.bill?.vendorCommission ?? 0),
+          vendorPayable: Number(o.bill?.vendorPayable ?? 0),
+          settlementPaid: Number(o.bill?.settlementPaid ?? 0),
+        }
+      : o.bill,
     deliveryAddress: o.deliveryAddress,
     deliveryOtp: seesOtp ? o.deliveryOtp : null,
     pickupOtp: seesPickupOtp ? o.pickupOtp : null,

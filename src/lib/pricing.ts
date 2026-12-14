@@ -73,7 +73,10 @@ export function calculateBill(lines: PricedLine[], coupon: CouponRule | null, ti
   const safeTip = Number.isFinite(tip) && tip > 0 ? Math.round(tip) : 0;
   // Commission and payouts are snapshotted on the order so changing admin
   // pricing later never rewrites historical settlements.
-  const vendorCommission = Math.round(taxableBase * (settings.vendorCommissionPercent / 100));
+  // Commission is charged on merchandise at menu price only. Delivery,
+  // platform fees and tax are excluded; item discounts still reduce the
+  // vendor's payout, while not changing the commission base.
+  const vendorCommission = Math.round(itemTotal * (settings.vendorCommissionPercent / 100));
   const vendorPayable = Math.max(0, taxableBase - vendorCommission);
   const deliveryPartnerPayout = Math.round(settings.deliveryPartnerPayout);
   const platformNetRevenue = Math.round(settings.platformFee + deliveryFee + vendorCommission - deliveryPartnerPayout);
