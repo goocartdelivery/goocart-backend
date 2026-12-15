@@ -68,4 +68,31 @@ test("admin category image CRUD is visible in customer catalog before products e
   assert.deepEqual(customerAfterDelete.json.data.categories, []);
   const product = await Product.findOne({ name: "Test Bread" }).lean();
   assert.equal(product.category, "");
+
+  // Product-derived categories use synthetic IDs until an admin promotes them
+  // to saved category records. Editing or deleting those IDs must not send the
+  // synthetic string to Mongoose's ObjectId-based findById methods.
+  await Product.create({ service: "Grocery", vendorId: signedIn.json.data.user.id, vendorName: "Goocart", name: "Bakery Test Item", category: "bakery", price: 20, stock: 3 });
+  const derived = await request("/api/v1/admin/product-categories?service=Grocery", { token });
+  assert.equal(derived.status, 200, JSON.stringify(derived.json));
+  const virtualBakery = derived.json.data.categories.find((category) => category.key === "bakery");
+  assert.equal(virtualBakery.id, "product-category:Grocery:bakery");
+  assert.equal(virtualBakery.source, "product");
+
+  const promoted = await request(`/api/v1/admin/product-categories/${encodeURIComponent(virtualBakery.id)}`, {
+    token, method: "PATCH", body: { label: "Bakery", key: "baked-goods", imageUrl: null },
+  });
+  assert.equal(promoted.status, 200, JSON.stringify(promoted.json));
+  assert.equal(promoted.json.data.category.key, "baked-goods");
+  const renamedProduct = await Product.findOne({ name: "Bakery Test Item" }).lean();
+  assert.equal(renamedProduct.category, "baked-goods");
+
+  await Product.create({ service: "Grocery", vendorId: signedIn.json.data.user.id, vendorName: "Goocart", name: "Dairy Test Item", category: "dairy", price: 25, stock: 2 });
+  const withDairy = await request("/api/v1/admin/product-categories?service=Grocery", { token });
+  const virtualDairy = withDairy.json.data.categories.find((category) => category.key === "dairy");
+  assert.equal(virtualDairy.id, "product-category:Grocery:dairy");
+  const removed = await request(`/api/v1/admin/product-categories/${encodeURIComponent(virtualDairy.id)}`, { token, method: "DELETE" });
+  assert.equal(removed.status, 200, JSON.stringify(removed.json));
+  const uncategorizedProduct = await Product.findOne({ name: "Dairy Test Item" }).lean();
+  assert.equal(uncategorizedProduct.category, "");
 });
