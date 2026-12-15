@@ -805,7 +805,7 @@ authRouter.post("/msg91", msg91AuthLimiter, async (req, res) => {
           phoneVerifiedAt: new Date(),
         });
       } else {
-        return res.json(ok({ newUser: true, phone, accessToken }, "Complete your profile to continue"));
+        return res.json(ok({ newUser: true, phone, accessToken: mintMsg91PhoneProof(phone) }, "Complete your profile to continue"));
       }
     }
 
