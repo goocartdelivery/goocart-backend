@@ -7,6 +7,7 @@ import { geocodeAddress } from "../lib/geocode.js";
 import { autocompletePlaces, drivingDistanceKm, getDirections, getPlaceDetails } from "../lib/googlePlaces.js";
 import { getOSRMDirections } from "../lib/osrm.js";
 import { getCurrentBusinessConfig, getPricingSnapshot, getPricingSnapshotForVendor, getServicePricing, isServiceEnabled } from "../lib/pricingSettings.js";
+import { calculateDistanceDeliveryFee } from "../lib/pricing.js";
 import { reserveLines, consumeReservations, releaseReservations } from "../lib/inventory.js";
 import { applyBannerDeal, loadBannerForCheckout, recordBannerClaim } from "../lib/bannerOffers.js";
 import { getPartnerRatingSummaries } from "../lib/ratings.js";
@@ -643,7 +644,10 @@ customerRouter.post("/service-orders", requireAuth, async (req: AuthedRequest, r
     const pricing = pricingContext.pricing;
     const rawTip = Math.max(0, Math.round(Number(body.tip ?? 0)) || 0);
     const subtotal = Math.round(lines.reduce((sum, line) => sum + line.product.price * line.quantity, 0));
-    let deliveryFee = pricing.deliveryFee;
+    const deliveryDistanceKm = isStoreOrder && isValidCoordinate(body.address?.latitude, body.address?.longitude)
+      ? haversineKm({ latitude: Number(storeLocation.latitude), longitude: Number(storeLocation.longitude) }, { latitude: Number(body.address.latitude), longitude: Number(body.address.longitude) })
+      : null;
+    let deliveryFee = isStoreOrder ? calculateDistanceDeliveryFee(deliveryDistanceKm, pricing) : pricing.deliveryFee;
     let bannerDiscount = 0;
     let bannerDealLabel: string | null = null;
     const storeBannerId = String(body.bannerId ?? "").trim();
@@ -674,6 +678,7 @@ customerRouter.post("/service-orders", requireAuth, async (req: AuthedRequest, r
     const taxes = Math.round(afterDiscount * pricing.taxRatePercent / 100);
     const vendorCommission = Math.round(subtotal * pricing.vendorCommissionPercent / 100);
     const vendorPayable = Math.max(0, afterDiscount - vendorCommission);
+    const partnerPayout = Math.round(deliveryFee * pricing.defaultDeliveryPayoutPercent / 100);
     const total = afterDiscount + deliveryFee + pricing.platformFee + taxes + rawTip;
     // Reserve is atomic and all-or-nothing across every line (a Mongo
     // transaction): either the whole cart's stock is held, or none of it is
@@ -727,8 +732,10 @@ customerRouter.post("/service-orders", requireAuth, async (req: AuthedRequest, r
           tip: rawTip,
           vendorCommission,
           vendorPayable,
-          partnerPayout: pricing.deliveryPartnerPayout,
-          platformNetRevenue: deliveryFee + pricing.platformFee + vendorCommission - pricing.deliveryPartnerPayout,
+          partnerPayout,
+          partnerPayoutPercent: pricing.defaultDeliveryPayoutPercent,
+          deliveryDistanceKm,
+          platformNetRevenue: deliveryFee + pricing.platformFee + vendorCommission - partnerPayout,
           verificationCode: String(Math.floor(1000 + Math.random() * 9000)),
           reservationIds: reserved.reservations.map((r) => r.reservationId),
           ...(bannerDealLabel ? { bannerDeal: bannerDealLabel } : {}),

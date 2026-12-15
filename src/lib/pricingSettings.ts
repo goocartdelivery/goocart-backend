@@ -26,6 +26,10 @@ export async function getPricingSettings(): Promise<PricingSettings> {
   const doc: any = await PricingSettingsModel.findById(SETTINGS_ID).lean();
   const platform: PricingSettings = !doc ? { ...DEFAULT_PRICING_SETTINGS } : {
     deliveryFee: doc.deliveryFee,
+    deliveryBaseKm: doc.deliveryBaseKm ?? DEFAULT_PRICING_SETTINGS.deliveryBaseKm,
+    deliveryBaseFee: doc.deliveryBaseFee ?? doc.deliveryFee ?? DEFAULT_PRICING_SETTINGS.deliveryBaseFee,
+    deliveryAdditionalPerKm: doc.deliveryAdditionalPerKm ?? DEFAULT_PRICING_SETTINGS.deliveryAdditionalPerKm,
+    defaultDeliveryPayoutPercent: doc.defaultDeliveryPayoutPercent ?? DEFAULT_PRICING_SETTINGS.defaultDeliveryPayoutPercent,
     platformFee: doc.platformFee,
     taxRatePercent: doc.taxRatePercent,
     restaurantDiscountThreshold: doc.restaurantDiscountThreshold,

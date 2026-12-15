@@ -1,5 +1,5 @@
 import { Router } from "express";
-import { Order, ServiceOrder, User } from "../models.js";
+import { Order, PartnerSettlement, ServiceOrder, User } from "../models.js";
 import { requireRole, canPartner, type AuthedRequest } from "../lib/auth.js";
 import { ok, fail } from "../lib/http.js";
 import { estimateTravelMinutes, haversineKm, isValidCoordinate, ORDER_PREPARATION_MINUTES } from "../lib/geo.js";
@@ -29,6 +29,8 @@ const publicProfile = (u: any, rating: { rating: number; ratingCount: number }) 
   partnerRating: rating.rating,
   partnerRatingCount: rating.ratingCount,
   partnerCompletedDeliveries: u.partnerCompletedDeliveries,
+  deliveryPayoutPercent: u.deliveryPayoutPercent ?? 90,
+  settlementFrequency: u.settlementFrequency ?? "WEEKLY",
 });
 
 partnerRouter.get("/status", async (req: AuthedRequest, res) => {
@@ -166,19 +168,36 @@ partnerRouter.post("/active-delivery/release", async (req: AuthedRequest, res) =
 
 partnerRouter.get("/earnings", async (req: AuthedRequest, res) => {
   try {
-    const [completed, serviceCompleted] = await Promise.all([
+    const [completed, serviceCompleted, payments] = await Promise.all([
       Order.find({ partnerId: req.user!._id, status: "DELIVERED" }, { bill: 1, updatedAt: 1, orderNumber: 1 }).sort({ updatedAt: -1 }).lean(),
       ServiceOrder.find({ partnerId: req.user!._id, status: { $in: ["DELIVERED", "COMPLETED"] } }, { details: 1, updatedAt: 1, reference: 1 }).sort({ updatedAt: -1 }).lean(),
+      PartnerSettlement.find({ partnerId: req.user!._id }).sort({ paidAt: -1 }).limit(500).lean(),
     ]);
     const history = [
-      ...completed.map((o: any) => ({ orderNumber: o.orderNumber, amount: Number(o.bill?.deliveryPartnerPayout ?? 0), at: o.updatedAt })),
-      ...serviceCompleted.map((o: any) => ({ orderNumber: o.reference, amount: Number(o.details?.partnerPayout ?? 0), at: o.updatedAt })),
+      ...completed.map((o: any) => { const amount = Number(o.bill?.deliveryPartnerPayout ?? 0); const paid = Math.min(amount, Number(o.bill?.partnerSettlementPaid ?? 0)); return { orderNumber: o.orderNumber, amount, paid, pending: amount - paid, deliveryFee: Number(o.bill?.deliveryFee ?? 0), payoutPercent: Number(o.bill?.partnerPayoutPercent ?? 90), at: o.updatedAt }; }),
+      ...serviceCompleted.map((o: any) => { const amount = Number(o.details?.partnerPayout ?? 0); const paid = Math.min(amount, Number(o.details?.partnerSettlementPaid ?? 0)); return { orderNumber: o.reference, amount, paid, pending: amount - paid, deliveryFee: Number(o.details?.deliveryFee ?? o.details?.fare ?? 0), payoutPercent: Number(o.details?.partnerPayoutPercent ?? 0), at: o.updatedAt }; }),
     ].sort((a, b) => new Date(b.at).getTime() - new Date(a.at).getTime());
+    const dateKey = (value: Date | string) => new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Kolkata", year: "numeric", month: "2-digit", day: "2-digit" }).format(new Date(value));
+    const todayKey = dateKey(new Date());
+    const weekday = new Intl.DateTimeFormat("en-US", { timeZone: "Asia/Kolkata", weekday: "short" }).format(new Date());
+    const daysSinceMonday = ({ Mon: 0, Tue: 1, Wed: 2, Thu: 3, Fri: 4, Sat: 5, Sun: 6 } as Record<string, number>)[weekday] ?? 0;
+    const todayDate = new Date(`${todayKey}T00:00:00Z`);
+    todayDate.setUTCDate(todayDate.getUTCDate() - daysSinceMonday);
+    const weekStartKey = todayDate.toISOString().slice(0, 10);
+    const dailyEarnings = history.filter((row) => dateKey(row.at) === todayKey).reduce((sum, row) => sum + row.amount, 0);
+    const weeklyEarnings = history.filter((row) => dateKey(row.at) >= weekStartKey).reduce((sum, row) => sum + row.amount, 0);
     res.json(
       ok({
         totalDeliveries: history.length,
         totalEarnings: history.reduce((sum, row) => sum + row.amount, 0),
+        totalPaid: history.reduce((sum, row) => sum + row.paid, 0),
+        totalPending: history.reduce((sum, row) => sum + row.pending, 0),
+        deliveryPayoutPercent: Number((req.user as any).deliveryPayoutPercent ?? 90),
+        settlementFrequency: (req.user as any).settlementFrequency ?? "WEEKLY",
+        dailyEarnings,
+        weeklyEarnings,
         history: history.slice(0, 50),
+        payments: payments.map((p: any) => ({ id: String(p._id), amount: p.payoutAmount, frequency: p.frequency, paymentMethod: p.paymentMethod, paymentReference: p.paymentReference, notes: p.notes, paidAt: p.paidAt, deliveries: p.orderAllocations.length })),
       }),
     );
   } catch (e) {
@@ -246,9 +265,21 @@ partnerRouter.post("/service-jobs/:id/claim", async (req: AuthedRequest, res) =>
     if (!isValidCoordinate(partner.currentLatitude, partner.currentLongitude) || !Number.isFinite(locationAge) || locationAge < -10_000 || locationAge > PARTNER_LOCATION_MAX_AGE_MS) {
       return res.status(409).json(fail("FRESH_LOCATION_REQUIRED", "Refresh your GPS location before accepting this job."));
     }
+    const jobDetailsForPayout: any = await ServiceOrder.findById(req.params.id, { service: 1, details: 1 }).lean();
+    const partnerPayoutPercent = Number(partner.deliveryPayoutPercent ?? 90);
+    const isStoreDelivery = ["Grocery", "Vegetables", "Mart", "Medicine", "Meat"].includes(String(jobDetailsForPayout?.service));
     const job = await ServiceOrder.findOneAndUpdate(
       { _id: req.params.id, partnerId: null, status: "READY_FOR_PICKUP" },
-      { $set: { partnerId: partner._id, partnerName: partner.name, status: "PARTNER_ASSIGNED" } },
+      { $set: {
+        partnerId: partner._id,
+        partnerName: partner.name,
+        status: "PARTNER_ASSIGNED",
+        ...(isStoreDelivery ? {
+          "details.partnerPayoutPercent": partnerPayoutPercent,
+          "details.partnerPayout": Math.round(Number(jobDetailsForPayout?.details?.deliveryFee ?? 0) * partnerPayoutPercent / 100),
+          "details.platformNetRevenue": Number(jobDetailsForPayout?.details?.deliveryFee ?? 0) + Number(jobDetailsForPayout?.details?.platformFee ?? 0) + Number(jobDetailsForPayout?.details?.vendorCommission ?? 0) - Math.round(Number(jobDetailsForPayout?.details?.deliveryFee ?? 0) * partnerPayoutPercent / 100),
+        } : {}),
+      } },
       { new: true },
     );
     if (!job) return res.status(409).json(fail("JOB_ALREADY_ASSIGNED", "This job was already accepted by another partner."));

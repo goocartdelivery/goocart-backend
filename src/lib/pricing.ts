@@ -6,6 +6,10 @@
 
 export const DEFAULT_PRICING_SETTINGS: PricingSettings = {
   deliveryFee: 30,
+  deliveryBaseKm: 3,
+  deliveryBaseFee: 30,
+  deliveryAdditionalPerKm: 8,
+  defaultDeliveryPayoutPercent: 90,
   platformFee: 8,
   taxRatePercent: 5,
   restaurantDiscountThreshold: 300,
@@ -16,6 +20,10 @@ export const DEFAULT_PRICING_SETTINGS: PricingSettings = {
 
 export type PricingSettings = {
   deliveryFee: number;
+  deliveryBaseKm: number;
+  deliveryBaseFee: number;
+  deliveryAdditionalPerKm: number;
+  defaultDeliveryPayoutPercent: number;
   platformFee: number;
   taxRatePercent: number;
   restaurantDiscountThreshold: number;
@@ -23,6 +31,12 @@ export type PricingSettings = {
   vendorCommissionPercent: number;
   deliveryPartnerPayout: number;
 };
+
+export function calculateDistanceDeliveryFee(distanceKm: number | null | undefined, settings: Pick<PricingSettings, "deliveryFee" | "deliveryBaseKm" | "deliveryBaseFee" | "deliveryAdditionalPerKm">): number {
+  if (!Number.isFinite(distanceKm) || Number(distanceKm) < 0) return Math.round(settings.deliveryFee);
+  const extraKm = Math.max(0, Number(distanceKm) - settings.deliveryBaseKm);
+  return Math.round(settings.deliveryBaseFee + extraKm * settings.deliveryAdditionalPerKm);
+}
 
 export type CouponRule = {
   code: string;
@@ -40,17 +54,19 @@ export type Bill = {
   restaurantDiscount: number;
   couponDiscount: number;
   deliveryFee: number;
+  deliveryDistanceKm?: number | null;
   platformFee: number;
   taxes: number;
   tip: number;
   vendorCommission: number;
   vendorPayable: number;
   deliveryPartnerPayout: number;
+  partnerPayoutPercent: number;
   platformNetRevenue: number;
   total: number;
 };
 
-export function calculateBill(lines: PricedLine[], coupon: CouponRule | null, tip: number, settings: PricingSettings = DEFAULT_PRICING_SETTINGS): Bill {
+export function calculateBill(lines: PricedLine[], coupon: CouponRule | null, tip: number, settings: PricingSettings = DEFAULT_PRICING_SETTINGS, distanceKm?: number | null): Bill {
   const itemTotal = lines.reduce((sum, l) => sum + l.lineTotal, 0);
   const restaurantDiscount = itemTotal >= settings.restaurantDiscountThreshold ? settings.restaurantDiscountAmount : 0;
   const afterRestaurantDiscount = itemTotal - restaurantDiscount;
@@ -67,7 +83,7 @@ export function calculateBill(lines: PricedLine[], coupon: CouponRule | null, ti
     couponDiscount = Math.round(coupon!.maxDiscount ? Math.min(raw, coupon!.maxDiscount) : raw);
   }
 
-  const deliveryFee = freeDelivery ? 0 : settings.deliveryFee;
+  const deliveryFee = freeDelivery ? 0 : calculateDistanceDeliveryFee(distanceKm, settings);
   const taxableBase = Math.max(0, afterRestaurantDiscount - couponDiscount);
   const taxes = Math.round(taxableBase * (settings.taxRatePercent / 100));
   const safeTip = Number.isFinite(tip) && tip > 0 ? Math.round(tip) : 0;
@@ -78,7 +94,7 @@ export function calculateBill(lines: PricedLine[], coupon: CouponRule | null, ti
   // vendor's payout, while not changing the commission base.
   const vendorCommission = Math.round(itemTotal * (settings.vendorCommissionPercent / 100));
   const vendorPayable = Math.max(0, taxableBase - vendorCommission);
-  const deliveryPartnerPayout = Math.round(settings.deliveryPartnerPayout);
+  const deliveryPartnerPayout = Math.round(deliveryFee * settings.defaultDeliveryPayoutPercent / 100);
   const platformNetRevenue = Math.round(settings.platformFee + deliveryFee + vendorCommission - deliveryPartnerPayout);
 
   return {
@@ -92,6 +108,7 @@ export function calculateBill(lines: PricedLine[], coupon: CouponRule | null, ti
     vendorCommission,
     vendorPayable,
     deliveryPartnerPayout,
+    partnerPayoutPercent: settings.defaultDeliveryPayoutPercent,
     platformNetRevenue,
     total: Math.round(taxableBase + deliveryFee + settings.platformFee + taxes + safeTip),
   };

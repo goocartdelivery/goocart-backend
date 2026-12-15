@@ -41,7 +41,7 @@ function validConfig(config: unknown): config is Config {
   if (!visit(config)) return false;
   const food = (config as any).pricing?.food;
   if (food && (!isPlainObject(food) || Object.entries(food).some(([key, value]) => {
-    const limits: Record<string, [number, number]> = { deliveryFee: [0, 100000], platformFee: [0, 100000], taxRatePercent: [0, 100], restaurantDiscountThreshold: [0, 1000000], restaurantDiscountAmount: [0, 1000000], vendorCommissionPercent: [0, 100], deliveryPartnerPayout: [0, 100000] };
+    const limits: Record<string, [number, number]> = { deliveryFee: [0, 100000], deliveryBaseKm: [0, 500], deliveryBaseFee: [0, 100000], deliveryAdditionalPerKm: [0, 100000], defaultDeliveryPayoutPercent: [0, 100], platformFee: [0, 100000], taxRatePercent: [0, 100], restaurantDiscountThreshold: [0, 1000000], restaurantDiscountAmount: [0, 1000000], vendorCommissionPercent: [0, 100], deliveryPartnerPayout: [0, 100000] };
     return !limits[key] || typeof value !== "number" || !Number.isFinite(value) || value < limits[key][0] || value > limits[key][1];
   }))) return false;
   const servicePricing = (config as any).pricing?.services;

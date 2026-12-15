@@ -1,6 +1,6 @@
 import { Router } from "express";
 import { AuditLog, Banner, Coupon, FoodItem, Order, Restaurant, User, nextSequence } from "../models.js";
-import { calculateBill, type CouponRule } from "../lib/pricing.js";
+import { calculateBill, calculateDistanceDeliveryFee, type CouponRule } from "../lib/pricing.js";
 import { getPricingSnapshotForVendor } from "../lib/pricingSettings.js";
 import { canTransition, generateOrderNumber, generateOtp, TERMINAL_STATUSES, type OrderStatus } from "../lib/orderState.js";
 import { canAdmin, canPartner, canTelecaller, canVendor, hasVendorPermission, requireAuth, type AuthedRequest } from "../lib/auth.js";
@@ -203,7 +203,17 @@ ordersRouter.post("/", requireAuth, async (req: AuthedRequest, res) => {
     const pricingSnapshot = await getPricingSnapshotForVendor(String(restaurant._id));
     const pricingSettings = { ...pricingSnapshot.pricing, ...(restaurant.commissionPercent === null || restaurant.commissionPercent === undefined ? {} : { vendorCommissionPercent: restaurant.commissionPercent }) };
     pricingSnapshot.pricing = pricingSettings;
-    let bill = calculateBill(lines, coupon, Number(body.tip) || 0, pricingSettings);
+    const addressCoordinates = body.deliveryAddress && typeof body.deliveryAddress === "object"
+      ? { latitude: parseCoordinate(body.deliveryAddress.latitude), longitude: parseCoordinate(body.deliveryAddress.longitude) }
+      : null;
+    const vendorCoordinates = { latitude: Number(restaurant.latitude), longitude: Number(restaurant.longitude) };
+    const hasCoordinates = Boolean(addressCoordinates && addressCoordinates.latitude !== null && addressCoordinates.longitude !== null
+      && isValidCoordinate(addressCoordinates.latitude!, addressCoordinates.longitude!)
+      && isValidCoordinate(vendorCoordinates.latitude, vendorCoordinates.longitude));
+    const initialDistanceKm = hasCoordinates
+      ? haversineKm({ latitude: addressCoordinates!.latitude!, longitude: addressCoordinates!.longitude! }, vendorCoordinates)
+      : null;
+    let bill = { ...calculateBill(lines, coupon, Number(body.tip) || 0, pricingSettings, initialDistanceKm), deliveryDistanceKm: initialDistanceKm };
 
     // Banner PRODUCTS deals (%, ₹ off, free delivery, buy-X-get-Y) stack after
     // coupon pricing and only apply to offered menu items on this banner.
@@ -231,15 +241,18 @@ ordersRouter.post("/", requireAuth, async (req: AuthedRequest, res) => {
           const couponDiscount = bill.couponDiscount + dealResult.discount;
           const taxableBase = Math.max(0, bill.itemTotal - bill.restaurantDiscount - couponDiscount);
           const taxes = Math.round(taxableBase * (pricingSettings.taxRatePercent / 100));
-          const vendorCommission = Math.round(taxableBase * (pricingSettings.vendorCommissionPercent / 100));
+          const vendorCommission = Math.round(bill.itemTotal * (pricingSettings.vendorCommissionPercent / 100));
+          const deliveryPartnerPayout = Math.round(deliveryFee * pricingSettings.defaultDeliveryPayoutPercent / 100);
           bill = {
             ...bill,
             couponDiscount,
             deliveryFee,
             taxes,
             vendorCommission,
+            deliveryPartnerPayout,
+            partnerPayoutPercent: pricingSettings.defaultDeliveryPayoutPercent,
             vendorPayable: Math.max(0, taxableBase - vendorCommission),
-            platformNetRevenue: Math.round(bill.platformFee + deliveryFee + vendorCommission - bill.deliveryPartnerPayout),
+            platformNetRevenue: Math.round(bill.platformFee + deliveryFee + vendorCommission - deliveryPartnerPayout),
             total: Math.round(taxableBase + deliveryFee + bill.platformFee + taxes + bill.tip),
           };
         }
@@ -248,16 +261,6 @@ ordersRouter.post("/", requireAuth, async (req: AuthedRequest, res) => {
 
     const orderNumber = generateOrderNumber(await nextSequence("orderNumber"));
     const now = new Date();
-    const addressCoordinates = body.deliveryAddress && typeof body.deliveryAddress === "object"
-      ? { latitude: parseCoordinate(body.deliveryAddress.latitude), longitude: parseCoordinate(body.deliveryAddress.longitude) }
-      : null;
-    const vendorCoordinates = { latitude: Number(restaurant.latitude), longitude: Number(restaurant.longitude) };
-    const hasCoordinates = addressCoordinates && addressCoordinates.latitude !== null && addressCoordinates.longitude !== null
-      && isValidCoordinate(addressCoordinates.latitude, addressCoordinates.longitude)
-      && isValidCoordinate(vendorCoordinates.latitude, vendorCoordinates.longitude)
-    const initialDistanceKm = hasCoordinates
-      ? haversineKm({ latitude: addressCoordinates!.latitude!, longitude: addressCoordinates!.longitude! }, vendorCoordinates)
-      : null;
     const estimatedDelivery = initialDistanceKm !== null
       ? estimateDeliveryWindow(initialDistanceKm).max
       : ORDER_PREPARATION_MINUTES;

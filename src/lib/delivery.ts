@@ -383,6 +383,10 @@ export async function claimDelivery(orderId: string, partner: { _id: unknown; na
   if (activeTask) return { ok: false, code: "PARTNER_HAS_ACTIVE_TASK" };
 
   const now = new Date();
+  const partnerFinance: any = await User.findById(partner._id, { deliveryPayoutPercent: 1 }).lean();
+  const payoutPercent = Number.isFinite(Number(partnerFinance?.deliveryPayoutPercent)) ? Number(partnerFinance.deliveryPayoutPercent) : 90;
+  const payoutOrder: any = await Order.findById(orderId, { bill: 1 }).lean();
+  const partnerPayout = Math.round(Number(payoutOrder?.bill?.deliveryFee ?? 0) * payoutPercent / 100);
   // The guard clause IS the concurrency control: only a document that is
   // still unclaimed and still offering can be matched, and findOneAndUpdate
   // is a single atomic operation at the storage engine level.
@@ -395,7 +399,7 @@ export async function claimDelivery(orderId: string, partner: { _id: unknown; na
       status: "READY_FOR_PICKUP",
     },
     {
-      $set: { partnerId: partner._id, partnerName: partner.name, status: "DELIVERY_PARTNER_ASSIGNED", deliveryOfferStatus: "ASSIGNED", partnerEtaToStoreMinutes: null, deliveryPartnerAssignedAt: now, autoCancelDeadlineAt: null },
+      $set: { partnerId: partner._id, partnerName: partner.name, status: "DELIVERY_PARTNER_ASSIGNED", deliveryOfferStatus: "ASSIGNED", partnerEtaToStoreMinutes: null, autoCancelDeadlineAt: null, "bill.deliveryPartnerPayout": partnerPayout, "bill.partnerPayoutPercent": payoutPercent, "bill.platformNetRevenue": Number(payoutOrder?.bill?.platformFee ?? 0) + Number(payoutOrder?.bill?.deliveryFee ?? 0) + Number(payoutOrder?.bill?.vendorCommission ?? 0) - partnerPayout },
       $push: {
         statusHistory: { status: "DELIVERY_PARTNER_ASSIGNED", actorId: partner._id, actorRole: "DELIVERY_PARTNER", at: now },
         events: { event: "DELIVERY_PARTNER_ASSIGNED", eventType: "PARTNER_ASSIGNED", oldStatus: "READY_FOR_PICKUP", newStatus: "DELIVERY_PARTNER_ASSIGNED", actorType: "partner", actorId: partner._id, at: now },
@@ -468,6 +472,10 @@ export async function adminAssignPartner(
   if (activeTask) return { ok: false, code: "PARTNER_HAS_ACTIVE_TASK" };
 
   const now = new Date();
+  const partnerFinance: any = await User.findById(partner._id, { deliveryPayoutPercent: 1 }).lean();
+  const payoutPercent = Number.isFinite(Number(partnerFinance?.deliveryPayoutPercent)) ? Number(partnerFinance.deliveryPayoutPercent) : 90;
+  const payoutOrder: any = await Order.findById(orderId, { bill: 1 }).lean();
+  const partnerPayout = Math.round(Number(payoutOrder?.bill?.deliveryFee ?? 0) * payoutPercent / 100);
   clearOrderTimers(orderId);
 
   const assigned = await Order.findOneAndUpdate(
@@ -486,6 +494,9 @@ export async function adminAssignPartner(
         deliveryPartnerAssignedAt: now,
         autoCancelDeadlineAt: null,
         deliveryOfferExpiresAt: null,
+        "bill.deliveryPartnerPayout": partnerPayout,
+        "bill.partnerPayoutPercent": payoutPercent,
+        "bill.platformNetRevenue": Number(payoutOrder?.bill?.platformFee ?? 0) + Number(payoutOrder?.bill?.deliveryFee ?? 0) + Number(payoutOrder?.bill?.vendorCommission ?? 0) - partnerPayout,
       },
       $push: {
         statusHistory: { status: "DELIVERY_PARTNER_ASSIGNED", actorId, actorRole: "ADMIN", at: now },

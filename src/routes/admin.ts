@@ -1,7 +1,7 @@
 import { Router } from "express";
 import multer from "multer";
 import crypto from "node:crypto";
-import { AuditLog, Banner, Branch, CatalogCategory, CatalogServiceCategory, Coupon, FoodItem, Order, PricingRule, Product, Restaurant, ServiceOrder, Session, Setting, SubscriptionPlan, SupportTicket, Tenant, User, VendorSettlement, nextSequence } from "../models.js";
+import { AuditLog, Banner, Branch, CatalogCategory, CatalogServiceCategory, Coupon, FoodItem, Order, PartnerSettlement, PricingRule, Product, Restaurant, ServiceOrder, Session, Setting, SubscriptionPlan, SupportTicket, Tenant, User, VendorSettlement, nextSequence } from "../models.js";
 import { canAdmin, canTelecaller, hashPassword, revokeAllSessions, type AuthedRequest } from "../lib/auth.js";
 import { ok, fail } from "../lib/http.js";
 import { isBannerService, uploadBannerImage, uploadCatalogImage } from "../lib/s3.js";
@@ -9,7 +9,7 @@ import { bannerDealLabel, parseBannerDeal } from "../lib/bannerOffers.js";
 import { customerLocationFromQuery, toFoodItemDTO, toRestaurantDTO } from "./catalog.js";
 import { toOrderDTO } from "./orders.js";
 import { VENDOR_PERMISSIONS, TERMINAL_STATUSES, generateOrderNumber, generateOtp, type OrderStatus } from "../lib/orderState.js";
-import { isValidCoordinate, parseCoordinate } from "../lib/geo.js";
+import { haversineKm, isValidCoordinate, parseCoordinate } from "../lib/geo.js";
 import { resolveVendorLocation } from "../lib/geocode.js";
 import { emitToAdmin, emitOrderUpdate } from "../lib/realtime.js";
 import { notifyUser, notifyUsers } from "../lib/push.js";
@@ -47,7 +47,7 @@ function isTenantAdminAllowed(role: string, method: string, path: string): boole
   // only. All other approved routes operate on tenant-keyed collections and
   // are constrained by the model query guards in the request context.
   if (["/store-location", "/pricing-settings", "/recommendations-settings", "/automation/settings", "/service-pricing"].some((p) => path === p || path.startsWith(`${p}/`))) return false;
-  if (/^\/(customers(?:\/[^/]+(?:\/status)?)?|restaurants(?:\/[^/]+(?:\/(?:status|manual-acceptance|automation|owner|users(?:\/[^/]+(?:\/reset-access)?)?|menu(?:\/[^/]+)?|offers(?:\/[^/]+)?)?)?)?|vendors|partners(?:\/[^/]+(?:\/(?:approval|status))?)?|orders\/live|orders\/[^/]+\/detail|orders\/[^/]+\/(?:assign-partner|reassign-partner)|service-orders\/[^/]+\/assign-partner|audit-logs|support-tickets(?:\/[^/]+\/status)?|finance|coupons(?:\/[^/]+)?|catalog-categories(?:\/[^/]+)?|product-categories(?:\/[^/]+)?|products(?:\/[^/]+)?|food-items|banners(?:\/[^/]+)?|uploads\/(?:banner|catalog-image))$/.test(path)) {
+  if (/^\/(customers(?:\/[^/]+(?:\/status)?)?|restaurants(?:\/[^/]+(?:\/(?:status|manual-acceptance|automation|owner|users(?:\/[^/]+(?:\/reset-access)?)?|menu(?:\/[^/]+)?|offers(?:\/[^/]+)?)?)?)?|vendors|partners(?:\/[^/]+(?:\/(?:approval|status))?)?|orders\/live|orders\/[^/]+\/detail|orders\/[^/]+\/(?:assign-partner|reassign-partner)|service-orders\/[^/]+\/assign-partner|audit-logs|support-tickets(?:\/[^/]+\/status)?|finance(?:\/partner-settlements(?:\/[^/]+)?)?|coupons(?:\/[^/]+)?|catalog-categories(?:\/[^/]+)?|product-categories(?:\/[^/]+)?|products(?:\/[^/]+)?|food-items|banners(?:\/[^/]+)?|uploads\/(?:banner|catalog-image))$/.test(path)) {
     if (path === "/customers" || /^\/customers\/[^/]+$/.test(path)) { if (m !== "GET") return false; }
     if (/^\/customers\/[^/]+\/status$/.test(path)) return false;
     if (role === "BRANCH_ADMIN" && ["POST", "DELETE"].includes(m) && (/^\/(?:restaurants|partners|coupons|catalog-categories|product-categories|banners)(?:\/|$)/.test(path))) return false;
@@ -760,6 +760,8 @@ function partnerDTO(u: any, rating?: { rating: number; ratingCount: number }) {
     partnerRating: rating?.rating ?? 0,
     partnerRatingCount: rating?.ratingCount ?? 0,
     partnerCompletedDeliveries: u.partnerCompletedDeliveries ?? 0,
+    deliveryPayoutPercent: u.deliveryPayoutPercent ?? 90,
+    settlementFrequency: u.settlementFrequency ?? "WEEKLY",
     currentLatitude: u.currentLatitude,
     currentLongitude: u.currentLongitude,
     locationUpdatedAt: u.locationUpdatedAt,
@@ -799,6 +801,10 @@ adminRouter.post("/partners", async (req: AuthedRequest, res) => {
     if (!EMAIL_RE.test(email)) return res.status(400).json(fail("INVALID_EMAIL", "Enter a valid email address."));
     if (phoneRaw && !phone) return res.status(400).json(fail("INVALID_PHONE", phoneNormalized && !phoneNormalized.valid ? phoneNormalized.error : "Enter a valid phone number."));
     if (name.length < 2) return res.status(400).json(fail("INVALID_NAME", "Enter a full name."));
+    const deliveryPayoutPercent = body.deliveryPayoutPercent === undefined || body.deliveryPayoutPercent === null ? 90 : Number(body.deliveryPayoutPercent);
+    const settlementFrequency = String(body.settlementFrequency ?? "WEEKLY");
+    if (!Number.isFinite(deliveryPayoutPercent) || deliveryPayoutPercent < 0 || deliveryPayoutPercent > 100) return res.status(400).json(fail("INVALID_PAYOUT_PERCENT", "Partner delivery share must be between 0 and 100 percent."));
+    if (!["PER_ORDER", "DAILY", "WEEKLY"].includes(settlementFrequency)) return res.status(400).json(fail("INVALID_SETTLEMENT_FREQUENCY", "Choose per-order, daily, or weekly settlement."));
     if (initialPassword.length < 8) return res.status(400).json(fail("WEAK_PASSWORD", "The initial password must be at least 8 characters."));
     if (!aadhaarNumber || !AADHAAR_RE.test(aadhaarNumber)) return res.status(400).json(fail("INVALID_AADHAAR", "Enter a valid 12-digit Aadhaar number."));
     if (panNumber && !PAN_RE.test(panNumber)) return res.status(400).json(fail("INVALID_PAN", "Enter a valid PAN (e.g. ABCDE1234F)."));
@@ -824,6 +830,8 @@ adminRouter.post("/partners", async (req: AuthedRequest, res) => {
       // Admin may complete verification during creation, or leave the
       // account pending for a separate document-check step.
       partnerApprovalStatus: body.approveNow === true ? "APPROVED" : "PENDING",
+      deliveryPayoutPercent,
+      settlementFrequency,
     });
 
     await audit(req, "partner.create", "user", String(partner._id), null, { name, email });
@@ -852,7 +860,7 @@ adminRouter.post("/partners", async (req: AuthedRequest, res) => {
   }
 });
 
-const EDITABLE_PARTNER_FIELDS = ["name", "phone", "vehicleType", "vehicleNumber", "licenceNumber", "rcNumber", "aadhaarNumber", "panNumber", "bankDetails", "photoUrl"];
+const EDITABLE_PARTNER_FIELDS = ["name", "phone", "vehicleType", "vehicleNumber", "licenceNumber", "rcNumber", "aadhaarNumber", "panNumber", "bankDetails", "photoUrl", "deliveryPayoutPercent", "settlementFrequency"];
 
 adminRouter.patch("/partners/:id", async (req: AuthedRequest, res) => {
   try {
@@ -879,6 +887,15 @@ adminRouter.patch("/partners/:id", async (req: AuthedRequest, res) => {
       const pan = String(req.body.panNumber).trim().toUpperCase();
       if (!PAN_RE.test(pan)) return res.status(400).json(fail("INVALID_PAN", "Enter a valid PAN (e.g. ABCDE1234F)."));
       req.body.panNumber = pan;
+    }
+
+    if (req.body?.deliveryPayoutPercent !== undefined) {
+      const value = Number(req.body.deliveryPayoutPercent);
+      if (!Number.isFinite(value) || value < 0 || value > 100) return res.status(400).json(fail("INVALID_PAYOUT_PERCENT", "Partner delivery share must be between 0 and 100 percent."));
+      req.body.deliveryPayoutPercent = value;
+    }
+    if (req.body?.settlementFrequency !== undefined && !["PER_ORDER", "DAILY", "WEEKLY"].includes(String(req.body.settlementFrequency))) {
+      return res.status(400).json(fail("INVALID_SETTLEMENT_FREQUENCY", "Choose per-order, daily, or weekly settlement."));
     }
 
     const before = partner.toObject();
@@ -1332,7 +1349,11 @@ adminRouter.post("/orders/place", async (req: AuthedRequest, res) => {
 
     const lines = await priceAdminMenuLines(String(restaurant._id), body.items ?? []);
     const pricingSettings = await getPricingSettings();
-    const bill = calculateBill(lines, null, Number(body.tip) || 0, pricingSettings);
+    const phoneOrderDistanceKm = isValidCoordinate(deliveryAddress.latitude, deliveryAddress.longitude)
+      && isValidCoordinate(Number(restaurant.latitude), Number(restaurant.longitude))
+      ? haversineKm({ latitude: deliveryAddress.latitude, longitude: deliveryAddress.longitude }, { latitude: Number(restaurant.latitude), longitude: Number(restaurant.longitude) })
+      : null;
+    const bill = calculateBill(lines, null, Number(body.tip) || 0, pricingSettings, phoneOrderDistanceKm);
     const orderNumber = generateOrderNumber(await nextSequence("orderNumber"));
     const now = new Date();
     const noteLines = Array.isArray(body.instructions) ? body.instructions.map(String) : [];
@@ -1896,6 +1917,137 @@ adminRouter.post("/finance/settlements", async (req: AuthedRequest, res) => {
   }
 });
 
+function partnerEarningsRows(foodOrders: any[], serviceOrders: any[]) {
+  const food = foodOrders.map((order) => {
+    const deliveredAt = orderDeliveredAt(order);
+    const payable = Math.max(0, Number(order.bill?.deliveryPartnerPayout ?? 0));
+    const paid = Math.min(payable, Math.max(0, Number(order.bill?.partnerSettlementPaid ?? 0)));
+    return { source: "FOOD", orderId: String(order._id), orderNumber: order.orderNumber, deliveredAt: deliveredAt.toISOString(), distanceKm: Number(order.bill?.deliveryDistanceKm ?? order.remainingDistanceKm ?? 0), deliveryFee: Number(order.bill?.deliveryFee ?? 0), payoutPercent: Number(order.bill?.partnerPayoutPercent ?? 90), payable, paid, pending: payable - paid };
+  });
+  const services = serviceOrders.map((order) => {
+    const details = order.details ?? {};
+    const deliveredAt = new Date(order.updatedAt ?? order.createdAt);
+    const payable = Math.max(0, Number(details.partnerPayout ?? 0));
+    const paid = Math.min(payable, Math.max(0, Number(details.partnerSettlementPaid ?? 0)));
+    const commerce = ["Grocery", "Vegetables", "Mart", "Medicine", "Meat"].includes(String(order.service));
+    return { source: commerce ? "STORE" : "SERVICE", orderId: String(order._id), orderNumber: order.reference, deliveredAt: deliveredAt.toISOString(), distanceKm: Number(details.distanceKm ?? 0), deliveryFee: Number(details.deliveryFee ?? details.fare ?? 0), payoutPercent: Number(details.partnerPayoutPercent ?? 0), payable, paid, pending: payable - paid };
+  });
+  return [...food, ...services].sort((a, b) => b.deliveredAt.localeCompare(a.deliveredAt));
+}
+
+adminRouter.get("/finance/partner-settlements", async (req: AuthedRequest, res) => {
+  if (!canAdmin(req.user!)) return res.status(403).json(fail("FORBIDDEN", "Only Super Admin can view partner settlement accounts."));
+  try {
+    const partners: any[] = await User.find({ role: "DELIVERY_PARTNER" }).sort({ name: 1 }).limit(2000).lean();
+    const [food, services] = await Promise.all([
+      Order.find({ status: "DELIVERED", partnerId: { $ne: null } }).lean(),
+      ServiceOrder.find({ status: { $in: ["DELIVERED", "COMPLETED"] }, partnerId: { $ne: null } }).lean(),
+    ]);
+    const rows = partnerEarningsRows(food, services);
+    const ownerByOrderId = new Map<string, string>();
+    for (const order of [...food, ...services] as any[]) ownerByOrderId.set(String(order._id), String(order.partnerId));
+    const summaries = partners.map((partner) => {
+      const entries = rows.filter((row) => ownerByOrderId.get(row.orderId) === String(partner._id));
+      return { partnerId: String(partner._id), partnerName: partner.name, deliveryPayoutPercent: partner.deliveryPayoutPercent ?? 90, settlementFrequency: partner.settlementFrequency ?? "WEEKLY", deliveries: entries.length, earned: entries.reduce((n, row) => n + row.payable, 0), paid: entries.reduce((n, row) => n + row.paid, 0), pending: entries.reduce((n, row) => n + row.pending, 0) };
+    }).filter((row) => row.deliveries > 0).sort((a, b) => b.pending - a.pending);
+    res.json(ok({ partners: summaries }));
+  } catch (error) { res.status(500).json(fail("PARTNER_SETTLEMENTS_UNAVAILABLE", error instanceof Error ? error.message : "Unable to load partner settlement accounts")); }
+});
+
+adminRouter.get("/finance/partner-settlements/:partnerId", async (req: AuthedRequest, res) => {
+  if (!canAdmin(req.user!)) return res.status(403).json(fail("FORBIDDEN", "Only Super Admin can view partner settlement accounts."));
+  try {
+    const partner: any = await User.findOne({ _id: req.params.partnerId, role: "DELIVERY_PARTNER" }).lean();
+    if (!partner) return res.status(404).json(fail("PARTNER_NOT_FOUND", "Delivery partner not found."));
+    const [food, services, payouts] = await Promise.all([
+      Order.find({ partnerId: partner._id, status: "DELIVERED" }).sort({ updatedAt: -1 }).limit(5000).lean(),
+      ServiceOrder.find({ partnerId: partner._id, status: { $in: ["DELIVERED", "COMPLETED"] } }).sort({ updatedAt: -1 }).limit(5000).lean(),
+      PartnerSettlement.find({ partnerId: partner._id }).sort({ paidAt: -1 }).limit(1000).lean(),
+    ]);
+    const orders = partnerEarningsRows(food, services);
+    const group = (frequency: SettlementFrequency) => {
+      const rows = new Map<string, any>();
+      for (const order of orders) {
+        const period = settlementPeriod(new Date(order.deliveredAt), frequency);
+        const row = rows.get(period.key) ?? { key: period.key, start: period.start.toISOString(), end: period.end.toISOString(), deliveries: 0, deliveryFees: 0, earned: 0, paid: 0, pending: 0 };
+        row.deliveries++; row.deliveryFees += order.deliveryFee; row.earned += order.payable; row.paid += order.paid; row.pending += order.pending; rows.set(period.key, row);
+      }
+      return [...rows.values()].sort((a, b) => b.start.localeCompare(a.start));
+    };
+    res.json(ok({
+      partner: { id: String(partner._id), name: partner.name, deliveryPayoutPercent: partner.deliveryPayoutPercent ?? 90, settlementFrequency: partner.settlementFrequency ?? "WEEKLY" },
+      orders, daily: group("DAILY"), weekly: group("WEEKLY"),
+      payouts: payouts.map((p: any) => ({ id: String(p._id), frequency: p.frequency, periodKey: p.periodKey, amount: p.payoutAmount, paymentMethod: p.paymentMethod, paymentReference: p.paymentReference, notes: p.notes, paidAt: p.paidAt, deliveries: p.orderAllocations.length })),
+      totals: orders.reduce((t, row) => ({ deliveryFees: t.deliveryFees + row.deliveryFee, earned: t.earned + row.payable, paid: t.paid + row.paid, pending: t.pending + row.pending }), { deliveryFees: 0, earned: 0, paid: 0, pending: 0 }),
+    }));
+  } catch (error) { res.status(500).json(fail("PARTNER_SETTLEMENTS_UNAVAILABLE", error instanceof Error ? error.message : "Unable to load partner settlements")); }
+});
+
+adminRouter.post("/finance/partner-settlements", async (req: AuthedRequest, res) => {
+  if (!canAdmin(req.user!)) return res.status(403).json(fail("FORBIDDEN", "Only Super Admin can record partner payouts."));
+  const body = req.body ?? {};
+  const partnerId = String(body.partnerId ?? "");
+  const frequency = String(body.frequency ?? "") as SettlementFrequency;
+  const selections = Array.isArray(body.allocations) ? body.allocations : [];
+  const paymentMethod = String(body.paymentMethod ?? "");
+  const allocationsRequested = [...new Map(selections.filter((x: any) => ["FOOD", "STORE", "SERVICE"].includes(String(x.source))).map((x: any) => [`${x.source}:${String(x.orderId)}`, { source: String(x.source), orderId: String(x.orderId) }])).values()];
+  if (!partnerId || !["PER_ORDER", "DAILY", "WEEKLY"].includes(frequency) || !allocationsRequested.length || allocationsRequested.length > 500) return res.status(400).json(fail("INVALID_SETTLEMENT", "Choose a partner, settlement period, and eligible deliveries."));
+  if (frequency === "PER_ORDER" && allocationsRequested.length !== 1) return res.status(400).json(fail("INVALID_SETTLEMENT", "Per-delivery payments must select exactly one delivery."));
+  if (!["BANK_TRANSFER", "UPI", "CASH", "OTHER"].includes(paymentMethod)) return res.status(400).json(fail("INVALID_PAYMENT_METHOD", "Choose a valid payment method."));
+  try {
+    const partner: any = await User.findOne({ _id: partnerId, role: "DELIVERY_PARTNER" }).lean();
+    if (!partner) return res.status(404).json(fail("PARTNER_NOT_FOUND", "Delivery partner not found."));
+    const ids = allocationsRequested.map((x: any) => x.orderId);
+    const [food, services] = await Promise.all([
+      Order.find({ _id: { $in: ids }, partnerId: partner._id, status: "DELIVERED" }).lean(),
+      ServiceOrder.find({ _id: { $in: ids }, partnerId: partner._id, status: { $in: ["DELIVERED", "COMPLETED"] } }).lean(),
+    ]);
+    const allRows = partnerEarningsRows(food, services);
+    const sourceRows = new Map(allRows.map((row) => [`${row.source}:${row.orderId}`, row]));
+    const rows = allocationsRequested.map((x: any) => sourceRows.get(`${x.source}:${x.orderId}`)).filter(Boolean) as any[];
+    if (rows.length !== allocationsRequested.length) return res.status(409).json(fail("ORDERS_NOT_ELIGIBLE", "One or more deliveries are missing, not completed, or belong to another partner."));
+    const periods = rows.map((row) => settlementPeriod(new Date(row.deliveredAt), frequency));
+    if (new Set(periods.map((p) => p.key)).size !== 1) return res.status(400).json(fail("MIXED_SETTLEMENT_PERIOD", "Select deliveries from one settlement period at a time."));
+    const amount = body.amount === undefined || body.amount === null || body.amount === "" ? rows.reduce((sum, row) => sum + row.pending, 0) : Number(body.amount);
+    const available = rows.reduce((sum, row) => sum + row.pending, 0);
+    if (!Number.isFinite(amount) || amount <= 0 || amount > available) return res.status(400).json(fail("INVALID_SETTLEMENT_AMOUNT", `Payment must be greater than zero and no more than ₹${available}.`));
+    let rest = Math.round(amount * 100) / 100;
+    const allocations: any[] = [];
+    for (const row of [...rows].sort((a, b) => a.deliveredAt.localeCompare(b.deliveredAt))) {
+      if (rest <= 0) break;
+      const value = Math.round(Math.min(row.pending, rest) * 100) / 100;
+      if (value > 0) allocations.push({ source: row.source, orderId: row.orderId, orderNumber: row.orderNumber, amount: value });
+      rest = Math.round((rest - value) * 100) / 100;
+    }
+    if (rest > 0) return res.status(409).json(fail("SETTLEMENT_BALANCE_CHANGED", "Refresh this partner balance and try again."));
+    const period = periods[0];
+    const session = await Order.db.startSession();
+    let settlement: any;
+    try {
+      await session.withTransaction(async () => {
+        for (const allocation of allocations) {
+          const isFood = allocation.source === "FOOD";
+          const Model: any = isFood ? Order : ServiceOrder;
+          const path = isFood ? "bill.partnerSettlementPaid" : "details.partnerSettlementPaid";
+          const payablePath = isFood ? "$bill.deliveryPartnerPayout" : "$details.partnerPayout";
+          const updated = await Model.updateOne({ _id: allocation.orderId, partnerId: partner._id, status: isFood ? "DELIVERED" : { $in: ["DELIVERED", "COMPLETED"] }, $expr: { $lte: [{ $add: [{ $ifNull: [`$${path}`, 0] }, allocation.amount] }, { $ifNull: [payablePath, 0] }] } }, { $inc: { [path]: allocation.amount } }, { session });
+          if (updated.modifiedCount !== 1) throw new Error("SETTLEMENT_BALANCE_CHANGED");
+        }
+        [settlement] = await PartnerSettlement.create([{
+          tenantId: partner.tenantId ?? null, partnerId: partner._id, partnerName: partner.name, frequency, periodKey: frequency === "PER_ORDER" ? rows[0].orderNumber : period.key,
+          periodStart: period.start, periodEnd: period.end, orderAllocations: allocations, payoutAmount: amount, paymentMethod,
+          paymentReference: String(body.paymentReference ?? "").trim().slice(0, 120) || null, notes: String(body.notes ?? "").trim().slice(0, 500), recordedBy: req.user!._id,
+        }], { session });
+      });
+    } finally { await session.endSession(); }
+    await audit(req, "partner.settlement.record", "partner_settlement", String(settlement._id), null, { partnerId, frequency, amount, allocations });
+    res.status(201).json(ok({ settlement: { id: String(settlement._id), amount: settlement.payoutAmount, frequency, periodKey: settlement.periodKey, paidAt: settlement.paidAt } }, "Partner payment recorded"));
+  } catch (error) {
+    const conflict = error instanceof Error && error.message === "SETTLEMENT_BALANCE_CHANGED";
+    res.status(conflict ? 409 : 500).json(fail(conflict ? "SETTLEMENT_BALANCE_CHANGED" : "SETTLEMENT_RECORD_FAILED", conflict ? "Refresh this partner balance and try again." : error instanceof Error ? error.message : "Unable to record partner payment"));
+  }
+});
+
 // percentage things and everything should handle from admin only") --------
 
 adminRouter.get("/pricing-settings", async (_req, res) => {
@@ -1910,11 +2062,11 @@ adminRouter.patch("/pricing-settings", async (req: AuthedRequest, res) => {
   try {
     const body = req.body ?? {};
     const patch: Record<string, number> = {};
-    for (const field of ["deliveryFee", "platformFee", "taxRatePercent", "restaurantDiscountThreshold", "restaurantDiscountAmount", "vendorCommissionPercent", "deliveryPartnerPayout"]) {
+    for (const field of ["deliveryFee", "deliveryBaseKm", "deliveryBaseFee", "deliveryAdditionalPerKm", "defaultDeliveryPayoutPercent", "platformFee", "taxRatePercent", "restaurantDiscountThreshold", "restaurantDiscountAmount", "vendorCommissionPercent", "deliveryPartnerPayout"]) {
       if (body[field] === undefined) continue;
       const value = Number(body[field]);
       if (!Number.isFinite(value) || value < 0) return res.status(400).json(fail("INVALID_VALUE", `${field} must be a non-negative number.`));
-      if ((field === "taxRatePercent" || field === "vendorCommissionPercent") && value > 100) return res.status(400).json(fail("INVALID_VALUE", `${field} cannot exceed 100%.`));
+      if ((field === "taxRatePercent" || field === "vendorCommissionPercent" || field === "defaultDeliveryPayoutPercent") && value > 100) return res.status(400).json(fail("INVALID_VALUE", `${field} cannot exceed 100%.`));
       patch[field] = value;
     }
     const before = await getPricingSettings();

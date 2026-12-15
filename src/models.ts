@@ -852,6 +852,8 @@ const userSchema = new Schema(
     bankDetails: { type: Schema.Types.Mixed, default: null },
     photoUrl: { type: String, default: null },
     partnerApprovalStatus: { type: String, default: "APPROVED" }, // PENDING | APPROVED | REJECTED
+    deliveryPayoutPercent: { type: Number, default: 90, min: 0, max: 100 },
+    settlementFrequency: { type: String, enum: ["PER_ORDER", "DAILY", "WEEKLY"], default: "WEEKLY" },
     partnerOnline: { type: Boolean, default: false },
     // A partner with an active delivery cannot be offered another one.
     partnerBusy: { type: Boolean, default: false },
@@ -1171,6 +1173,7 @@ const orderSchema = new Schema(
       restaurantDiscount: { type: Number, default: 0 },
       couponDiscount: { type: Number, default: 0 },
       deliveryFee: { type: Number, default: 0 },
+      deliveryDistanceKm: { type: Number, default: null, min: 0 },
       platformFee: { type: Number, default: 0 },
       taxes: { type: Number, default: 0 },
       tip: { type: Number, default: 0 },
@@ -1178,6 +1181,8 @@ const orderSchema = new Schema(
       vendorPayable: { type: Number, default: 0 },
       settlementPaid: { type: Number, default: 0, min: 0 },
       deliveryPartnerPayout: { type: Number, default: 0 },
+      partnerPayoutPercent: { type: Number, default: null, min: 0, max: 100 },
+      partnerSettlementPaid: { type: Number, default: 0, min: 0 },
       platformNetRevenue: { type: Number, default: 0 },
       total: Number,
     },
@@ -1298,6 +1303,30 @@ const vendorSettlementSchema = new Schema({
 }, opts);
 vendorSettlementSchema.index({ vendorId: 1, paidAt: -1 });
 vendorSettlementSchema.index({ "orderAllocations.orderId": 1 });
+const partnerSettlementAllocationSchema = new Schema({
+  source: { type: String, enum: ["FOOD", "STORE", "SERVICE"], required: true },
+  orderId: { type: Schema.Types.ObjectId, required: true },
+  orderNumber: { type: String, required: true },
+  amount: { type: Number, required: true, min: 0.01 },
+}, { _id: false });
+const partnerSettlementSchema = new Schema({
+  tenantId: { type: String, default: null, index: true },
+  partnerId: { type: Schema.Types.ObjectId, ref: "User", required: true, index: true },
+  partnerName: { type: String, required: true },
+  frequency: { type: String, enum: ["PER_ORDER", "DAILY", "WEEKLY"], required: true },
+  periodKey: { type: String, required: true },
+  periodStart: { type: Date, required: true },
+  periodEnd: { type: Date, required: true },
+  orderAllocations: { type: [partnerSettlementAllocationSchema], required: true },
+  payoutAmount: { type: Number, required: true, min: 0.01 },
+  paymentMethod: { type: String, enum: ["BANK_TRANSFER", "UPI", "CASH", "OTHER"], required: true },
+  paymentReference: { type: String, default: null, maxlength: 120 },
+  notes: { type: String, default: "", maxlength: 500 },
+  paidAt: { type: Date, required: true, default: Date.now },
+  recordedBy: { type: Schema.Types.ObjectId, ref: "User", required: true },
+}, opts);
+partnerSettlementSchema.index({ partnerId: 1, paidAt: -1 });
+partnerSettlementSchema.index({ "orderAllocations.orderId": 1 });
 const auditLogSchema = new Schema(
   {
     tenantId: { type: String, default: null, index: true },
@@ -1520,6 +1549,10 @@ const pricingSettingsSchema = new Schema(
   {
     _id: { type: String },
     deliveryFee: { type: Number, required: true, min: 0 },
+    deliveryBaseKm: { type: Number, default: 3, min: 0 },
+    deliveryBaseFee: { type: Number, default: 30, min: 0 },
+    deliveryAdditionalPerKm: { type: Number, default: 8, min: 0 },
+    defaultDeliveryPayoutPercent: { type: Number, default: 90, min: 0, max: 100 },
     platformFee: { type: Number, required: true, min: 0 },
     taxRatePercent: { type: Number, required: true, min: 0, max: 100 },
     restaurantDiscountThreshold: { type: Number, required: true, min: 0 },
@@ -1810,7 +1843,7 @@ function installTenantQueryGuard(schema: mongoose.Schema) {
   });
 }
 
-for (const schema of [userSchema, restaurantSchema, foodItemSchema, couponSchema, orderSchema, productSchema, catalogCategorySchema, catalogServiceCategorySchema, bannerSchema, serviceOrderSchema, vendorOfferSchema, pricingRuleSchema, reservationSchema, auditLogSchema, orderRatingSchema, supportTicketSchema, vendorSettlementSchema]) {
+for (const schema of [userSchema, restaurantSchema, foodItemSchema, couponSchema, orderSchema, productSchema, catalogCategorySchema, catalogServiceCategorySchema, bannerSchema, serviceOrderSchema, vendorOfferSchema, pricingRuleSchema, reservationSchema, auditLogSchema, orderRatingSchema, supportTicketSchema, vendorSettlementSchema, partnerSettlementSchema]) {
   installTenantQueryGuard(schema);
 }
 
@@ -1836,6 +1869,7 @@ export const Setting = model("Setting", settingSchema);
 export const PlatformConfiguration = model("PlatformConfiguration", platformConfigurationSchema);
 export const ServiceConfig = model("ServiceConfig", serviceConfigSchema);
 export const VendorSettlement = model("VendorSettlement", vendorSettlementSchema);
+export const PartnerSettlement = model("PartnerSettlement", partnerSettlementSchema);
 export const AuditLog = model("AuditLog", auditLogSchema);
 export const Counter = model("Counter", counterSchema);
 export const DeviceToken = model("DeviceToken", deviceTokenSchema);
