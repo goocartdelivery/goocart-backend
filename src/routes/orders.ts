@@ -411,7 +411,13 @@ ordersRouter.get("/", requireAuth, async (req: AuthedRequest, res) => {
     } else filter = { customerId: user._id };
 
     const rows = await Order.find(filter).sort({ createdAt: -1 }).limit(limit).lean();
-    res.json(ok({ orders: rows.map((r) => toOrderDTO(r, user)) }));
+    res.json(ok({ orders: rows.map((r: any) => {
+      const dto: any = toOrderDTO(r, user);
+      // The query is already scoped to this vendor's own restaurant(s). Give
+      // owners who predate vendorId linking the handoff code on their order too.
+      if (canVendor(user)) dto.pickupOtp = r.pickupOtp ?? null;
+      return dto;
+    }) }));
   } catch (e) {
     res.status(500).json(fail("ORDERS_UNAVAILABLE", e instanceof Error ? e.message : "Unable to load orders"));
   }
@@ -423,6 +429,9 @@ ordersRouter.get("/:id", requireAuth, async (req: AuthedRequest, res) => {
     if (!order) return res.status(404).json(fail("ORDER_NOT_FOUND", "Order not found"));
     if (!(await mayView(req.user!, order))) return res.status(403).json(fail("FORBIDDEN", "This order is outside your scope"));
     const dto: any = toOrderDTO(order, req.user!);
+    // mayView() already verified this vendor owns the restaurant, including
+    // older owner accounts that have no vendorId set on their user document.
+    if (canVendor(req.user!)) dto.pickupOtp = order.pickupOtp ?? null;
     // Only fetched for this single-order view (not the list endpoint above)
     // to avoid an N+1 lookup — the customer sees who's delivering and what
     // to look for, matching every other delivery app's tracking screen.
