@@ -1390,6 +1390,7 @@ const productSchema = new Schema(
     // price the customer's strikethrough and discount badge are derived from.
     mrp: { type: Number, default: null, min: 0 },
     unit: { type: String, default: "" },
+    variants: { type: [{ key: { type: String, required: true }, name: { type: String, required: true }, unit: { type: String, default: "" }, price: { type: Number, required: true, min: 0 } }], default: [] },
     // Subcategory key — aligned with the app's HOME_RAW_CATEGORIES (e.g.
     // "fruits", "dairy", "leafy", "household", "pain-relief"). Empty means
     // "misc/unlisted".

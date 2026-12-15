@@ -2694,11 +2694,13 @@ const productDTO = (p: any) => ({
   description: p.description,
   imageUrl: documentImageUrl(p),
   price: p.price,
-  // Keep `price` as the canonical checkout field while exposing the admin
-  // form's clearer combo-price name. Both values always stay in sync.
+  // Keep the legacy field for existing Admin/customer builds while exposing
+  // the clearer canonical base-price field for quantity-option pricing.
   comboPrice: p.price,
+  basePrice: p.price,
   mrp: p.mrp ?? null,
   unit: p.unit ?? null,
+  variants: (p.variants ?? []).map((v: any) => ({ key: v.key, name: v.name, unit: v.unit ?? "", price: Number(v.price) })),
   // `quantity` is the pack/quantity label (for example "2 x 500 g"); stock
   // remains the separately managed inventory count.
   quantity: p.unit ?? null,
@@ -2758,13 +2760,15 @@ adminRouter.post("/products", async (req: AuthedRequest, res) => {
     const body = req.body ?? {};
     const name = String(body.name ?? "").trim();
     const service = String(body.service ?? "");
-    const price = Number(body.comboPrice ?? body.price);
+    const price = Number(body.basePrice ?? body.price);
     const mrp = body.mrp === undefined || body.mrp === null || body.mrp === "" ? null : Number(body.mrp);
+    const variants = Array.isArray(body.variants) ? body.variants.map((v: any, index: number) => ({ key: String(v.key || `option-${index + 1}`), name: String(v.name ?? "").trim(), unit: String(v.unit ?? "").trim(), price: Number(v.price) })) : [];
 
     if (name.length < 2) return res.status(400).json(fail("INVALID_NAME", "Enter a product name."));
     if (!["Grocery", "Vegetables", "Mart", "Medicine", "Meat"].includes(service)) return res.status(400).json(fail("INVALID_SERVICE", "Service must be Grocery, Vegetables, Mart or Medicine."));
     if (!Number.isFinite(price) || price <= 0) return res.status(400).json(fail("INVALID_PRICE", "Enter a valid price."));
     if (mrp !== null && (!Number.isFinite(mrp) || mrp < price)) return res.status(400).json(fail("INVALID_MRP", "MRP must be greater than or equal to the combo price."));
+    if (variants.some((v: any) => !v.name || !Number.isFinite(v.price) || v.price < 0)) return res.status(400).json(fail("INVALID_VARIANTS", "Each quantity option needs a name and a valid price."));
 
     let branchId: any = null;
     const tenantId = (req.user as any)?.tenantId ?? (req.user?.role === "SUPER_ADMIN" ? String(body.tenantId ?? "").trim().toLowerCase() : "");
@@ -2788,6 +2792,7 @@ adminRouter.post("/products", async (req: AuthedRequest, res) => {
       price,
       mrp,
       unit: String(body.quantity ?? body.unit ?? ""),
+      variants,
       category: body.category ? String(body.category) : "",
       prescriptionRequired: body.prescriptionRequired === true,
       stock: Number(body.stock) || 0,
@@ -2817,8 +2822,8 @@ adminRouter.patch("/products/:id", async (req: AuthedRequest, res) => {
     if (body.name !== undefined) product.name = String(body.name).trim();
     if (body.description !== undefined) product.description = String(body.description);
     if (body.imageUrl !== undefined) product.imageUrl = body.imageUrl || null;
-    if (body.price !== undefined || body.comboPrice !== undefined) {
-      const price = Number(body.comboPrice ?? body.price);
+    if (body.basePrice !== undefined || body.price !== undefined) {
+      const price = Number(body.basePrice ?? body.price);
       if (!Number.isFinite(price) || price <= 0) return res.status(400).json(fail("INVALID_PRICE", "Enter a valid price."));
       product.price = price;
     }
@@ -2833,6 +2838,12 @@ adminRouter.patch("/products/:id", async (req: AuthedRequest, res) => {
       product.mrp = mrp;
     }
     if (body.quantity !== undefined || body.unit !== undefined) product.unit = String(body.quantity ?? body.unit ?? "");
+    if (body.variants !== undefined) {
+      if (!Array.isArray(body.variants)) return res.status(400).json(fail("INVALID_VARIANTS", "Product options must be a list."));
+      const variants = body.variants.map((v: any, index: number) => ({ key: String(v.key || `option-${index + 1}`), name: String(v.name ?? "").trim(), unit: String(v.unit ?? "").trim(), price: Number(v.price) }));
+      if (variants.some((v: any) => !v.name || !Number.isFinite(v.price) || v.price < 0)) return res.status(400).json(fail("INVALID_VARIANTS", "Each product option needs a name and a valid price."));
+      product.variants = variants as any;
+    }
     if (body.category !== undefined) product.category = String(body.category);
     if (body.prescriptionRequired !== undefined) product.prescriptionRequired = body.prescriptionRequired === true;
     if (body.eta !== undefined) product.eta = String(body.eta);

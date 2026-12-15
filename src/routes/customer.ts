@@ -1,5 +1,5 @@
 import { Router } from "express";
-import { AuditLog, CatalogCategory, Order, OrderRating, PricingRule, Product, Restaurant, ServiceConfig, ServiceOrder, Setting, SupportTicket, User, nextSequence } from "../models.js";
+import { AuditLog, Banner, CatalogCategory, Order, OrderRating, PricingRule, Product, Restaurant, ServiceConfig, ServiceOrder, Setting, SupportTicket, User, nextSequence } from "../models.js";
 import { requireAuth, type AuthedRequest } from "../lib/auth.js";
 import { ok, fail } from "../lib/http.js";
 import { haversineKm, isValidCoordinate } from "../lib/geo.js";
@@ -9,13 +9,21 @@ import { getOSRMDirections } from "../lib/osrm.js";
 import { getCurrentBusinessConfig, getPricingSnapshot, getPricingSnapshotForVendor, getServicePricing, isServiceEnabled } from "../lib/pricingSettings.js";
 import { calculateDistanceDeliveryFee } from "../lib/pricing.js";
 import { reserveLines, consumeReservations, releaseReservations } from "../lib/inventory.js";
-import { applyBannerDeal, loadBannerForCheckout, recordBannerClaim } from "../lib/bannerOffers.js";
+import { applyBannerDeal, isBannerOfferOpen, loadBannerForCheckout, recordBannerClaim } from "../lib/bannerOffers.js";
 import { getPartnerRatingSummaries } from "../lib/ratings.js";
 import { notifyNearbyPartnersServiceJob } from "../lib/delivery.js";
 
 export const customerRouter = Router();
 
 const SUPPORT_REASONS = new Set(["Order delayed", "Missing item", "Wrong item", "Food quality issue", "Payment issue", "Delivery partner issue", "Refund issue", "Other"]);
+
+async function activeBannerProductIdsForService(service: string): Promise<unknown[]> {
+  const offers = await Banner.find(
+    { service: service.toUpperCase(), active: true, linkType: "PRODUCTS" },
+    { active: 1, productIds: 1, maxCustomers: 1, claimsCount: 1, endsAt: 1 },
+  ).lean();
+  return offers.filter((banner: any) => isBannerOfferOpen(banner)).flatMap((banner: any) => banner.productIds ?? []);
+}
 
 // Addresses are looked up fresh from the user document (never trusted from
 // the request) so a customer can only ever read or edit their own.
@@ -472,8 +480,10 @@ customerRouter.get("/services/:key/products", async (req, res) => {
     const category = String(req.query.category ?? "").trim();
     const filter: Record<string, unknown> = { service, stock: { $gt: 0 } };
     if (category) filter.category = category;
+    const offeredProductIds = await activeBannerProductIdsForService(service);
+    if (offeredProductIds.length) filter._id = { $nin: offeredProductIds };
     const products = await Product.find(filter).sort({ vendorName: 1, name: 1 }).lean();
-    res.json(ok({ products: (products as any[]).map((p) => ({ id: String(p._id), service: p.service, vendorId: String(p.vendorId), vendorName: p.vendorName, name: p.name, description: p.description, imageUrl: p.imageUrl ?? null, price: p.price, comboPrice: p.price, mrp: p.mrp ?? null, unit: p.unit ?? null, quantity: p.unit ?? null, category: p.category ?? "", prescriptionRequired: Boolean(p.prescriptionRequired ?? false), stock: p.stock, rating: p.rating, eta: p.eta })) }));
+    res.json(ok({ products: (products as any[]).map((p) => ({ id: String(p._id), service: p.service, vendorId: String(p.vendorId), vendorName: p.vendorName, name: p.name, description: p.description, imageUrl: p.imageUrl ?? null, price: p.price, comboPrice: p.price, basePrice: p.price, mrp: p.mrp ?? null, unit: p.unit ?? null, quantity: p.unit ?? null, variants: (p.variants ?? []).map((v: any) => ({ key: v.key, name: v.name, unit: v.unit ?? "", price: Number(v.price) })), category: p.category ?? "", prescriptionRequired: Boolean(p.prescriptionRequired ?? false), stock: p.stock, rating: p.rating, eta: p.eta })) }));
   } catch (e) {
     res.status(500).json(fail("PRODUCTS_UNAVAILABLE", e instanceof Error ? e.message : "Unable to load products"));
   }
@@ -488,11 +498,14 @@ customerRouter.get("/services/:key/categories", async (req, res) => {
     if (!["Food", "Grocery", "Vegetables", "Mart", "Medicine", "Meat"].includes(service)) {
       return res.status(400).json(fail("INVALID_SERVICE", "This service does not have a product catalog."));
     }
-    const [saved, productRows, restaurants] = await Promise.all([CatalogCategory.find({ service }).sort({ sortOrder: 1, label: 1 }).lean(), Product.aggregate([
-      { $match: { service, category: { $type: "string", $ne: "" } } },
+    const [saved, offeredProductIds, restaurants] = await Promise.all([CatalogCategory.find({ service }).sort({ sortOrder: 1, label: 1 }).lean(), service === "Food" ? Promise.resolve([]) : activeBannerProductIdsForService(service), service === "Food" ? Restaurant.find({ cuisines: { $exists: true, $ne: [] } }, { cuisines: 1, imageUrl: 1 }).lean() : Promise.resolve([])]);
+    const productMatch: Record<string, unknown> = { service, category: { $type: "string", $ne: "" } };
+    if (offeredProductIds.length) productMatch._id = { $nin: offeredProductIds };
+    const productRows = await Product.aggregate([
+      { $match: productMatch },
       { $group: { _id: "$category", imageUrl: { $first: "$imageUrl" } } },
       { $sort: { _id: 1 } },
-    ]).option({ maxTimeMS: 8000 }), service === "Food" ? Restaurant.find({ cuisines: { $exists: true, $ne: [] } }, { cuisines: 1, imageUrl: 1 }).lean() : Promise.resolve([])]);
+    ]).option({ maxTimeMS: 8000 });
     const categories = new Map(saved.map((row: any) => [row.key, { key: row.key, label: row.label, imageUrl: row.imageUrl ?? null }]));
     for (const row of productRows as any[]) {
       if (categories.has(row._id)) continue;
@@ -627,7 +640,9 @@ customerRouter.post("/service-orders", requireAuth, async (req: AuthedRequest, r
       const serviceOk = isStoreOrder ? Boolean(product && STORE_SERVICES.has(product.service)) : product?.service === service;
       if (!product || !serviceOk) return res.status(409).json(fail("PRODUCT_UNAVAILABLE", "A selected product is no longer available."));
       if (!Number.isInteger(quantity) || quantity < 1 || quantity > 20 || product.stock < quantity) return res.status(409).json(fail("OUT_OF_STOCK", `${product.name} does not have enough stock.`));
-      lines.push({ product, quantity });
+      const variant = entry.variantId ? (product.variants ?? []).find((item: any) => item.key === String(entry.variantId)) : null;
+      if (entry.variantId && !variant) return res.status(409).json(fail("PRODUCT_OPTION_UNAVAILABLE", `${product.name} no longer has that quantity option.`));
+      lines.push({ product, quantity, variant, unitPrice: Number(variant?.price ?? product.price) });
     }
     if (lines.some((line) => String(line.product.vendorId) !== String(lines[0].product.vendorId))) return res.status(409).json(fail("MULTI_VENDOR_CART", "Place separate orders for different stores."));
 
@@ -643,7 +658,7 @@ customerRouter.post("/service-orders", requireAuth, async (req: AuthedRequest, r
     const pricingContext = await getPricingSnapshotForVendor(String(lines[0].product.vendorId));
     const pricing = pricingContext.pricing;
     const rawTip = Math.max(0, Math.round(Number(body.tip ?? 0)) || 0);
-    const subtotal = Math.round(lines.reduce((sum, line) => sum + line.product.price * line.quantity, 0));
+    const subtotal = Math.round(lines.reduce((sum, line) => sum + line.unitPrice * line.quantity, 0));
     const deliveryDistanceKm = isStoreOrder && isValidCoordinate(body.address?.latitude, body.address?.longitude)
       ? haversineKm({ latitude: Number(storeLocation.latitude), longitude: Number(storeLocation.longitude) }, { latitude: Number(body.address.latitude), longitude: Number(body.address.longitude) })
       : null;
@@ -663,9 +678,9 @@ customerRouter.post("/service-orders", requireAuth, async (req: AuthedRequest, r
           },
           lines.map((line) => ({
             productId: String(line.product._id),
-            unitPrice: Number(line.product.price),
+            unitPrice: Number(line.unitPrice),
             quantity: Number(line.quantity),
-            lineTotal: Number(line.product.price) * Number(line.quantity),
+            lineTotal: Number(line.unitPrice) * Number(line.quantity),
           })),
           (bannerDoc.productIds ?? []).map(String),
         );
@@ -702,7 +717,7 @@ customerRouter.post("/service-orders", requireAuth, async (req: AuthedRequest, r
         reference, service, vendorId: lines[0].product.vendorId, vendorName: lines[0].product.vendorName, customerId: req.user!._id, customerName: req.user!.name,
         status: "READY_FOR_PICKUP", total,
         details: {
-          items: lines.map((line) => ({ productId: String(line.product._id), name: line.product.name, service: line.product.service, quantity: line.quantity, unitPrice: line.product.price, lineTotal: line.product.price * line.quantity, prescriptionRequired: Boolean(line.product.prescriptionRequired ?? false) })),
+          items: lines.map((line) => ({ productId: String(line.product._id), name: line.product.name, service: line.product.service, quantity: line.quantity, unitPrice: line.unitPrice, lineTotal: line.unitPrice * line.quantity, ...(line.variant ? { variantId: line.variant.key, variantName: line.variant.name, unit: line.variant.unit ?? "" } : {}), prescriptionRequired: Boolean(line.product.prescriptionRequired ?? false) })),
           services: distinctServices, serviceGroup: "GoCart Store",
           prescriptionRequired: rxLines.length > 0, prescriptionProvided: rxLines.length ? body.prescriptionProvided === true : undefined,
           address: body.address ?? null,
