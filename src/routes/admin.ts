@@ -2433,6 +2433,18 @@ adminRouter.delete("/restaurants/:id/menu/:itemId", async (req: AuthedRequest, r
 // directly like any other catalog entry.
 
 const catalogServices = ["Food", "Grocery", "Vegetables", "Mart", "Medicine", "Meat"] as const;
+
+function productCategoryFromVirtualId(id: string): { service: string; key: string } | null {
+  const prefix = "product-category:";
+  if (!id.startsWith(prefix)) return null;
+  const value = id.slice(prefix.length);
+  const separator = value.indexOf(":");
+  if (separator <= 0) return null;
+  const service = value.slice(0, separator);
+  const key = value.slice(separator + 1);
+  if (!(catalogServices as readonly string[]).includes(service) || !key) return null;
+  return { service, key };
+}
 function storedImageUrl(value: any): string | null {
   if (typeof value === "string") return value.trim() || null;
   if (Array.isArray(value)) { for (const item of value) { const found = storedImageUrl(item); if (found) return found; } return null; }
@@ -2619,7 +2631,24 @@ adminRouter.post("/product-categories", async (req: AuthedRequest, res) => {
 
 adminRouter.patch("/product-categories/:id", async (req: AuthedRequest, res) => {
   try {
-    const category = await CatalogCategory.findById(req.params.id);
+    const virtual = productCategoryFromVirtualId(req.params.id);
+    const category = virtual
+      ? await CatalogCategory.findOne({ service: virtual.service, key: virtual.key })
+      : await CatalogCategory.findById(req.params.id);
+    if (!category && !virtual) return res.status(404).json(fail("CATEGORY_NOT_FOUND", "Category not found."));
+    if (!category && virtual) {
+      const body = req.body ?? {};
+      const label = String(body.label ?? "").trim();
+      const key = String(body.key ?? virtual.key).trim();
+      const imageUrl = body.imageUrl ? String(body.imageUrl) : null;
+      const sortOrder = Number(body.sortOrder) || 0;
+      if (label.length < 2 || !key) return res.status(400).json(fail("INVALID_CATEGORY", "Enter a category name."));
+      if (imageUrl && imageUrl.length > 1_500_000) return res.status(400).json(fail("IMAGE_TOO_LARGE", "Choose a smaller category image."));
+      const promoted = await CatalogCategory.create({ service: virtual.service, key, label, imageUrl, sortOrder });
+      if (key !== virtual.key) await Product.updateMany({ service: virtual.service, category: virtual.key }, { $set: { category: key } });
+      await audit(req, "product_category.edit", "product_category", String(promoted._id), { service: virtual.service, key: virtual.key }, promoted.toObject());
+      return res.json(ok({ category: catalogCategoryDTO(promoted) }, "Category updated"));
+    }
     if (!category) return res.status(404).json(fail("CATEGORY_NOT_FOUND", "Category not found."));
     const before = category.toObject();
     const body = req.body ?? {};
@@ -2641,10 +2670,15 @@ adminRouter.patch("/product-categories/:id", async (req: AuthedRequest, res) => 
 
 adminRouter.delete("/product-categories/:id", async (req: AuthedRequest, res) => {
   try {
-    const category = await CatalogCategory.findByIdAndDelete(req.params.id);
-    if (!category) return res.status(404).json(fail("CATEGORY_NOT_FOUND", "Category not found."));
-    await Product.updateMany({ service: category.service, category: category.key }, { $set: { category: "" } });
-    await audit(req, "product_category.delete", "product_category", req.params.id, catalogCategoryDTO(category), null);
+    const virtual = productCategoryFromVirtualId(req.params.id);
+    const category = virtual
+      ? await CatalogCategory.findOneAndDelete({ service: virtual.service, key: virtual.key })
+      : await CatalogCategory.findByIdAndDelete(req.params.id);
+    if (!category && !virtual) return res.status(404).json(fail("CATEGORY_NOT_FOUND", "Category not found."));
+    const service = category?.service ?? virtual!.service;
+    const key = category?.key ?? virtual!.key;
+    await Product.updateMany({ service, category: key }, { $set: { category: "" } });
+    await audit(req, "product_category.delete", "product_category", req.params.id, category ? catalogCategoryDTO(category) : { service, key, source: "product" }, null);
     res.json(ok({ deleted: true }, "Category deleted"));
   } catch (e) {
     res.status(500).json(fail("CATEGORY_DELETE_FAILED", e instanceof Error ? e.message : "Could not delete category"));
