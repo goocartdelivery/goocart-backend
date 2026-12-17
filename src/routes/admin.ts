@@ -2277,7 +2277,7 @@ function parseOptionalDate(value: unknown): Date | null {
   return date;
 }
 
-async function validateCouponTargets(body: Record<string, unknown>, service: CouponService) {
+async function validateCouponTargets(body: Record<string, unknown>, service: CouponService, allowLegacyMissingRestaurants = false) {
   const targetRestaurantIds = [...new Set(Array.isArray(body.targetRestaurantIds) ? body.targetRestaurantIds.map(String).filter(Boolean) : [])];
   const targetFoodItemIds = [...new Set(Array.isArray(body.targetFoodItemIds) ? body.targetFoodItemIds.map(String).filter(Boolean) : [])];
   const targetProductIds = [...new Set(Array.isArray(body.targetProductIds) ? body.targetProductIds.map(String).filter(Boolean) : [])];
@@ -2290,7 +2290,10 @@ async function validateCouponTargets(body: Record<string, unknown>, service: Cou
 
   if (service === "Food") {
     const restaurants = targetRestaurantIds.length ? await Restaurant.find({ _id: { $in: targetRestaurantIds } }, { _id: 1 }).lean() : [];
-    if (restaurants.length !== targetRestaurantIds.length) throw new Error("One or more selected restaurants no longer exist.");
+    // Existing coupons can retain restaurant ids after a restaurant is removed.
+    // Keep those inert legacy references when editing the coupon so unrelated
+    // fields remain editable; new coupons still require valid restaurants.
+    if (restaurants.length !== targetRestaurantIds.length && !allowLegacyMissingRestaurants) throw new Error("One or more selected restaurants no longer exist.");
 
     const foods = targetFoodItemIds.length ? await FoodItem.find({ _id: { $in: targetFoodItemIds } }, { _id: 1, restaurantId: 1 }).lean() : [];
     if (foods.length !== targetFoodItemIds.length) throw new Error("One or more selected food items no longer exist.");
@@ -2476,7 +2479,7 @@ adminRouter.patch("/coupons/:id", async (req: AuthedRequest, res) => {
           giftQuantity: body.giftQuantity ?? (coupon as any).giftQuantity,
           giftCategoryKey: body.giftCategoryKey ?? (coupon as any).giftCategoryKey,
         };
-        const targets = await validateCouponTargets(merged, ((coupon as any).service || "Food") as CouponService);
+        const targets = await validateCouponTargets(merged, ((coupon as any).service || "Food") as CouponService, true);
         Object.assign(coupon as any, targets);
       } catch (error) {
         return res.status(400).json(fail("INVALID_TARGETS", error instanceof Error ? error.message : "Invalid offer targets."));
