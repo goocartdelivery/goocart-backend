@@ -1,6 +1,7 @@
 import { Router } from "express";
-import { AuditLog, Banner, Coupon, FoodItem, Order, Restaurant, User, nextSequence } from "../models.js";
+import { AuditLog, Banner, FoodItem, Order, Restaurant, User, nextSequence } from "../models.js";
 import { calculateBill, calculateDistanceDeliveryFee, type CouponRule } from "../lib/pricing.js";
+import { assertCouponEligible, loadActiveCoupon, resolveFoodGiftLines, toCouponRule, CouponError } from "../lib/coupons.js";
 import { getPricingSnapshotForVendor } from "../lib/pricingSettings.js";
 import { canTransition, generateOrderNumber, generateOtp, TERMINAL_STATUSES, type OrderStatus } from "../lib/orderState.js";
 import { canAdmin, canPartner, canTelecaller, canVendor, hasVendorPermission, requireAuth, type AuthedRequest } from "../lib/auth.js";
@@ -98,6 +99,7 @@ async function priceLines(restaurantId: string, requested: any[]) {
     const unitPrice = basePrice + addons.reduce((s, a) => s + a.price, 0);
     lines.push({
       foodItemId: item._id,
+      categoryKey: item.categoryKey ?? null,
       name: item.name,
       imageUrl: item.imageUrl,
       veg: item.veg,
@@ -111,22 +113,36 @@ async function priceLines(restaurantId: string, requested: any[]) {
   return lines;
 }
 
-async function resolveCoupon(code: string | null | undefined, restaurantId: string, lines: any[]): Promise<CouponRule | null> {
-  if (!code) return null;
-  const c: any = await Coupon.findOne({ code: String(code).toUpperCase(), active: true }).lean();
-  if (!c) throw new OrderError("INVALID_COUPON", "That coupon is not valid.", 409);
-  const restaurantTargets = (c.targetRestaurantIds ?? []).map(String);
-  if (restaurantTargets.length && !restaurantTargets.includes(restaurantId)) {
-    throw new OrderError("COUPON_NOT_APPLICABLE", "This offer is not available at this restaurant.", 409);
+async function resolveCoupon(code: string | null | undefined, restaurantId: string, lines: any[], userId?: string | null): Promise<{ rule: CouponRule | null; giftLines: any[] }> {
+  if (!code) return { rule: null, giftLines: [] };
+  try {
+    const doc = await loadActiveCoupon(code);
+    const cartLines = lines.filter((line) => !line.isFreeGift).map((line) => ({
+      id: String(line.foodItemId),
+      categoryKey: line.categoryKey ?? null,
+      lineTotal: Number(line.lineTotal || 0),
+      restaurantId,
+    }));
+    const subtotal = cartLines.reduce((sum, line) => sum + line.lineTotal, 0);
+    const { eligibleSubtotal } = await assertCouponEligible(doc, {
+      service: "Food",
+      userId,
+      subtotal,
+      restaurantId,
+      lines: cartLines,
+    });
+    if (doc.type === "FREE_ITEM") {
+      const giftLines = await resolveFoodGiftLines(doc, restaurantId);
+      return { rule: null, giftLines };
+    }
+    if (doc.type === "FIXED_FARE") {
+      throw new CouponError("COUPON_NOT_APPLICABLE", "This offer is for rides, not food orders.");
+    }
+    return { rule: toCouponRule(doc, eligibleSubtotal), giftLines: [] };
+  } catch (error) {
+    if (error instanceof CouponError) throw new OrderError(error.code, error.message, error.status);
+    throw error;
   }
-
-  const foodTargets = new Set((c.targetFoodItemIds ?? []).map(String));
-  const eligibleLines = foodTargets.size ? lines.filter((line) => foodTargets.has(String(line.foodItemId))) : lines;
-  if (!eligibleLines.length) {
-    throw new OrderError("COUPON_NOT_APPLICABLE", "Add an eligible food item to use this offer.", 409);
-  }
-  const eligibleSubtotal = eligibleLines.reduce((sum, line) => sum + Number(line.lineTotal || 0), 0);
-  return { code: c.code, type: c.type, value: c.value, minOrder: c.minOrder, maxDiscount: c.maxDiscount ?? null, eligibleSubtotal };
 }
 
 /** Every vendor login tied to a restaurant: the owner plus any staff. */
@@ -199,7 +215,10 @@ ordersRouter.post("/", requireAuth, async (req: AuthedRequest, res) => {
         } as any);
       }
     }
-    const coupon = await resolveCoupon(body.couponCode, String(restaurant._id), lines);
+    const couponResult = await resolveCoupon(body.couponCode, String(restaurant._id), lines, String(req.user!._id));
+    for (const gift of couponResult.giftLines) lines.push(gift);
+    const coupon = couponResult.rule;
+    const appliedCouponCode = coupon?.code ?? (couponResult.giftLines.length ? String(body.couponCode).trim().toUpperCase() : null);
     const pricingSnapshot = await getPricingSnapshotForVendor(String(restaurant._id));
     const pricingSettings = { ...pricingSnapshot.pricing, ...(restaurant.commissionPercent === null || restaurant.commissionPercent === undefined ? {} : { vendorCommissionPercent: restaurant.commissionPercent }) };
     pricingSnapshot.pricing = pricingSettings;
@@ -299,7 +318,7 @@ ordersRouter.post("/", requireAuth, async (req: AuthedRequest, res) => {
           status: initialStatus,
           paymentMethod,
           paymentStatus: paymentMethod === "COD" ? "NOT_APPLICABLE" : "PAID",
-          couponCode: coupon?.code ?? null,
+          couponCode: appliedCouponCode,
           instructions: Array.isArray(body.instructions) ? body.instructions : [],
           bill,
           deliveryAddress: body.deliveryAddress,

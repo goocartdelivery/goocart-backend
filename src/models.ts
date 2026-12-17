@@ -1084,26 +1084,43 @@ const foodItemSchema = new Schema(
 );
 foodItemSchema.index({ name: "text" });
 
+const COUPON_SERVICES = ["Food", "Grocery", "Vegetables", "Mart", "Medicine", "Meat", "Bike Taxi", "Parcel"] as const;
+const COUPON_TYPES = ["PERCENT", "FLAT", "FREE_DELIVERY", "FREE_ITEM", "FIXED_FARE"] as const;
+
 const couponSchema = new Schema(
   {
     code: { type: String, required: true, unique: true, uppercase: true },
     tenantId: { type: String, default: null, index: true },
     title: String,
     description: { type: String, default: "" },
-    type: { type: String, enum: ["PERCENT", "FLAT", "FREE_DELIVERY"], required: true },
+    // Legacy coupons without service default to Food so existing codes keep working.
+    service: { type: String, enum: COUPON_SERVICES, default: "Food", index: true },
+    type: { type: String, enum: COUPON_TYPES, required: true },
     value: { type: Number, default: 0 },
     minOrder: { type: Number, default: 0 },
     maxDiscount: { type: Number, default: null },
     active: { type: Boolean, default: true },
-    // Empty targets mean platform-wide. When restaurants are selected the
-    // coupon only works for orders from those restaurants; selected food
-    // items narrow the discounted subtotal even further.
+    firstOrderOnly: { type: Boolean, default: false },
+    maxDistanceKm: { type: Number, default: null },
+    startsAt: { type: Date, default: null },
+    endsAt: { type: Date, default: null },
+    // Empty targets mean platform-wide within the coupon's service. When
+    // restaurants/products/categories are selected the coupon only applies
+    // to matching cart lines.
     targetRestaurantIds: { type: [Schema.Types.ObjectId], ref: "Restaurant", default: [] },
     targetFoodItemIds: { type: [Schema.Types.ObjectId], ref: "FoodItem", default: [] },
+    targetProductIds: { type: [Schema.Types.ObjectId], ref: "Product", default: [] },
+    triggerCategoryKeys: { type: [String], default: [] },
+    giftFoodItemIds: { type: [Schema.Types.ObjectId], ref: "FoodItem", default: [] },
+    giftProductIds: { type: [Schema.Types.ObjectId], ref: "Product", default: [] },
+    giftLabel: { type: String, default: "" },
+    giftQuantity: { type: Number, default: 1, min: 1 },
+    giftCategoryKey: { type: String, default: "" },
     showOnHome: { type: Boolean, default: true },
   },
   opts,
 );
+couponSchema.index({ service: 1, active: 1 });
 
 // --- Orders ---------------------------------------------------------------
 
@@ -1485,6 +1502,41 @@ const bannerSchema = new Schema(
 );
 bannerSchema.index({ service: 1, active: 1, sortOrder: 1 });
 
+/** One selectable SKU inside a Pick-N vegetable combo pool. */
+const comboOfferItemSchema = new Schema(
+  {
+    productId: { type: Schema.Types.ObjectId, ref: "Product", required: true },
+    price: { type: Number, required: true, min: 0 },
+    quantity: { type: Number, required: true, min: 1, default: 1 },
+    unit: { type: String, default: "" },
+    variantKey: { type: String, default: "" },
+  },
+  { _id: false },
+);
+
+/**
+ * Admin-configured Pick-N combo for Vegetables: customer chooses exactly
+ * `maxItems` products from `items` and pays the fixed `comboPrice`.
+ */
+const comboOfferSchema = new Schema(
+  {
+    tenantId: { type: String, default: null, index: true },
+    branchId: { type: Schema.Types.ObjectId, ref: "Branch", default: null, index: true },
+    service: { type: String, required: true, default: "Vegetables", index: true },
+    title: { type: String, required: true, default: "Combo Offer" },
+    subtitle: { type: String, default: "" },
+    imageUrl: { type: String, default: null },
+    comboPrice: { type: Number, required: true, min: 0 },
+    maxItems: { type: Number, required: true, min: 1 },
+    items: { type: [comboOfferItemSchema], default: [] },
+    active: { type: Boolean, default: true },
+    sortOrder: { type: Number, default: 0, index: true },
+    endsAt: { type: Date, default: null },
+  },
+  opts,
+);
+comboOfferSchema.index({ service: 1, active: 1, sortOrder: 1 });
+
 const serviceOrderSchema = new Schema(
   {
     tenantId: { type: String, default: null, index: true },
@@ -1775,7 +1827,7 @@ function installTenantQueryGuard(schema: mongoose.Schema) {
     if (schema === userSchema && scope.userId && initialFilter._id !== undefined && String(initialFilter._id) === scope.userId) return next();
     if (schema === userSchema && readOnlyOperation && initialFilter.role === "CUSTOMER" && initialFilter._id !== undefined) return next();
     if ([orderSchema, serviceOrderSchema].includes(schema as any) && scope.role === "CUSTOMER" && String(this.getFilter().customerId ?? "") === scope.userId) return next();
-    const inheritable = [couponSchema, productSchema, catalogCategorySchema, catalogServiceCategorySchema, bannerSchema, pricingRuleSchema, vendorOfferSchema].includes(schema as any);
+    const inheritable = [couponSchema, productSchema, catalogCategorySchema, catalogServiceCategorySchema, bannerSchema, comboOfferSchema, pricingRuleSchema, vendorOfferSchema].includes(schema as any);
     const branchScoped = Boolean(schema.path("branchId") && (scope.role === "BRANCH_ADMIN" || scope.branchIds.length));
     const predicates: Record<string, unknown>[] = [];
     if (scope.legacyOnly) {
@@ -1816,7 +1868,7 @@ function installTenantQueryGuard(schema: mongoose.Schema) {
     const scope = currentTenantScope();
     if (!scope || !schema.path("tenantId")) return next();
     const pipeline = this.pipeline();
-    const inheritable = [couponSchema, productSchema, catalogCategorySchema, catalogServiceCategorySchema, bannerSchema, pricingRuleSchema, vendorOfferSchema].includes(schema as any);
+    const inheritable = [couponSchema, productSchema, catalogCategorySchema, catalogServiceCategorySchema, bannerSchema, comboOfferSchema, pricingRuleSchema, vendorOfferSchema].includes(schema as any);
     const branchScoped = Boolean(schema.path("branchId") && (scope.role === "BRANCH_ADMIN" || scope.branchIds.length));
     const match = scope.legacyOnly
       ? { $match: { tenantId: null, ...(branchScoped ? { branchId: null } : {}) } }
@@ -1844,7 +1896,7 @@ function installTenantQueryGuard(schema: mongoose.Schema) {
   });
 }
 
-for (const schema of [userSchema, restaurantSchema, foodItemSchema, couponSchema, orderSchema, productSchema, catalogCategorySchema, catalogServiceCategorySchema, bannerSchema, serviceOrderSchema, vendorOfferSchema, pricingRuleSchema, reservationSchema, auditLogSchema, orderRatingSchema, supportTicketSchema, vendorSettlementSchema, partnerSettlementSchema]) {
+for (const schema of [userSchema, restaurantSchema, foodItemSchema, couponSchema, orderSchema, productSchema, catalogCategorySchema, catalogServiceCategorySchema, bannerSchema, comboOfferSchema, serviceOrderSchema, vendorOfferSchema, pricingRuleSchema, reservationSchema, auditLogSchema, orderRatingSchema, supportTicketSchema, vendorSettlementSchema, partnerSettlementSchema]) {
   installTenantQueryGuard(schema);
 }
 
@@ -1852,6 +1904,7 @@ export const Product = model("Product", productSchema);
 export const CatalogCategory = model("CatalogCategory", catalogCategorySchema);
 export const CatalogServiceCategory = model("CatalogServiceCategory", catalogServiceCategorySchema);
 export const Banner = model("Banner", bannerSchema);
+export const ComboOffer = model("ComboOffer", comboOfferSchema);
 export const Reservation = model("Reservation", reservationSchema);
 export const ServiceOrder = model("ServiceOrder", serviceOrderSchema);
 export const VendorOffer = model("VendorOffer", vendorOfferSchema);

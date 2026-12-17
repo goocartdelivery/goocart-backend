@@ -47,6 +47,8 @@ export type CouponRule = {
   eligibleSubtotal?: number;
 };
 
+/** Amount-off / free-delivery only — FREE_ITEM and FIXED_FARE are handled in lib/coupons.ts. */
+
 export type PricedLine = { unitPrice: number; quantity: number; lineTotal: number };
 
 export type Bill = {

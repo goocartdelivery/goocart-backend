@@ -12,7 +12,7 @@ test("admin controls platform pricing, restaurant offers, and coupons end to end
   process.env.AWS_LAMBDA_FUNCTION_NAME = "test";
   process.env.ADMIN_USER_EMAILS = "admin@pricing.test";
 
-  const [{ default: app }, { connectDb, disconnectDb }, { Restaurant, FoodItem }] = await Promise.all([
+  const [{ default: app }, { connectDb, disconnectDb }, { Restaurant, FoodItem, Product, PricingRule }] = await Promise.all([
     import(`../dist/index.js?test=${Date.now()}`),
     import("../dist/lib/db.js"),
     import("../dist/models.js"),
@@ -177,4 +177,115 @@ test("admin controls platform pricing, restaurant offers, and coupons end to end
   // --- Public pricing endpoint reflects the same admin-set values ---------
   const publicPricing = await request("/api/v1/catalog/pricing-settings");
   assert.equal(publicPricing.json.data.pricing.deliveryFee, 45);
+
+  // --- FREE_ITEM food coupon injects a zero-price gift line ----------------
+  const drink = await FoodItem.create({
+    slug: "pricing-drink",
+    restaurantId: restaurant._id,
+    categoryKey: "drinks",
+    name: "Free Lassi",
+    price: 40,
+    veg: true,
+    available: true,
+  });
+  const freeItemCreate = await request("/api/v1/admin/coupons", {
+    token: admin.token,
+    method: "POST",
+    body: {
+      code: "BIRYANIDRINK",
+      title: "Meal gets a drink",
+      service: "Food",
+      type: "FREE_ITEM",
+      targetRestaurantIds: [String(restaurant._id)],
+      targetFoodItemIds: [String(item._id)],
+      giftFoodItemIds: [String(drink._id)],
+      giftQuantity: 1,
+    },
+  });
+  assert.equal(freeItemCreate.status, 200, JSON.stringify(freeItemCreate.json));
+  const freeItemOrder = await placeOrder("BIRYANIDRINK", [{ foodItemId: String(item._id), quantity: 1, addonIds: [] }]);
+  assert.equal(freeItemOrder.status, 200, JSON.stringify(freeItemOrder.json));
+  const giftLine = freeItemOrder.json.data.order.items.find((line) => line.isFreeGift || line.unitPrice === 0 && line.name === "Free Lassi");
+  assert.ok(giftLine, "free gift line should be on the order");
+  assert.equal(giftLine.lineTotal, 0);
+
+  // --- Category-triggered meat FREE_ITEM (admin + gift resolution) ----------
+  // Full store checkout uses Mongo transactions (replica set); memory server
+  // cannot reserve stock, so we assert coupon create + gift line resolution.
+  const meatSku = await Product.create({
+    service: "Meat",
+    vendorId: customer.user.id,
+    vendorName: "Test Meat",
+    name: "Chicken Curry Cut",
+    price: 250,
+    stock: 20,
+    category: "chicken",
+    rating: 4.5,
+    eta: "30 min",
+  });
+  const meatCoupon = await request("/api/v1/admin/coupons", {
+    token: admin.token,
+    method: "POST",
+    body: {
+      code: "MEATEGGS",
+      service: "Meat",
+      type: "FREE_ITEM",
+      triggerCategoryKeys: ["chicken"],
+      giftLabel: "4 eggs",
+      giftQuantity: 1,
+      minOrder: 0,
+    },
+  });
+  assert.equal(meatCoupon.status, 200, JSON.stringify(meatCoupon.json));
+  assert.deepEqual(meatCoupon.json.data.coupon.triggerCategoryKeys, ["chicken"]);
+  const { loadActiveCoupon, assertCouponEligible, resolveStoreGiftLines, matchingLines } = await import("../dist/lib/coupons.js");
+  const meatDoc = await loadActiveCoupon("MEATEGGS");
+  const meatLines = [{ id: String(meatSku._id), categoryKey: "chicken", lineTotal: 250 }];
+  assert.equal(matchingLines(meatDoc, meatLines).length, 1, "category trigger should match meat SKU");
+  await assertCouponEligible(meatDoc, { service: "Meat", userId: customer.user.id, subtotal: 250, lines: meatLines });
+  const gifts = await resolveStoreGiftLines(meatDoc, "Meat");
+  assert.ok(gifts.some((g) => g.isFreeGift && g.name === "4 eggs"), "gift label fallback should resolve");
+
+  // --- Bike Taxi FIXED_FARE first-ride coupon (wins over auto promo) -------
+  await PricingRule.findByIdAndUpdate(
+    "Bike Taxi",
+    {
+      _id: "Bike Taxi",
+      baseFare: 20,
+      perKm: 10,
+      platformFee: 5,
+      partnerPayoutPercent: 80,
+      firstRidePromoEnabled: true,
+      firstRidePromoTotal: 9,
+      firstRidePromoMaxKm: 3,
+    },
+    { upsert: true },
+  );
+  const rideCoupon = await request("/api/v1/admin/coupons", {
+    token: admin.token,
+    method: "POST",
+    body: {
+      code: "FIRST9",
+      service: "Bike Taxi",
+      type: "FIXED_FARE",
+      value: 9,
+      firstOrderOnly: true,
+      maxDistanceKm: 3,
+    },
+  });
+  assert.equal(rideCoupon.status, 200, JSON.stringify(rideCoupon.json));
+
+  const freshSignup = await request("/api/v1/auth/token", {
+    method: "POST",
+    body: { mode: "signup", email: "rider@pricing.test", name: "First Rider", password: "PricingPass#2026" },
+  });
+  const rider = freshSignup.json.data;
+  const nearPreview = await request(
+    `/api/v1/customer/services/fare-preview?service=BIKE_TAXI&pickup=Pickup+Point+One&drop=Drop+Point+Two&pickupLat=17.117&pickupLng=81.295&dropLat=17.120&dropLng=81.298&couponCode=FIRST9`,
+    { token: rider.token },
+  );
+  assert.equal(nearPreview.status, 200, JSON.stringify(nearPreview.json));
+  assert.ok(nearPreview.json.data.distanceKm <= 3, `expected short trip, got ${nearPreview.json.data.distanceKm} km`);
+  assert.equal(nearPreview.json.data.total, 9);
+  assert.equal(nearPreview.json.data.coupon.applied, true);
 });

@@ -1,5 +1,5 @@
 import { Router } from "express";
-import { AuditLog, Banner, CatalogCategory, Order, OrderRating, PricingRule, Product, Restaurant, ServiceConfig, ServiceOrder, Setting, SupportTicket, User, nextSequence } from "../models.js";
+import { AuditLog, Banner, CatalogCategory, ComboOffer, Order, OrderRating, PricingRule, Product, Restaurant, ServiceConfig, ServiceOrder, Setting, SupportTicket, User, nextSequence } from "../models.js";
 import { requireAuth, type AuthedRequest } from "../lib/auth.js";
 import { ok, fail } from "../lib/http.js";
 import { haversineKm, isValidCoordinate } from "../lib/geo.js";
@@ -8,8 +8,24 @@ import { autocompletePlaces, drivingDistanceKm, getDirections, getPlaceDetails }
 import { getOSRMDirections } from "../lib/osrm.js";
 import { getCurrentBusinessConfig, getPricingSnapshot, getPricingSnapshotForVendor, getServicePricing, isServiceEnabled } from "../lib/pricingSettings.js";
 import { calculateDistanceDeliveryFee } from "../lib/pricing.js";
+import {
+  applyRideCouponFare,
+  assertCouponEligible,
+  computeAmountDiscount,
+  CouponError,
+  loadActiveCoupon,
+  resolveStoreGiftLines,
+  STORE_COUPON_SERVICES,
+} from "../lib/coupons.js";
 import { reserveLines, consumeReservations, releaseReservations } from "../lib/inventory.js";
 import { applyBannerDeal, isBannerOfferOpen, loadBannerForCheckout, recordBannerClaim } from "../lib/bannerOffers.js";
+import {
+  applyComboOfferDeal,
+  comboOfferDTO,
+  isComboOfferOpen,
+  loadComboOfferForCheckout,
+  loadProductsForComboItems,
+} from "../lib/comboOffers.js";
 import { getPartnerRatingSummaries } from "../lib/ratings.js";
 import { notifyNearbyPartnersServiceJob } from "../lib/delivery.js";
 
@@ -410,12 +426,37 @@ customerRouter.get("/services/fare-preview", async (req: AuthedRequest, res) => 
     if (!rule) return res.status(409).json(fail("PRICING_UNAVAILABLE", `${service} pricing has not been configured by admin.`));
     const fare = Math.round(rule.baseFare + rule.perKm * distanceKm);
     const regularTotal = Math.round(fare + rule.platformFee);
+    const couponCode = String(req.query.couponCode ?? "").trim();
+
+    if (couponCode) {
+      try {
+        const doc = await loadActiveCoupon(couponCode);
+        await assertCouponEligible(doc, {
+          service: service as "Bike Taxi" | "Parcel",
+          userId: req.user ? String(req.user._id) : null,
+          subtotal: regularTotal,
+          distanceKm,
+        });
+        const applied = applyRideCouponFare(doc, regularTotal);
+        return res.json(ok({
+          distanceKm, baseFare: rule.baseFare, perKm: rule.perKm, platformFee: rule.platformFee, fare, regularTotal,
+          total: applied.total,
+          couponCode: doc.code,
+          coupon: { applied: true, discount: applied.discount, label: applied.label, type: doc.type },
+          firstRidePromo: { eligible: false, applied: false, total: null, maxDistanceKm: null, discount: 0, label: null },
+        }));
+      } catch (error) {
+        if (error instanceof CouponError) return res.status(error.status).json(fail(error.code, error.message));
+        throw error;
+      }
+    }
+
     const promoMaxKm = Number(rule.firstRidePromoMaxKm ?? 3);
     const promoTotal = Number(rule.firstRidePromoTotal ?? 9);
     const hasPreviousRide = req.user ? Boolean(await ServiceOrder.exists({ customerId: req.user._id, service: "Bike Taxi" })) : true;
     const firstRidePromoApplied = service === "Bike Taxi" && rule.firstRidePromoEnabled !== false && Boolean(req.user) && !hasPreviousRide && distanceKm <= promoMaxKm && regularTotal > Math.round(promoTotal);
     const total = firstRidePromoApplied ? Math.min(regularTotal, Math.round(promoTotal)) : regularTotal;
-    res.json(ok({ distanceKm, baseFare: rule.baseFare, perKm: rule.perKm, platformFee: rule.platformFee, fare, regularTotal, total, firstRidePromo: { eligible: firstRidePromoApplied, applied: firstRidePromoApplied, total: firstRidePromoApplied ? total : null, maxDistanceKm: promoMaxKm, discount: firstRidePromoApplied ? regularTotal - total : 0, label: firstRidePromoApplied ? `First ride offer: ₹${total} total` : null } }));
+    res.json(ok({ distanceKm, baseFare: rule.baseFare, perKm: rule.perKm, platformFee: rule.platformFee, fare, regularTotal, total, couponCode: null, coupon: null, firstRidePromo: { eligible: firstRidePromoApplied, applied: firstRidePromoApplied, total: firstRidePromoApplied ? total : null, maxDistanceKm: promoMaxKm, discount: firstRidePromoApplied ? regularTotal - total : 0, label: firstRidePromoApplied ? `First ride offer: ₹${total} total` : null } }));
   } catch (e) {
     res.status(500).json(fail("FARE_PREVIEW_FAILED", e instanceof Error ? e.message : "Could not calculate a fare"));
   }
@@ -528,6 +569,43 @@ customerRouter.get("/services/:key/categories", async (req, res) => {
   }
 });
 
+/** Active Pick-N vegetable combo offers for the customer Vegetables tab. */
+customerRouter.get("/combo-offers", async (req, res) => {
+  try {
+    const service = String(req.query.service ?? "Vegetables").trim() || "Vegetables";
+    const offers = await ComboOffer.find({ service, active: true }).sort({ sortOrder: 1, createdAt: -1 }).lean();
+    const open = offers.filter((offer: any) => isComboOfferOpen(offer));
+    const productsById = await loadProductsForComboItems(open.flatMap((o: any) => o.items ?? []));
+    const hydrated = open.map((offer) => {
+      const dto = comboOfferDTO(offer, productsById);
+      // Only surface items that still have stock for the configured quantity.
+      dto.items = dto.items.filter((item: any) => Number(item.stock ?? 0) >= Number(item.quantity ?? 1));
+      return dto;
+    }).filter((offer) => offer.items.length >= offer.maxItems);
+    res.json(ok({ offers: hydrated }));
+  } catch (e) {
+    res.status(500).json(fail("COMBO_OFFERS_UNAVAILABLE", e instanceof Error ? e.message : "Unable to load combo offers"));
+  }
+});
+
+customerRouter.get("/combo-offers/:id", async (req, res) => {
+  try {
+    const offer: any = await ComboOffer.findById(req.params.id).lean();
+    if (!offer || !isComboOfferOpen(offer)) {
+      return res.status(404).json(fail("COMBO_OFFER_NOT_FOUND", "This combo offer is unavailable."));
+    }
+    const productsById = await loadProductsForComboItems(offer.items ?? []);
+    const dto = comboOfferDTO(offer, productsById);
+    dto.items = dto.items.filter((item: any) => Number(item.stock ?? 0) >= Number(item.quantity ?? 1));
+    if (dto.items.length < dto.maxItems) {
+      return res.status(409).json(fail("COMBO_OFFER_SOLD_OUT", "Not enough items are in stock for this combo right now."));
+    }
+    res.json(ok({ offer: dto }));
+  } catch (e) {
+    res.status(500).json(fail("COMBO_OFFER_UNAVAILABLE", e instanceof Error ? e.message : "Unable to load this combo offer"));
+  }
+});
+
 customerRouter.get("/service-orders", requireAuth, async (req: AuthedRequest, res) => {
   try {
     const orders: any[] = await ServiceOrder.find({ customerId: req.user!._id }).sort({ createdAt: -1 }).limit(200).lean();
@@ -577,11 +655,35 @@ customerRouter.post("/service-orders", requireAuth, async (req: AuthedRequest, r
       if (!rule) return res.status(409).json(fail("PRICING_UNAVAILABLE", `${service} pricing has not been configured by admin.`));
       const fare = Math.round(rule.baseFare + rule.perKm * distanceKm);
       const regularTotal = Math.round(fare + rule.platformFee);
-      const promoMaxKm = Number(rule.firstRidePromoMaxKm ?? 3);
-      const promoTotal = Number(rule.firstRidePromoTotal ?? 9);
-      const hasPreviousRide = service === "Bike Taxi" && Boolean(await ServiceOrder.exists({ customerId: req.user!._id, service: "Bike Taxi" }));
-      let firstRidePromoApplied = service === "Bike Taxi" && rule.firstRidePromoEnabled !== false && !hasPreviousRide && distanceKm <= promoMaxKm && regularTotal > Math.round(promoTotal);
-      let total = firstRidePromoApplied ? Math.min(regularTotal, Math.round(promoTotal)) : regularTotal;
+      const couponCode = String(body.couponCode ?? "").trim();
+      let firstRidePromoApplied = false;
+      let total = regularTotal;
+      let couponDetails: Record<string, unknown> | null = null;
+
+      if (couponCode) {
+        try {
+          const doc = await loadActiveCoupon(couponCode);
+          await assertCouponEligible(doc, {
+            service: service as "Bike Taxi" | "Parcel",
+            userId: String(req.user!._id),
+            subtotal: regularTotal,
+            distanceKm,
+          });
+          const applied = applyRideCouponFare(doc, regularTotal);
+          total = applied.total;
+          couponDetails = { code: doc.code, type: doc.type, discount: applied.discount, label: applied.label, applied: true };
+        } catch (error) {
+          if (error instanceof CouponError) return res.status(error.status).json(fail(error.code, error.message));
+          throw error;
+        }
+      } else {
+        const promoMaxKm = Number(rule.firstRidePromoMaxKm ?? 3);
+        const promoTotal = Number(rule.firstRidePromoTotal ?? 9);
+        const hasPreviousRide = service === "Bike Taxi" && Boolean(await ServiceOrder.exists({ customerId: req.user!._id, service: "Bike Taxi" }));
+        firstRidePromoApplied = service === "Bike Taxi" && rule.firstRidePromoEnabled !== false && !hasPreviousRide && distanceKm <= promoMaxKm && regularTotal > Math.round(promoTotal);
+        total = firstRidePromoApplied ? Math.min(regularTotal, Math.round(promoTotal)) : regularTotal;
+      }
+
       const partnerPayout = Math.round(fare * Number(rule.partnerPayoutPercent ?? 80) / 100);
       const seq = await nextSequence(service === "Bike Taxi" ? "rideNumber" : "parcelNumber");
       const reference = `GOO-${service === "Bike Taxi" ? "RIDE" : "PCL"}-${new Date().getFullYear()}-${String(seq).padStart(6, "0")}`;
@@ -593,7 +695,8 @@ customerRouter.post("/service-orders", requireAuth, async (req: AuthedRequest, r
         pickupVerificationCode: String(Math.floor(1000 + Math.random() * 9000)),
         verificationCode: String(Math.floor(1000 + Math.random() * 9000)),
       };
-      if (firstRidePromoApplied) details.firstRidePromo = { applied: true, discount: regularTotal - total, standardTotal: regularTotal, chargedTotal: total, subsidy: regularTotal - total, maxDistanceKm: promoMaxKm };
+      if (firstRidePromoApplied) details.firstRidePromo = { applied: true, discount: regularTotal - total, standardTotal: regularTotal, chargedTotal: total, subsidy: regularTotal - total, maxDistanceKm: Number(rule.firstRidePromoMaxKm ?? 3) };
+      if (couponDetails) details.coupon = couponDetails;
       const pricingContext = await getPricingSnapshot();
       const orderPayload = {
         reference, service, vendorName: service === "Bike Taxi" ? "Goocart Bike" : "Goocart Parcel", customerId: req.user!._id, customerName: req.user!.name,
@@ -614,7 +717,8 @@ customerRouter.post("/service-orders", requireAuth, async (req: AuthedRequest, r
       }
       await AuditLog.create({ actorId: req.user!._id, actorRole: req.user!.role, action: "service_order.create", entityType: service, entityId: String(order._id), after: { reference, total } });
       void notifyNearbyPartnersServiceJob(order.toObject()).catch((error) => console.error("[delivery] service job notification failed", error));
-      return res.json(ok({ order: serviceOrderDTO(order.toObject()) }, firstRidePromoApplied ? "Bike Taxi booked with the first-ride offer" : service + " booked"));
+      const message = couponDetails ? `${service} booked with coupon ${String((couponDetails as any).code)}` : firstRidePromoApplied ? "Bike Taxi booked with the first-ride offer" : service + " booked";
+      return res.json(ok({ order: serviceOrderDTO(order.toObject()) }, message));
     }
 
     const requested = Array.isArray(body.items) ? body.items : [];
@@ -633,16 +737,58 @@ customerRouter.post("/service-orders", requireAuth, async (req: AuthedRequest, r
       return res.status(409).json(fail("STORE_LOCATION_NOT_CONFIGURED", "Goocart's store pickup location is not set yet. Please contact support."));
     }
 
+    const comboOfferId = String(body.comboOfferId ?? "").trim();
+    const comboProductIds: string[] = Array.isArray(body.comboProductIds)
+      ? [...new Set((body.comboProductIds as unknown[]).map((id) => String(id)))]
+      : [];
+    const comboOfferDoc = comboOfferId ? await loadComboOfferForCheckout(comboOfferId) : null;
+    if (comboOfferId && !comboOfferDoc) {
+      return res.status(409).json(fail("COMBO_OFFER_UNAVAILABLE", "This combo offer is no longer available."));
+    }
+    type ComboLineConfig = { price: number; quantity: number; variantKey: string; unit: string };
+    const comboItemByProductId = new Map<string, ComboLineConfig>(
+      (comboOfferDoc?.items ?? []).map((item: any) => [
+        String(item.productId),
+        {
+          price: Number(item.price ?? 0),
+          quantity: Math.max(1, Math.floor(Number(item.quantity ?? 1))),
+          variantKey: String(item.variantKey ?? "").trim(),
+          unit: String(item.unit ?? "").trim(),
+        },
+      ]),
+    );
+    const comboSelectedSet = new Set<string>(
+      comboProductIds.filter((id: string) => comboItemByProductId.has(id)),
+    );
+    if (comboOfferDoc && comboSelectedSet.size !== Number(comboOfferDoc.maxItems ?? 0)) {
+      return res.status(409).json(fail(
+        "COMBO_INCOMPLETE",
+        `Pick exactly ${Number(comboOfferDoc.maxItems)} items from the combo offer.`,
+      ));
+    }
+
     const lines: any[] = [];
     for (const entry of requested) {
-      const quantity = Math.floor(Number(entry.quantity));
+      let quantity = Math.floor(Number(entry.quantity));
       const product: any = await Product.findById(entry.productId).lean().catch(() => null);
       const serviceOk = isStoreOrder ? Boolean(product && STORE_SERVICES.has(product.service)) : product?.service === service;
       if (!product || !serviceOk) return res.status(409).json(fail("PRODUCT_UNAVAILABLE", "A selected product is no longer available."));
+      const productId = String(product._id);
+      const comboCfg = comboSelectedSet.has(productId) ? comboItemByProductId.get(productId) : null;
+      if (comboCfg) quantity = comboCfg.quantity;
       if (!Number.isInteger(quantity) || quantity < 1 || quantity > 20 || product.stock < quantity) return res.status(409).json(fail("OUT_OF_STOCK", `${product.name} does not have enough stock.`));
-      const variant = entry.variantId ? (product.variants ?? []).find((item: any) => item.key === String(entry.variantId)) : null;
-      if (entry.variantId && !variant) return res.status(409).json(fail("PRODUCT_OPTION_UNAVAILABLE", `${product.name} no longer has that quantity option.`));
-      lines.push({ product, quantity, variant, unitPrice: Number(variant?.price ?? product.price) });
+      const requestedVariantId = comboCfg?.variantKey || entry.variantId;
+      const variant = requestedVariantId ? (product.variants ?? []).find((item: any) => item.key === String(requestedVariantId)) : null;
+      if (requestedVariantId && !variant) return res.status(409).json(fail("PRODUCT_OPTION_UNAVAILABLE", `${product.name} no longer has that quantity option.`));
+      const unitPrice = comboCfg ? Number(comboCfg.price) : Number(variant?.price ?? product.price);
+      lines.push({
+        product,
+        quantity,
+        variant,
+        unitPrice,
+        isComboLine: Boolean(comboCfg),
+        comboUnit: comboCfg?.unit || "",
+      });
     }
     if (lines.some((line) => String(line.product.vendorId) !== String(lines[0].product.vendorId))) return res.status(409).json(fail("MULTI_VENDOR_CART", "Place separate orders for different stores."));
 
@@ -666,7 +812,7 @@ customerRouter.post("/service-orders", requireAuth, async (req: AuthedRequest, r
     let bannerDiscount = 0;
     let bannerDealLabel: string | null = null;
     const storeBannerId = String(body.bannerId ?? "").trim();
-    if (storeBannerId) {
+    if (storeBannerId && !comboOfferDoc) {
       const bannerDoc = await loadBannerForCheckout(storeBannerId);
       if (bannerDoc) {
         const dealResult = applyBannerDeal(
@@ -689,7 +835,86 @@ customerRouter.post("/service-orders", requireAuth, async (req: AuthedRequest, r
         if (dealResult.discount > 0 || dealResult.freeDelivery) bannerDealLabel = dealResult.label;
       }
     }
-    const afterDiscount = Math.max(0, subtotal - bannerDiscount);
+
+    if (comboOfferDoc) {
+      const comboResult = applyComboOfferDeal(
+        comboOfferDoc,
+        lines.map((line) => ({
+          productId: String(line.product._id),
+          unitPrice: Number(line.unitPrice),
+          quantity: Number(line.quantity),
+          lineTotal: Number(line.unitPrice) * Number(line.quantity),
+        })),
+        [...comboSelectedSet],
+      );
+      if (!comboResult.label) {
+        return res.status(409).json(fail("COMBO_INCOMPLETE", "Your combo selection is incomplete or no longer matches the offer."));
+      }
+      bannerDiscount = Math.max(bannerDiscount, comboResult.discount);
+      bannerDealLabel = comboResult.label;
+    }
+
+    // Coupons: amount-off wins over banner discount; FREE_ITEM stacks with banner.
+    let couponDiscount = 0;
+    let appliedCouponCode: string | null = null;
+    let couponDealLabel: string | null = null;
+    const giftItemRows: any[] = [];
+    const couponCode = String(body.couponCode ?? "").trim();
+    if (couponCode) {
+      try {
+        const doc = await loadActiveCoupon(couponCode);
+        const cartLines = lines.map((line) => ({
+          id: String(line.product._id),
+          categoryKey: line.product.category ?? null,
+          lineTotal: Number(line.unitPrice) * Number(line.quantity),
+        }));
+        const { eligibleSubtotal } = await assertCouponEligible(doc, {
+          service: service as any,
+          userId: String(req.user!._id),
+          subtotal,
+          lines: cartLines,
+        });
+        if (!STORE_COUPON_SERVICES.has((doc.service || service) as any) && doc.service && doc.service !== service) {
+          // assertCouponEligible already handles store cross-service; keep defensive
+        }
+        if (doc.type === "FREE_ITEM") {
+          const gifts = await resolveStoreGiftLines(doc, service);
+          for (const gift of gifts) {
+            giftItemRows.push({
+              productId: gift.productId ? String(gift.productId) : null,
+              name: gift.name,
+              service: gift.service || service,
+              quantity: gift.quantity,
+              unitPrice: 0,
+              lineTotal: 0,
+              isFreeGift: true,
+            });
+          }
+          appliedCouponCode = doc.code;
+          couponDealLabel = `${doc.code}: free item`;
+        } else if (doc.type === "FREE_DELIVERY") {
+          deliveryFee = 0;
+          appliedCouponCode = doc.code;
+          couponDealLabel = `${doc.code}: free delivery`;
+          // Coupon wins: clear banner amount discount when an amount coupon isn't used
+          // but free delivery still replaces banner free delivery.
+        } else if (doc.type === "PERCENT" || doc.type === "FLAT") {
+          couponDiscount = computeAmountDiscount(doc, eligibleSubtotal);
+          bannerDiscount = 0;
+          bannerDealLabel = null;
+          appliedCouponCode = doc.code;
+          couponDealLabel = `${doc.code}: ₹${couponDiscount} off`;
+        } else {
+          return res.status(409).json(fail("COUPON_NOT_APPLICABLE", "This coupon cannot be used on store orders."));
+        }
+      } catch (error) {
+        if (error instanceof CouponError) return res.status(error.status).json(fail(error.code, error.message));
+        throw error;
+      }
+    }
+
+    const totalDiscount = bannerDiscount + couponDiscount;
+    const afterDiscount = Math.max(0, subtotal - totalDiscount);
     const taxes = Math.round(afterDiscount * pricing.taxRatePercent / 100);
     const vendorCommission = Math.round(subtotal * pricing.vendorCommissionPercent / 100);
     const vendorPayable = Math.max(0, afterDiscount - vendorCommission);
@@ -699,7 +924,11 @@ customerRouter.post("/service-orders", requireAuth, async (req: AuthedRequest, r
     // transaction): either the whole cart's stock is held, or none of it is
     // — a cart that fails on its third item can no longer leave the first
     // two silently decremented with nothing to show for it.
-    const reserved = await reserveLines(lines.map((line) => ({ productId: line.product._id, quantity: line.quantity })), req.user!._id);
+    const reservePayload = [
+      ...lines.map((line) => ({ productId: line.product._id, quantity: line.quantity })),
+      ...giftItemRows.filter((g) => g.productId).map((g) => ({ productId: g.productId, quantity: g.quantity })),
+    ];
+    const reserved = await reserveLines(reservePayload, req.user!._id);
     if (!reserved.ok) {
       const failedLine = lines.find((line) => String(line.product._id) === reserved.productId);
       return res.status(409).json(fail("OUT_OF_STOCK", `${failedLine?.product.name ?? "An item"} just sold out.`));
@@ -717,10 +946,24 @@ customerRouter.post("/service-orders", requireAuth, async (req: AuthedRequest, r
         reference, service, vendorId: lines[0].product.vendorId, vendorName: lines[0].product.vendorName, customerId: req.user!._id, customerName: req.user!.name,
         status: "READY_FOR_PICKUP", total,
         details: {
-          items: lines.map((line) => ({ productId: String(line.product._id), name: line.product.name, service: line.product.service, quantity: line.quantity, unitPrice: line.unitPrice, lineTotal: line.unitPrice * line.quantity, ...(line.variant ? { variantId: line.variant.key, variantName: line.variant.name, unit: line.variant.unit ?? "" } : {}), prescriptionRequired: Boolean(line.product.prescriptionRequired ?? false) })),
+          items: [
+            ...lines.map((line) => ({
+              productId: String(line.product._id),
+              name: line.product.name,
+              service: line.product.service,
+              quantity: line.quantity,
+              unitPrice: line.unitPrice,
+              lineTotal: line.unitPrice * line.quantity,
+              ...(line.variant ? { variantId: line.variant.key, variantName: line.variant.name, unit: line.variant.unit ?? line.comboUnit ?? "" } : (line.comboUnit ? { unit: line.comboUnit } : {})),
+              prescriptionRequired: Boolean(line.product.prescriptionRequired ?? false),
+              ...(line.isComboLine ? { comboOfferId } : {}),
+            })),
+            ...giftItemRows,
+          ],
           services: distinctServices, serviceGroup: "GoCart Store",
           prescriptionRequired: rxLines.length > 0, prescriptionProvided: rxLines.length ? body.prescriptionProvided === true : undefined,
           address: body.address ?? null,
+          ...(comboOfferId ? { comboOfferId, comboProductIds: [...comboSelectedSet] } : {}),
           ...(isStoreOrder ? {
             pickup: storeLocation.address || "Goocart Store",
             pickupLatitude: storeLocation.latitude,
@@ -732,13 +975,15 @@ customerRouter.post("/service-orders", requireAuth, async (req: AuthedRequest, r
           bill: {
             itemTotal: subtotal,
             restaurantDiscount: 0,
-            couponDiscount: bannerDiscount,
+            couponDiscount: totalDiscount,
             deliveryFee,
             platformFee: pricing.platformFee,
             taxes,
             tip: rawTip,
             total,
             ...(bannerDealLabel ? { bannerDeal: bannerDealLabel } : {}),
+            ...(couponDealLabel ? { couponDeal: couponDealLabel } : {}),
+            ...(appliedCouponCode ? { couponCode: appliedCouponCode } : {}),
           },
           subtotal,
           deliveryFee,
@@ -754,6 +999,7 @@ customerRouter.post("/service-orders", requireAuth, async (req: AuthedRequest, r
           verificationCode: String(Math.floor(1000 + Math.random() * 9000)),
           reservationIds: reserved.reservations.map((r) => r.reservationId),
           ...(bannerDealLabel ? { bannerDeal: bannerDealLabel } : {}),
+          ...(appliedCouponCode ? { couponCode: appliedCouponCode } : {}),
         },
       });
     } catch (e) {

@@ -1,11 +1,19 @@
 import { Router } from "express";
 import multer from "multer";
 import crypto from "node:crypto";
-import { AuditLog, Banner, Branch, CatalogCategory, CatalogServiceCategory, Coupon, FoodItem, Order, PartnerSettlement, PricingRule, Product, Restaurant, ServiceOrder, Session, Setting, SubscriptionPlan, SupportTicket, Tenant, User, VendorSettlement, nextSequence } from "../models.js";
+import { AuditLog, Banner, Branch, CatalogCategory, CatalogServiceCategory, ComboOffer, Coupon, FoodItem, Order, PartnerSettlement, PricingRule, Product, Restaurant, ServiceOrder, Session, Setting, SubscriptionPlan, SupportTicket, Tenant, User, VendorSettlement, nextSequence } from "../models.js";
 import { canAdmin, canTelecaller, hashPassword, revokeAllSessions, type AuthedRequest } from "../lib/auth.js";
 import { ok, fail } from "../lib/http.js";
 import { isBannerService, uploadBannerImage, uploadCatalogImage } from "../lib/s3.js";
 import { bannerDealLabel, parseBannerDeal } from "../lib/bannerOffers.js";
+import {
+  assertVegetableProducts,
+  comboOfferDTO,
+  loadProductsForComboItems,
+  parseComboMaxItems,
+  parseComboOfferItems,
+  parseComboPrice,
+} from "../lib/comboOffers.js";
 import { customerLocationFromQuery, toFoodItemDTO, toRestaurantDTO } from "./catalog.js";
 import { toOrderDTO } from "./orders.js";
 import { VENDOR_PERMISSIONS, TERMINAL_STATUSES, generateOrderNumber, generateOtp, type OrderStatus } from "../lib/orderState.js";
@@ -15,6 +23,7 @@ import { emitToAdmin, emitOrderUpdate } from "../lib/realtime.js";
 import { notifyUser, notifyUsers } from "../lib/push.js";
 import { unassignPartner, broadcastDeliveryOffer, adminAssignPartner } from "../lib/delivery.js";
 import { calculateBill } from "../lib/pricing.js";
+import { COUPON_SERVICES, COUPON_TYPES, RIDE_COUPON_SERVICES, STORE_COUPON_SERVICES, type CouponService, type CouponType } from "../lib/coupons.js";
 import { getPricingSettings, updatePricingSettings } from "../lib/pricingSettings.js";
 import { getRecSettings, updateRecSettings } from "../lib/recommendations.js";
 import { getAutomationSettings, updateAutomationSettings } from "../lib/automationSettings.js";
@@ -47,10 +56,10 @@ function isTenantAdminAllowed(role: string, method: string, path: string): boole
   // only. All other approved routes operate on tenant-keyed collections and
   // are constrained by the model query guards in the request context.
   if (["/store-location", "/pricing-settings", "/recommendations-settings", "/automation/settings", "/service-pricing"].some((p) => path === p || path.startsWith(`${p}/`))) return false;
-  if (/^\/(customers(?:\/[^/]+(?:\/status)?)?|restaurants(?:\/[^/]+(?:\/(?:status|manual-acceptance|automation|owner|users(?:\/[^/]+(?:\/reset-access)?)?|menu(?:\/[^/]+)?|offers(?:\/[^/]+)?)?)?)?|vendors|partners(?:\/[^/]+(?:\/(?:approval|status))?)?|orders\/live|orders\/[^/]+\/detail|orders\/[^/]+\/(?:assign-partner|reassign-partner)|service-orders\/[^/]+\/assign-partner|audit-logs|support-tickets(?:\/[^/]+\/status)?|finance(?:\/partner-settlements(?:\/[^/]+)?)?|coupons(?:\/[^/]+)?|catalog-categories(?:\/[^/]+)?|product-categories(?:\/[^/]+)?|products(?:\/[^/]+)?|food-items|banners(?:\/[^/]+)?|uploads\/(?:banner|catalog-image))$/.test(path)) {
+  if (/^\/(customers(?:\/[^/]+(?:\/status)?)?|restaurants(?:\/[^/]+(?:\/(?:status|manual-acceptance|automation|owner|users(?:\/[^/]+(?:\/reset-access)?)?|menu(?:\/[^/]+)?|offers(?:\/[^/]+)?)?)?)?|vendors|partners(?:\/[^/]+(?:\/(?:approval|status))?)?|orders\/live|orders\/[^/]+\/detail|orders\/[^/]+\/(?:assign-partner|reassign-partner)|service-orders\/[^/]+\/assign-partner|audit-logs|support-tickets(?:\/[^/]+\/status)?|finance(?:\/partner-settlements(?:\/[^/]+)?)?|coupons(?:\/[^/]+)?|catalog-categories(?:\/[^/]+)?|product-categories(?:\/[^/]+)?|products(?:\/[^/]+)?|food-items|banners(?:\/[^/]+)?|combo-offers(?:\/[^/]+)?|uploads\/(?:banner|catalog-image))$/.test(path)) {
     if (path === "/customers" || /^\/customers\/[^/]+$/.test(path)) { if (m !== "GET") return false; }
     if (/^\/customers\/[^/]+\/status$/.test(path)) return false;
-    if (role === "BRANCH_ADMIN" && ["POST", "DELETE"].includes(m) && (/^\/(?:restaurants|partners|coupons|catalog-categories|product-categories|banners)(?:\/|$)/.test(path))) return false;
+    if (role === "BRANCH_ADMIN" && ["POST", "DELETE"].includes(m) && (/^\/(?:restaurants|partners|coupons|catalog-categories|product-categories|banners|combo-offers)(?:\/|$)/.test(path))) return false;
     if (role === "BRANCH_ADMIN" && m === "POST" && ["/products", "/catalog-categories", "/product-categories"].includes(path)) return false;
     return true;
   }
@@ -2207,32 +2216,101 @@ const couponDTO = (c: any) => ({
   id: String(c._id),
   code: c.code,
   title: c.title,
-  description: c.description,
+  description: c.description ?? "",
+  service: c.service || "Food",
   type: c.type,
   value: c.value,
   minOrder: c.minOrder,
   maxDiscount: c.maxDiscount ?? null,
   active: c.active,
+  firstOrderOnly: Boolean(c.firstOrderOnly),
+  maxDistanceKm: c.maxDistanceKm ?? null,
+  startsAt: c.startsAt ?? null,
+  endsAt: c.endsAt ?? null,
   targetRestaurantIds: (c.targetRestaurantIds ?? []).map(String),
   targetFoodItemIds: (c.targetFoodItemIds ?? []).map(String),
+  targetProductIds: (c.targetProductIds ?? []).map(String),
+  triggerCategoryKeys: c.triggerCategoryKeys ?? [],
+  giftFoodItemIds: (c.giftFoodItemIds ?? []).map(String),
+  giftProductIds: (c.giftProductIds ?? []).map(String),
+  giftLabel: c.giftLabel ?? "",
+  giftQuantity: c.giftQuantity ?? 1,
+  giftCategoryKey: c.giftCategoryKey ?? "",
   showOnHome: c.showOnHome !== false,
 });
 
-async function validateCouponTargets(rawRestaurantIds: unknown, rawFoodItemIds: unknown) {
-  const targetRestaurantIds = [...new Set(Array.isArray(rawRestaurantIds) ? rawRestaurantIds.map(String).filter(Boolean) : [])];
-  const targetFoodItemIds = [...new Set(Array.isArray(rawFoodItemIds) ? rawFoodItemIds.map(String).filter(Boolean) : [])];
+function parseOptionalDate(value: unknown): Date | null {
+  if (value === null || value === undefined || value === "") return null;
+  const date = new Date(String(value));
+  if (Number.isNaN(date.getTime())) throw new Error("Enter a valid date.");
+  return date;
+}
 
-  const restaurants = targetRestaurantIds.length ? await Restaurant.find({ _id: { $in: targetRestaurantIds } }, { _id: 1 }).lean() : [];
-  if (restaurants.length !== targetRestaurantIds.length) throw new Error("One or more selected restaurants no longer exist.");
+async function validateCouponTargets(body: Record<string, unknown>, service: CouponService) {
+  const targetRestaurantIds = [...new Set(Array.isArray(body.targetRestaurantIds) ? body.targetRestaurantIds.map(String).filter(Boolean) : [])];
+  const targetFoodItemIds = [...new Set(Array.isArray(body.targetFoodItemIds) ? body.targetFoodItemIds.map(String).filter(Boolean) : [])];
+  const targetProductIds = [...new Set(Array.isArray(body.targetProductIds) ? body.targetProductIds.map(String).filter(Boolean) : [])];
+  const triggerCategoryKeys = [...new Set(Array.isArray(body.triggerCategoryKeys) ? body.triggerCategoryKeys.map((k) => String(k).trim()).filter(Boolean) : [])];
+  const giftFoodItemIds = [...new Set(Array.isArray(body.giftFoodItemIds) ? body.giftFoodItemIds.map(String).filter(Boolean) : [])];
+  const giftProductIds = [...new Set(Array.isArray(body.giftProductIds) ? body.giftProductIds.map(String).filter(Boolean) : [])];
+  const giftLabel = String(body.giftLabel ?? "").trim();
+  const giftQuantity = Math.max(1, Math.floor(Number(body.giftQuantity) || 1));
+  const giftCategoryKey = String(body.giftCategoryKey ?? "").trim();
 
-  const foods = targetFoodItemIds.length ? await FoodItem.find({ _id: { $in: targetFoodItemIds } }, { _id: 1, restaurantId: 1 }).lean() : [];
-  if (foods.length !== targetFoodItemIds.length) throw new Error("One or more selected food items no longer exist.");
-  if (foods.length && !targetRestaurantIds.length) throw new Error("Select the restaurant before selecting its food items.");
-  const restaurantSet = new Set(targetRestaurantIds);
-  if (foods.some((food: any) => !restaurantSet.has(String(food.restaurantId)))) {
-    throw new Error("Every selected food item must belong to a selected restaurant.");
+  if (service === "Food") {
+    const restaurants = targetRestaurantIds.length ? await Restaurant.find({ _id: { $in: targetRestaurantIds } }, { _id: 1 }).lean() : [];
+    if (restaurants.length !== targetRestaurantIds.length) throw new Error("One or more selected restaurants no longer exist.");
+
+    const foods = targetFoodItemIds.length ? await FoodItem.find({ _id: { $in: targetFoodItemIds } }, { _id: 1, restaurantId: 1 }).lean() : [];
+    if (foods.length !== targetFoodItemIds.length) throw new Error("One or more selected food items no longer exist.");
+    if (foods.length && !targetRestaurantIds.length) throw new Error("Select the restaurant before selecting its food items.");
+    const restaurantSet = new Set(targetRestaurantIds);
+    if (foods.some((food: any) => !restaurantSet.has(String(food.restaurantId)))) {
+      throw new Error("Every selected food item must belong to a selected restaurant.");
+    }
+
+    const gifts = giftFoodItemIds.length ? await FoodItem.find({ _id: { $in: giftFoodItemIds } }, { _id: 1, restaurantId: 1 }).lean() : [];
+    if (gifts.length !== giftFoodItemIds.length) throw new Error("One or more gift food items no longer exist.");
+    if (gifts.length && targetRestaurantIds.length && gifts.some((food: any) => !restaurantSet.has(String(food.restaurantId)))) {
+      throw new Error("Gift food items must belong to a selected restaurant.");
+    }
+  } else if (STORE_COUPON_SERVICES.has(service)) {
+    const products = targetProductIds.length ? await Product.find({ _id: { $in: targetProductIds } }, { _id: 1, service: 1 }).lean() : [];
+    if (products.length !== targetProductIds.length) throw new Error("One or more selected products no longer exist.");
+    if (products.some((p: any) => p.service !== service)) throw new Error(`Every selected product must belong to ${service}.`);
+
+    const gifts = giftProductIds.length ? await Product.find({ _id: { $in: giftProductIds } }, { _id: 1 }).lean() : [];
+    if (gifts.length !== giftProductIds.length) throw new Error("One or more gift products no longer exist.");
+  } else if (targetRestaurantIds.length || targetFoodItemIds.length || targetProductIds.length) {
+    throw new Error("Ride coupons do not use restaurant or product targets.");
   }
-  return { targetRestaurantIds, targetFoodItemIds };
+
+  return {
+    targetRestaurantIds: service === "Food" ? targetRestaurantIds : [],
+    targetFoodItemIds: service === "Food" ? targetFoodItemIds : [],
+    targetProductIds: STORE_COUPON_SERVICES.has(service) ? targetProductIds : [],
+    triggerCategoryKeys,
+    giftFoodItemIds: service === "Food" ? giftFoodItemIds : [],
+    giftProductIds: STORE_COUPON_SERVICES.has(service) ? giftProductIds : [],
+    giftLabel,
+    giftQuantity,
+    giftCategoryKey,
+  };
+}
+
+function validateCouponTypeForService(type: string, service: CouponService) {
+  if (!(COUPON_TYPES as readonly string[]).includes(type)) {
+    throw new Error("Type must be PERCENT, FLAT, FREE_DELIVERY, FREE_ITEM or FIXED_FARE.");
+  }
+  if (type === "FIXED_FARE" && !RIDE_COUPON_SERVICES.has(service)) {
+    throw new Error("FIXED_FARE coupons are only for Bike Taxi or Parcel.");
+  }
+  if (type === "FREE_ITEM" && (service === "Food" || STORE_COUPON_SERVICES.has(service)) === false) {
+    throw new Error("FREE_ITEM coupons are only for Food or store services.");
+  }
+  if (type === "FREE_DELIVERY" && RIDE_COUPON_SERVICES.has(service)) {
+    throw new Error("FREE_DELIVERY is not valid for rides.");
+  }
 }
 
 adminRouter.get("/coupons", async (_req, res) => {
@@ -2248,31 +2326,58 @@ adminRouter.post("/coupons", async (req: AuthedRequest, res) => {
   try {
     const body = req.body ?? {};
     const code = String(body.code ?? "").trim().toUpperCase();
-    const type = String(body.type ?? "");
+    const type = String(body.type ?? "") as CouponType;
+    const service = String(body.service ?? "Food") as CouponService;
     const value = Number(body.value);
 
     if (code.length < 3) return res.status(400).json(fail("INVALID_CODE", "Enter a coupon code (at least 3 characters)."));
-    if (!["PERCENT", "FLAT", "FREE_DELIVERY"].includes(type)) return res.status(400).json(fail("INVALID_TYPE", "Type must be PERCENT, FLAT or FREE_DELIVERY."));
-    if (type !== "FREE_DELIVERY" && (!Number.isFinite(value) || value <= 0)) return res.status(400).json(fail("INVALID_VALUE", "Enter a discount value greater than 0."));
+    if (!(COUPON_SERVICES as readonly string[]).includes(service)) return res.status(400).json(fail("INVALID_SERVICE", "Choose a valid service category."));
+    try {
+      validateCouponTypeForService(type, service);
+    } catch (error) {
+      return res.status(400).json(fail("INVALID_TYPE", error instanceof Error ? error.message : "Invalid coupon type."));
+    }
+    if (type === "FREE_DELIVERY" || type === "FREE_ITEM") {
+      // value unused / optional
+    } else if (!Number.isFinite(value) || value <= 0) {
+      return res.status(400).json(fail("INVALID_VALUE", "Enter a discount value greater than 0."));
+    }
     if (type === "PERCENT" && value > 100) return res.status(400).json(fail("INVALID_VALUE", "A percentage discount cannot exceed 100."));
+    if (type === "FREE_ITEM" && !(Array.isArray(body.giftFoodItemIds) && body.giftFoodItemIds.length) && !(Array.isArray(body.giftProductIds) && body.giftProductIds.length) && !String(body.giftLabel ?? "").trim() && !String(body.giftCategoryKey ?? "").trim()) {
+      return res.status(400).json(fail("INVALID_GIFT", "Configure at least one gift item, gift category, or gift label."));
+    }
     if (await Coupon.exists({ code })) return res.status(409).json(fail("CODE_TAKEN", "A coupon with this code already exists."));
 
     let targets;
     try {
-      targets = await validateCouponTargets(body.targetRestaurantIds, body.targetFoodItemIds);
+      targets = await validateCouponTargets(body, service);
     } catch (error) {
       return res.status(400).json(fail("INVALID_TARGETS", error instanceof Error ? error.message : "Invalid offer targets."));
+    }
+
+    let startsAt: Date | null = null;
+    let endsAt: Date | null = null;
+    try {
+      startsAt = parseOptionalDate(body.startsAt);
+      endsAt = parseOptionalDate(body.endsAt);
+    } catch (error) {
+      return res.status(400).json(fail("INVALID_DATES", error instanceof Error ? error.message : "Invalid schedule."));
     }
 
     const coupon = await Coupon.create({
       code,
       title: body.title ?? code,
       description: body.description ?? "",
+      service,
       type,
-      value: type === "FREE_DELIVERY" ? 0 : value,
+      value: type === "FREE_DELIVERY" || type === "FREE_ITEM" ? 0 : value,
       minOrder: Number(body.minOrder) || 0,
       maxDiscount: body.maxDiscount !== undefined && body.maxDiscount !== null && body.maxDiscount !== "" ? Number(body.maxDiscount) : null,
       active: body.active !== false,
+      firstOrderOnly: body.firstOrderOnly === true,
+      maxDistanceKm: body.maxDistanceKm !== undefined && body.maxDistanceKm !== null && body.maxDistanceKm !== "" ? Number(body.maxDistanceKm) : null,
+      startsAt,
+      endsAt,
       ...targets,
       showOnHome: body.showOnHome !== false,
     });
@@ -2293,6 +2398,20 @@ adminRouter.patch("/coupons/:id", async (req: AuthedRequest, res) => {
     const body = req.body ?? {};
     if (body.title !== undefined) coupon.title = body.title;
     if (body.description !== undefined) coupon.description = body.description;
+    if (body.service !== undefined) {
+      const service = String(body.service) as CouponService;
+      if (!(COUPON_SERVICES as readonly string[]).includes(service)) return res.status(400).json(fail("INVALID_SERVICE", "Choose a valid service category."));
+      (coupon as any).service = service;
+    }
+    if (body.type !== undefined) {
+      const type = String(body.type) as CouponType;
+      try {
+        validateCouponTypeForService(type, ((coupon as any).service || "Food") as CouponService);
+      } catch (error) {
+        return res.status(400).json(fail("INVALID_TYPE", error instanceof Error ? error.message : "Invalid coupon type."));
+      }
+      coupon.type = type;
+    }
     if (body.value !== undefined) {
       const value = Number(body.value);
       if (!Number.isFinite(value) || value < 0) return res.status(400).json(fail("INVALID_VALUE", "Enter a valid discount value."));
@@ -2303,14 +2422,31 @@ adminRouter.patch("/coupons/:id", async (req: AuthedRequest, res) => {
     if (body.maxDiscount !== undefined) (coupon as any).maxDiscount = body.maxDiscount === null || body.maxDiscount === "" ? null : Number(body.maxDiscount);
     if (typeof body.active === "boolean") coupon.active = body.active;
     if (typeof body.showOnHome === "boolean") (coupon as any).showOnHome = body.showOnHome;
-    if (body.targetRestaurantIds !== undefined || body.targetFoodItemIds !== undefined) {
+    if (typeof body.firstOrderOnly === "boolean") (coupon as any).firstOrderOnly = body.firstOrderOnly;
+    if (body.maxDistanceKm !== undefined) (coupon as any).maxDistanceKm = body.maxDistanceKm === null || body.maxDistanceKm === "" ? null : Number(body.maxDistanceKm);
+    try {
+      if (body.startsAt !== undefined) (coupon as any).startsAt = parseOptionalDate(body.startsAt);
+      if (body.endsAt !== undefined) (coupon as any).endsAt = parseOptionalDate(body.endsAt);
+    } catch (error) {
+      return res.status(400).json(fail("INVALID_DATES", error instanceof Error ? error.message : "Invalid schedule."));
+    }
+
+    const targetFields = ["targetRestaurantIds", "targetFoodItemIds", "targetProductIds", "triggerCategoryKeys", "giftFoodItemIds", "giftProductIds", "giftLabel", "giftQuantity", "giftCategoryKey"];
+    if (targetFields.some((field) => body[field] !== undefined)) {
       try {
-        const targets = await validateCouponTargets(
-          body.targetRestaurantIds ?? (coupon as any).targetRestaurantIds,
-          body.targetFoodItemIds ?? (coupon as any).targetFoodItemIds,
-        );
-        (coupon as any).targetRestaurantIds = targets.targetRestaurantIds;
-        (coupon as any).targetFoodItemIds = targets.targetFoodItemIds;
+        const merged = {
+          targetRestaurantIds: body.targetRestaurantIds ?? (coupon as any).targetRestaurantIds,
+          targetFoodItemIds: body.targetFoodItemIds ?? (coupon as any).targetFoodItemIds,
+          targetProductIds: body.targetProductIds ?? (coupon as any).targetProductIds,
+          triggerCategoryKeys: body.triggerCategoryKeys ?? (coupon as any).triggerCategoryKeys,
+          giftFoodItemIds: body.giftFoodItemIds ?? (coupon as any).giftFoodItemIds,
+          giftProductIds: body.giftProductIds ?? (coupon as any).giftProductIds,
+          giftLabel: body.giftLabel ?? (coupon as any).giftLabel,
+          giftQuantity: body.giftQuantity ?? (coupon as any).giftQuantity,
+          giftCategoryKey: body.giftCategoryKey ?? (coupon as any).giftCategoryKey,
+        };
+        const targets = await validateCouponTargets(merged, ((coupon as any).service || "Food") as CouponService);
+        Object.assign(coupon as any, targets);
       } catch (error) {
         return res.status(400).json(fail("INVALID_TARGETS", error instanceof Error ? error.message : "Invalid offer targets."));
       }
@@ -3236,5 +3372,131 @@ adminRouter.delete("/banners/:id", async (req: AuthedRequest, res) => {
     res.json(ok({ deleted: true }, "Banner deleted"));
   } catch (e) {
     res.status(500).json(fail("BANNER_DELETE_FAILED", e instanceof Error ? e.message : "Could not delete banner"));
+  }
+});
+
+// --- Vegetable Combo Offers (Pick-N fixed price) ---------------------------
+
+adminRouter.get("/combo-offers", async (req, res) => {
+  try {
+    const filter: Record<string, unknown> = {};
+    const service = String(req.query.service ?? "Vegetables").trim() || "Vegetables";
+    filter.service = service;
+    const offers = await ComboOffer.find(filter).sort({ sortOrder: 1, createdAt: -1 }).lean();
+    const productsById = await loadProductsForComboItems(offers.flatMap((o: any) => o.items ?? []));
+    res.json(ok({ offers: offers.map((o) => comboOfferDTO(o, productsById)) }));
+  } catch (e) {
+    res.status(500).json(fail("COMBO_OFFERS_UNAVAILABLE", e instanceof Error ? e.message : "Unable to load combo offers"));
+  }
+});
+
+adminRouter.post("/combo-offers", async (req: AuthedRequest, res) => {
+  try {
+    const body = req.body ?? {};
+    const title = String(body.title ?? "").trim() || "Combo Offer";
+    const items = parseComboOfferItems(body.items);
+    if ("error" in items) return res.status(400).json(fail("INVALID_COMBO_ITEMS", items.error));
+    const productError = await assertVegetableProducts(items.map((item) => item.productId));
+    if (productError) return res.status(400).json(fail("INVALID_COMBO_ITEMS", productError));
+    const maxItems = parseComboMaxItems(body.maxItems, items.length);
+    if (typeof maxItems === "object") return res.status(400).json(fail("INVALID_MAX_ITEMS", maxItems.error));
+    const comboPrice = parseComboPrice(body.comboPrice);
+    if (typeof comboPrice === "object") return res.status(400).json(fail("INVALID_COMBO_PRICE", comboPrice.error));
+    const imageUrl = body.imageUrl != null ? String(body.imageUrl).trim() || null : null;
+    if (imageUrl && !isHttpImageUrl(imageUrl)) {
+      return res.status(400).json(fail("INVALID_IMAGE", "Combo image must be an http(s) URL (upload to S3 first)."));
+    }
+
+    const offer = await ComboOffer.create({
+      service: "Vegetables",
+      title,
+      subtitle: String(body.subtitle ?? "").trim(),
+      imageUrl,
+      comboPrice,
+      maxItems,
+      items,
+      active: body.active !== false,
+      sortOrder: Number.isFinite(Number(body.sortOrder)) ? Number(body.sortOrder) : 0,
+      endsAt: parseEndsAt(body.endsAt),
+    });
+
+    await audit(req, "combo_offer.create", "combo_offer", String(offer._id), null, { title, maxItems, comboPrice, itemCount: items.length });
+    const productsById = await loadProductsForComboItems(items);
+    res.json(ok({ offer: comboOfferDTO(offer.toObject(), productsById) }, "Combo offer created"));
+  } catch (e) {
+    res.status(500).json(fail("COMBO_OFFER_CREATE_FAILED", e instanceof Error ? e.message : "Could not create combo offer"));
+  }
+});
+
+adminRouter.patch("/combo-offers/:id", async (req: AuthedRequest, res) => {
+  try {
+    const offer = await ComboOffer.findById(req.params.id);
+    if (!offer) return res.status(404).json(fail("COMBO_OFFER_NOT_FOUND", "Combo offer not found"));
+    const before = offer.toObject();
+    const body = req.body ?? {};
+
+    if (body.title !== undefined) offer.title = String(body.title ?? "").trim() || "Combo Offer";
+    if (body.subtitle !== undefined) offer.subtitle = String(body.subtitle ?? "").trim();
+    if (body.imageUrl !== undefined) {
+      const imageUrl = String(body.imageUrl ?? "").trim() || null;
+      if (imageUrl && !isHttpImageUrl(imageUrl)) {
+        return res.status(400).json(fail("INVALID_IMAGE", "Combo image must be an http(s) URL (upload to S3 first)."));
+      }
+      offer.imageUrl = imageUrl;
+    }
+    if (body.active !== undefined) offer.active = Boolean(body.active);
+    if (body.sortOrder !== undefined && Number.isFinite(Number(body.sortOrder))) offer.sortOrder = Number(body.sortOrder);
+    if (body.endsAt !== undefined) offer.endsAt = parseEndsAt(body.endsAt) as any;
+
+    let nextItems = (offer.items ?? []).map((item: any) => ({
+      productId: String(item.productId),
+      price: Number(item.price),
+      quantity: Number(item.quantity),
+      unit: item.unit ?? "",
+      variantKey: item.variantKey ?? "",
+    }));
+    if (body.items !== undefined) {
+      const parsed = parseComboOfferItems(body.items);
+      if ("error" in parsed) return res.status(400).json(fail("INVALID_COMBO_ITEMS", parsed.error));
+      const productError = await assertVegetableProducts(parsed.map((item) => item.productId));
+      if (productError) return res.status(400).json(fail("INVALID_COMBO_ITEMS", productError));
+      nextItems = parsed.map((item) => ({
+        productId: item.productId,
+        price: item.price,
+        quantity: item.quantity,
+        unit: item.unit ?? "",
+        variantKey: item.variantKey ?? "",
+      }));
+      offer.items = nextItems as any;
+    }
+
+    const maxItemsRaw = body.maxItems !== undefined ? body.maxItems : offer.maxItems;
+    const maxItems = parseComboMaxItems(maxItemsRaw, nextItems.length);
+    if (typeof maxItems === "object") return res.status(400).json(fail("INVALID_MAX_ITEMS", maxItems.error));
+    offer.maxItems = maxItems;
+
+    if (body.comboPrice !== undefined) {
+      const comboPrice = parseComboPrice(body.comboPrice);
+      if (typeof comboPrice === "object") return res.status(400).json(fail("INVALID_COMBO_PRICE", comboPrice.error));
+      offer.comboPrice = comboPrice;
+    }
+
+    await offer.save();
+    await audit(req, "combo_offer.edit", "combo_offer", req.params.id, before, offer.toObject());
+    const productsById = await loadProductsForComboItems(nextItems);
+    res.json(ok({ offer: comboOfferDTO(offer.toObject(), productsById) }, "Combo offer updated"));
+  } catch (e) {
+    res.status(500).json(fail("COMBO_OFFER_UPDATE_FAILED", e instanceof Error ? e.message : "Could not update combo offer"));
+  }
+});
+
+adminRouter.delete("/combo-offers/:id", async (req: AuthedRequest, res) => {
+  try {
+    const offer = await ComboOffer.findByIdAndDelete(req.params.id);
+    if (!offer) return res.status(404).json(fail("COMBO_OFFER_NOT_FOUND", "Combo offer not found"));
+    await audit(req, "combo_offer.delete", "combo_offer", req.params.id, { title: offer.title }, null);
+    res.json(ok({ deleted: true }, "Combo offer deleted"));
+  } catch (e) {
+    res.status(500).json(fail("COMBO_OFFER_DELETE_FAILED", e instanceof Error ? e.message : "Could not delete combo offer"));
   }
 });

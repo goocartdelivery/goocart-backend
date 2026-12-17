@@ -1,5 +1,5 @@
 import { Router } from "express";
-import { Banner, Coupon, FoodItem, Restaurant } from "../models.js";
+import { Banner, Coupon, FoodItem, Product, Restaurant } from "../models.js";
 import { ok, fail, escapeRegex } from "../lib/http.js";
 import { getPricingSettings } from "../lib/pricingSettings.js";
 import { bannerDealLabel, isBannerOfferOpen, loadBannerOfferItems, remainingClaims } from "../lib/bannerOffers.js";
@@ -264,12 +264,17 @@ catalogRouter.get("/dishes", async (req, res) => {
   }
 });
 
-catalogRouter.get("/coupons", async (_req, res) => {
+catalogRouter.get("/coupons", async (req, res) => {
   try {
-    const rows = await Coupon.find({ active: true }).lean();
+    const serviceFilter = String(req.query.service ?? "").trim();
+    const filter: Record<string, unknown> = { active: true };
+    if (serviceFilter) filter.service = serviceFilter;
+    const rows = await Coupon.find(filter).lean();
     const restaurantIds = [...new Set(rows.flatMap((c: any) => (c.targetRestaurantIds ?? []).map(String)))];
-    const foodItemIds = [...new Set(rows.flatMap((c: any) => (c.targetFoodItemIds ?? []).map(String)))];
+    const foodItemIds = [...new Set(rows.flatMap((c: any) => [...(c.targetFoodItemIds ?? []), ...(c.giftFoodItemIds ?? [])].map(String)))];
+    const productIds = [...new Set(rows.flatMap((c: any) => [...(c.targetProductIds ?? []), ...(c.giftProductIds ?? [])].map(String)))];
     const foodItems = foodItemIds.length ? await FoodItem.find({ _id: { $in: foodItemIds } }, { restaurantId: 1, name: 1, price: 1, veg: 1, imageUrl: 1 }).lean() : [];
+    const products = productIds.length ? await Product.find({ _id: { $in: productIds } }, { name: 1, service: 1, price: 1, imageUrl: 1 }).lean() : [];
     const foodRestaurantIds = foodItems.map((f: any) => String(f.restaurantId));
     const restaurants = [...new Set([...restaurantIds, ...foodRestaurantIds])].length
       ? await Restaurant.find({ _id: { $in: [...new Set([...restaurantIds, ...foodRestaurantIds])] } }, { name: 1 }).lean()
@@ -277,16 +282,20 @@ catalogRouter.get("/coupons", async (_req, res) => {
     const restaurantNames = new Map(restaurants.map((r: any) => [String(r._id), r.name]));
     const foodItemNames = new Map(foodItems.map((f: any) => [String(f._id), f.name]));
     const foodItemsById = new Map(foodItems.map((f: any) => [String(f._id), f]));
+    const productNames = new Map(products.map((p: any) => [String(p._id), p.name]));
     res.json(
       ok({
         coupons: rows.map((c: any) => ({
           code: c.code,
           title: c.title,
           description: c.description,
+          service: c.service || "Food",
           type: c.type,
           value: c.value,
           minOrder: c.minOrder,
           maxDiscount: c.maxDiscount ?? null,
+          firstOrderOnly: Boolean(c.firstOrderOnly),
+          maxDistanceKm: c.maxDistanceKm ?? null,
           targetRestaurantIds: (c.targetRestaurantIds ?? []).map(String),
           targetRestaurantNames: (c.targetRestaurantIds ?? []).map((id: unknown) => restaurantNames.get(String(id))).filter(Boolean),
           targetFoodItemIds: (c.targetFoodItemIds ?? []).map(String),
@@ -303,6 +312,14 @@ catalogRouter.get("/coupons", async (_req, res) => {
               veg: f.veg,
               imageUrl: documentImageUrl(f),
             })),
+          targetProductIds: (c.targetProductIds ?? []).map(String),
+          targetProductNames: (c.targetProductIds ?? []).map((id: unknown) => productNames.get(String(id))).filter(Boolean),
+          triggerCategoryKeys: c.triggerCategoryKeys ?? [],
+          giftFoodItemIds: (c.giftFoodItemIds ?? []).map(String),
+          giftProductIds: (c.giftProductIds ?? []).map(String),
+          giftLabel: c.giftLabel ?? "",
+          giftQuantity: c.giftQuantity ?? 1,
+          giftCategoryKey: c.giftCategoryKey ?? "",
           showOnHome: c.showOnHome !== false,
         })),
       }),
