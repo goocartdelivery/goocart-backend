@@ -767,6 +767,16 @@ customerRouter.post("/service-orders", requireAuth, async (req: AuthedRequest, r
       ));
     }
 
+    const storeBannerId = String(body.bannerId ?? "").trim();
+    const bannerDoc = storeBannerId && !comboOfferDoc ? await loadBannerForCheckout(storeBannerId) : null;
+    const bannerOfferItemByProductId = new Map<string, { price: number; quantity: number; unit: string }>(
+      (bannerDoc?.offerItems ?? []).map((item: any) => [String(item.productId), {
+        price: Number(item.price),
+        quantity: Number(item.quantity ?? 1),
+        unit: String(item.unit ?? "").trim(),
+      }]),
+    );
+
     const lines: any[] = [];
     for (const entry of requested) {
       let quantity = Math.floor(Number(entry.quantity));
@@ -775,12 +785,13 @@ customerRouter.post("/service-orders", requireAuth, async (req: AuthedRequest, r
       if (!product || !serviceOk) return res.status(409).json(fail("PRODUCT_UNAVAILABLE", "A selected product is no longer available."));
       const productId = String(product._id);
       const comboCfg = comboSelectedSet.has(productId) ? comboItemByProductId.get(productId) : null;
+      const bannerOfferCfg = !comboCfg ? bannerOfferItemByProductId.get(productId) : null;
       if (comboCfg) quantity = comboCfg.quantity;
       if (!Number.isInteger(quantity) || quantity < 1 || quantity > 20 || product.stock < quantity) return res.status(409).json(fail("OUT_OF_STOCK", `${product.name} does not have enough stock.`));
-      const requestedVariantId = comboCfg?.variantKey || entry.variantId;
+      const requestedVariantId = comboCfg?.variantKey || (bannerOfferCfg ? "" : entry.variantId);
       const variant = requestedVariantId ? (product.variants ?? []).find((item: any) => item.key === String(requestedVariantId)) : null;
       if (requestedVariantId && !variant) return res.status(409).json(fail("PRODUCT_OPTION_UNAVAILABLE", `${product.name} no longer has that quantity option.`));
-      const unitPrice = comboCfg ? Number(comboCfg.price) : Number(variant?.price ?? product.price);
+      const unitPrice = comboCfg ? Number(comboCfg.price) : bannerOfferCfg ? Number(bannerOfferCfg.price) : Number(variant?.price ?? product.price);
       lines.push({
         product,
         quantity,
@@ -788,6 +799,8 @@ customerRouter.post("/service-orders", requireAuth, async (req: AuthedRequest, r
         unitPrice,
         isComboLine: Boolean(comboCfg),
         comboUnit: comboCfg?.unit || "",
+        isBannerOfferLine: Boolean(bannerOfferCfg),
+        bannerOfferUnit: bannerOfferCfg ? `${bannerOfferCfg.quantity} ${bannerOfferCfg.unit}`.trim() : "",
       });
     }
     if (lines.some((line) => String(line.product.vendorId) !== String(lines[0].product.vendorId))) return res.status(409).json(fail("MULTI_VENDOR_CART", "Place separate orders for different stores."));
@@ -811,9 +824,7 @@ customerRouter.post("/service-orders", requireAuth, async (req: AuthedRequest, r
     let deliveryFee = isStoreOrder ? calculateDistanceDeliveryFee(deliveryDistanceKm, pricing) : pricing.deliveryFee;
     let bannerDiscount = 0;
     let bannerDealLabel: string | null = null;
-    const storeBannerId = String(body.bannerId ?? "").trim();
     if (storeBannerId && !comboOfferDoc) {
-      const bannerDoc = await loadBannerForCheckout(storeBannerId);
       if (bannerDoc) {
         const dealResult = applyBannerDeal(
           {
@@ -835,6 +846,7 @@ customerRouter.post("/service-orders", requireAuth, async (req: AuthedRequest, r
         if (dealResult.discount > 0 || dealResult.freeDelivery) bannerDealLabel = dealResult.label;
       }
     }
+    if (lines.some((line) => line.isBannerOfferLine)) bannerDealLabel = bannerDealLabel ?? "Vegetable banner offer price";
 
     if (comboOfferDoc) {
       const comboResult = applyComboOfferDeal(
@@ -954,7 +966,7 @@ customerRouter.post("/service-orders", requireAuth, async (req: AuthedRequest, r
               quantity: line.quantity,
               unitPrice: line.unitPrice,
               lineTotal: line.unitPrice * line.quantity,
-              ...(line.variant ? { variantId: line.variant.key, variantName: line.variant.name, unit: line.variant.unit ?? line.comboUnit ?? "" } : (line.comboUnit ? { unit: line.comboUnit } : {})),
+              ...(line.variant ? { variantId: line.variant.key, variantName: line.variant.name, unit: line.variant.unit ?? line.comboUnit ?? line.bannerOfferUnit ?? "" } : (line.comboUnit || line.bannerOfferUnit ? { unit: line.comboUnit || line.bannerOfferUnit } : {})),
               prescriptionRequired: Boolean(line.product.prescriptionRequired ?? false),
               ...(line.isComboLine ? { comboOfferId } : {}),
             })),

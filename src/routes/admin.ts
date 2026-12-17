@@ -3139,6 +3139,7 @@ const bannerDTO = (b: any) => {
     linkType: b.linkType,
     linkTargetId: b.linkTargetId,
     productIds: (b.productIds ?? []).map(String),
+    offerItems: (b.offerItems ?? []).map((item: any) => ({ productId: String(item.productId), price: Number(item.price), quantity: Number(item.quantity ?? 1), unit: item.unit ?? "" })),
     giftRestaurantIds: (b.giftRestaurantIds?.length ? b.giftRestaurantIds : (b.giftTiers ?? []).flatMap((tier: any) => (tier.gifts ?? []).map((gift: any) => gift.restaurantId))).map(String),
     giftTiers: (b.giftTiers ?? []).map((tier: any) => ({
       minimumOrder: Number(tier.minimumOrder),
@@ -3146,7 +3147,8 @@ const bannerDTO = (b: any) => {
       gifts: (tier.gifts ?? []).map((gift: any) => ({ restaurantId: String(gift.restaurantId), foodItemId: String(gift.foodItemId), variantKey: gift.variantKey ?? null })),
     })),
     ...deal,
-    dealLabel: b.dealType === "FOOD_GIFT_TIERS"
+    dealLabel: b.offerItems?.length ? "Custom item price and quantity"
+      : b.dealType === "FOOD_GIFT_TIERS"
       ? [...(b.giftTiers ?? [])].sort((a: any, z: any) => Number(a.minimumOrder) - Number(z.minimumOrder)).map((tier: any) => `${Number(tier.minimumOrder)}+: ${Number(tier.bottleSizeMl) === 1000 ? "1 L" : `${Number(tier.bottleSizeMl)} ml`} free`).join(" · ")
       : bannerDealLabel(deal),
     maxCustomers,
@@ -3162,6 +3164,29 @@ const bannerDTO = (b: any) => {
 function parseBannerProductIds(raw: unknown): string[] {
   if (!Array.isArray(raw)) return [];
   return [...new Set(raw.map((id) => String(id ?? "").trim()).filter(Boolean))];
+}
+
+function parseBannerOfferItems(raw: unknown, productIds: string[], requireAll: boolean) {
+  if (!Array.isArray(raw)) return requireAll ? { error: "Set a separate offer price and quantity for every selected vegetable." } : { items: [] as any[] };
+  const selected = new Set(productIds);
+  const seen = new Set<string>();
+  const items: { productId: string; price: number; quantity: number; unit: string }[] = [];
+  for (const value of raw as any[]) {
+    const productId = String(value?.productId ?? "").trim();
+    const price = Number(value?.price);
+    const quantity = Number(value?.quantity);
+    if (!productId || !selected.has(productId) || seen.has(productId)) return { error: "Offer prices must match the selected vegetables exactly." };
+    if (!Number.isFinite(price) || price < 0) return { error: "Enter a valid offer price for every selected vegetable." };
+    if (!Number.isFinite(quantity) || quantity <= 0 || quantity > 100000) return { error: "Offer pack quantity must be greater than 0 and no more than 100,000." };
+    seen.add(productId);
+    const unit = String(value?.unit ?? "").trim().slice(0, 50);
+    if (!unit) return { error: "Enter the unit for every vegetable pack (for example, kg or g)." };
+    items.push({ productId, price: Math.round(price * 100) / 100, quantity: Math.round(quantity * 1000) / 1000, unit });
+  }
+  if (requireAll && (items.length !== productIds.length || productIds.some((id) => !seen.has(id)))) {
+    return { error: "Set a separate offer price and quantity for every selected vegetable." };
+  }
+  return { items };
 }
 
 async function parseFoodGiftTiers(raw: unknown, rawRestaurantIds: unknown, requireRestaurants = false) {
@@ -3295,6 +3320,14 @@ adminRouter.post("/banners", async (req: AuthedRequest, res) => {
         }
       }
     }
+    let offerItems: any[] = [];
+    if (service === "VEGETABLES" && linkType === "PRODUCTS") {
+      const vegetableCount = await Product.countDocuments({ _id: { $in: productIds }, service: "Vegetables" });
+      if (vegetableCount !== productIds.length) return res.status(400).json(fail("INVALID_PRODUCTS", "Select products from the Vegetables catalog."));
+      const parsedOfferItems = parseBannerOfferItems(body.offerItems, productIds, true);
+      if ("error" in parsedOfferItems) return res.status(400).json(fail("INVALID_OFFER_ITEMS", parsedOfferItems.error ?? "Set a valid price, pack quantity, and unit for each vegetable."));
+      offerItems = parsedOfferItems.items;
+    }
 
     const requestedDealType = String(body.dealType ?? "NONE").toUpperCase();
     if (requestedDealType === "FOOD_GIFT_TIERS" && (service !== "FOOD" || linkType !== "NONE")) return res.status(400).json(fail("INVALID_GIFT_OFFER", "The tiered drink offer is a display-only banner for the Food service."));
@@ -3323,6 +3356,7 @@ adminRouter.post("/banners", async (req: AuthedRequest, res) => {
       linkType,
       linkTargetId: linkType === "NONE" || linkType === "PRODUCTS" ? null : String(body.linkTargetId ?? "").trim() || null,
       productIds,
+      offerItems,
       giftRestaurantIds,
       dealType: deal.dealType,
       dealValue: deal.dealValue,
@@ -3394,6 +3428,21 @@ adminRouter.patch("/banners/:id", async (req: AuthedRequest, res) => {
         }
       }
       banner.productIds = productIds as any;
+    }
+    if (banner.service === "VEGETABLES" && banner.linkType === "PRODUCTS") {
+      const selectedIds = (banner.productIds ?? []).map(String);
+      const vegetableCount = await Product.countDocuments({ _id: { $in: selectedIds }, service: "Vegetables" });
+      if (vegetableCount !== selectedIds.length) return res.status(400).json(fail("INVALID_PRODUCTS", "Select products from the Vegetables catalog."));
+      if (body.offerItems !== undefined) {
+        const parsedOfferItems = parseBannerOfferItems(body.offerItems, selectedIds, true);
+        if ("error" in parsedOfferItems) return res.status(400).json(fail("INVALID_OFFER_ITEMS", parsedOfferItems.error ?? "Set a valid price, pack quantity, and unit for each vegetable."));
+        banner.offerItems = parsedOfferItems.items as any;
+      } else if (body.productIds !== undefined) {
+        const selectedIds = new Set((banner.productIds ?? []).map(String));
+        banner.offerItems = (banner.offerItems ?? []).filter((item: any) => selectedIds.has(String(item.productId))) as any;
+      }
+    } else {
+      banner.offerItems = [] as any;
     }
     if (body.maxCustomers !== undefined) banner.maxCustomers = parseMaxCustomers(body.maxCustomers);
     if (body.endsAt !== undefined) banner.endsAt = parseEndsAt(body.endsAt) as any;

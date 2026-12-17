@@ -99,12 +99,15 @@ export async function loadOfferFoodItems(productIds: unknown[]) {
     }));
 }
 
-export async function loadBannerOfferItems(banner: { service?: string; productIds?: unknown[] }) {
+export async function loadBannerOfferItems(banner: { service?: string; productIds?: unknown[]; offerItems?: { productId: unknown; price: number; quantity: number; unit?: string }[] }) {
   if (isFoodBannerService(String(banner.service ?? ""))) {
     return loadOfferFoodItems(banner.productIds ?? []);
   }
   const products = await loadOfferProducts(banner.productIds ?? []);
-  return products.map((p: any) => ({
+  const offerByProductId = new Map((banner.offerItems ?? []).map((item) => [String(item.productId), item]));
+  return products.map((p: any) => {
+    const offer = offerByProductId.get(String(p._id));
+    return ({
     id: String(p._id),
     service: p.service,
     kind: "store" as const,
@@ -115,18 +118,20 @@ export async function loadBannerOfferItems(banner: { service?: string; productId
     name: p.name,
     description: p.description ?? "",
     imageUrl: p.imageUrl ?? null,
-    price: p.price,
-    basePrice: p.price,
+    price: offer ? Number(offer.price) : p.price,
+    basePrice: offer ? Number(offer.price) : p.price,
     mrp: p.mrp ?? null,
-    unit: p.unit ?? null,
-    variants: (p.variants ?? []).map((v: any) => ({ key: v.key, name: v.name, unit: v.unit ?? "", price: Number(v.price) })),
+    unit: offer ? `${Number(offer.quantity)} ${offer.unit}`.trim() : p.unit || null,
+    offerQuantity: offer ? Number(offer.quantity) : null,
+    variants: offer ? [] : (p.variants ?? []).map((v: any) => ({ key: v.key, name: v.name, unit: v.unit ?? "", price: Number(v.price) })),
     category: p.category ?? "",
     prescriptionRequired: Boolean(p.prescriptionRequired ?? false),
     stock: p.stock,
     rating: p.rating ?? 0,
     eta: p.eta ?? "30–45 min",
     veg: null,
-  }));
+  });
+  });
 }
 
 /**

@@ -1463,6 +1463,12 @@ const foodGiftTierSchema = new Schema({
   // the drink and does not need a separate FoodItem in its customer menu.
   gifts: { type: [foodGiftItemSchema], default: [] },
 }, { _id: false });
+const bannerProductOfferSchema = new Schema({
+  productId: { type: Schema.Types.ObjectId, ref: "Product", required: true },
+  price: { type: Number, required: true, min: 0 },
+  quantity: { type: Number, required: true, min: 0.001, max: 100000 },
+  unit: { type: String, default: "" },
+}, { _id: false });
 const bannerSchema = new Schema(
   {
     tenantId: { type: String, default: null, index: true },
@@ -1476,6 +1482,9 @@ const bannerSchema = new Schema(
     linkTargetId: { type: String, default: null },
     // Offered catalog products / food items (ids interpreted by service).
     productIds: { type: [{ type: Schema.Types.ObjectId, ref: "Product" }], default: [] },
+    // Optional per-product offer price and pack quantity, primarily for
+    // vegetable banners. These are separate from the catalog's base values.
+    offerItems: { type: [bannerProductOfferSchema], default: [] },
     giftRestaurantIds: { type: [{ type: Schema.Types.ObjectId, ref: "Restaurant" }], default: [] },
     // Deal applied when a customer orders from this banner offer.
     // BUY_X_GET_Y uses buyQty/getQty (e.g. 1/1 = B1G1, 2/1 = B2G1).
