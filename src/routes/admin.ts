@@ -1926,20 +1926,37 @@ adminRouter.post("/finance/settlements", async (req: AuthedRequest, res) => {
   }
 });
 
-function partnerEarningsRows(foodOrders: any[], serviceOrders: any[]) {
+function partnerEarningsRows(foodOrders: any[], serviceOrders: any[], payoutPercentByPartner: Map<string, number>) {
   const food = foodOrders.map((order) => {
     const deliveredAt = orderDeliveredAt(order);
-    const payable = Math.max(0, Number(order.bill?.deliveryPartnerPayout ?? 0));
+    const bill = order.bill ?? {};
+    const deliveryFee = Math.max(0, Number(bill.deliveryFee ?? 0));
+    const savedPercent = bill.partnerPayoutPercent;
+    const estimated = bill.deliveryPartnerPayout === undefined || bill.deliveryPartnerPayout === null || savedPercent === undefined || savedPercent === null;
+    const payoutPercent = estimated
+      ? payoutPercentByPartner.get(String(order.partnerId)) ?? 90
+      : Number(savedPercent);
+    const payable = estimated
+      ? Math.round(deliveryFee * payoutPercent / 100)
+      : Math.max(0, Number(bill.deliveryPartnerPayout ?? 0));
     const paid = Math.min(payable, Math.max(0, Number(order.bill?.partnerSettlementPaid ?? 0)));
-    return { source: "FOOD", orderId: String(order._id), orderNumber: order.orderNumber, deliveredAt: deliveredAt.toISOString(), distanceKm: Number(order.bill?.deliveryDistanceKm ?? order.remainingDistanceKm ?? 0), deliveryFee: Number(order.bill?.deliveryFee ?? 0), payoutPercent: Number(order.bill?.partnerPayoutPercent ?? 90), payable, paid, pending: payable - paid };
+    return { source: "FOOD", orderId: String(order._id), orderNumber: order.orderNumber, deliveredAt: deliveredAt.toISOString(), distanceKm: Number(bill.deliveryDistanceKm ?? order.remainingDistanceKm ?? 0), deliveryFee, payoutPercent, payable, paid, pending: Math.max(0, payable - paid), estimated };
   });
   const services = serviceOrders.map((order) => {
     const details = order.details ?? {};
     const deliveredAt = new Date(order.updatedAt ?? order.createdAt);
-    const payable = Math.max(0, Number(details.partnerPayout ?? 0));
+    const deliveryFee = Math.max(0, Number(details.deliveryFee ?? details.fare ?? 0));
+    const savedPercent = details.partnerPayoutPercent;
+    const estimated = details.partnerPayout === undefined || details.partnerPayout === null || savedPercent === undefined || savedPercent === null;
+    const payoutPercent = estimated
+      ? payoutPercentByPartner.get(String(order.partnerId)) ?? 90
+      : Number(savedPercent);
+    const payable = estimated
+      ? Math.round(deliveryFee * payoutPercent / 100)
+      : Math.max(0, Number(details.partnerPayout ?? 0));
     const paid = Math.min(payable, Math.max(0, Number(details.partnerSettlementPaid ?? 0)));
     const commerce = ["Grocery", "Vegetables", "Mart", "Medicine", "Meat"].includes(String(order.service));
-    return { source: commerce ? "STORE" : "SERVICE", orderId: String(order._id), orderNumber: order.reference, deliveredAt: deliveredAt.toISOString(), distanceKm: Number(details.distanceKm ?? 0), deliveryFee: Number(details.deliveryFee ?? details.fare ?? 0), payoutPercent: Number(details.partnerPayoutPercent ?? 0), payable, paid, pending: payable - paid };
+    return { source: commerce ? "STORE" : "SERVICE", orderId: String(order._id), orderNumber: order.reference, deliveredAt: deliveredAt.toISOString(), distanceKm: Number(details.distanceKm ?? 0), deliveryFee, payoutPercent, payable, paid, pending: Math.max(0, payable - paid), estimated };
   });
   return [...food, ...services].sort((a, b) => b.deliveredAt.localeCompare(a.deliveredAt));
 }
@@ -1952,7 +1969,8 @@ adminRouter.get("/finance/partner-settlements", async (req: AuthedRequest, res) 
       Order.find({ status: "DELIVERED", partnerId: { $ne: null } }).lean(),
       ServiceOrder.find({ status: { $in: ["DELIVERED", "COMPLETED"] }, partnerId: { $ne: null } }).lean(),
     ]);
-    const rows = partnerEarningsRows(food, services);
+    const payoutPercentByPartner = new Map(partners.map((partner) => [String(partner._id), Number(partner.deliveryPayoutPercent ?? 90)]));
+    const rows = partnerEarningsRows(food, services, payoutPercentByPartner);
     const ownerByOrderId = new Map<string, string>();
     for (const order of [...food, ...services] as any[]) ownerByOrderId.set(String(order._id), String(order.partnerId));
     const summaries = partners.map((partner) => {
@@ -1973,7 +1991,7 @@ adminRouter.get("/finance/partner-settlements/:partnerId", async (req: AuthedReq
       ServiceOrder.find({ partnerId: partner._id, status: { $in: ["DELIVERED", "COMPLETED"] } }).sort({ updatedAt: -1 }).limit(5000).lean(),
       PartnerSettlement.find({ partnerId: partner._id }).sort({ paidAt: -1 }).limit(1000).lean(),
     ]);
-    const orders = partnerEarningsRows(food, services);
+    const orders = partnerEarningsRows(food, services, new Map([[String(partner._id), Number(partner.deliveryPayoutPercent ?? 90)]]));
     const group = (frequency: SettlementFrequency) => {
       const rows = new Map<string, any>();
       for (const order of orders) {
@@ -2011,7 +2029,8 @@ adminRouter.post("/finance/partner-settlements", async (req: AuthedRequest, res)
       Order.find({ _id: { $in: ids }, partnerId: partner._id, status: "DELIVERED" }).lean(),
       ServiceOrder.find({ _id: { $in: ids }, partnerId: partner._id, status: { $in: ["DELIVERED", "COMPLETED"] } }).lean(),
     ]);
-    const allRows = partnerEarningsRows(food, services);
+    const payoutPercent = Number(partner.deliveryPayoutPercent ?? 90);
+    const allRows = partnerEarningsRows(food, services, new Map([[String(partner._id), payoutPercent]]));
     const sourceRows = new Map(allRows.map((row) => [`${row.source}:${row.orderId}`, row]));
     const rows = allocationsRequested.map((x: any) => sourceRows.get(`${x.source}:${x.orderId}`)).filter(Boolean) as any[];
     if (rows.length !== allocationsRequested.length) return res.status(409).json(fail("ORDERS_NOT_ELIGIBLE", "One or more deliveries are missing, not completed, or belong to another partner."));
@@ -2039,6 +2058,18 @@ adminRouter.post("/finance/partner-settlements", async (req: AuthedRequest, res)
           const Model: any = isFood ? Order : ServiceOrder;
           const path = isFood ? "bill.partnerSettlementPaid" : "details.partnerSettlementPaid";
           const payablePath = isFood ? "$bill.deliveryPartnerPayout" : "$details.partnerPayout";
+          const allocationRow = rows.find((row) => row.source === allocation.source && row.orderId === allocation.orderId)!;
+          if (allocationRow.estimated) {
+            const payoutPath = isFood ? "bill.deliveryPartnerPayout" : "details.partnerPayout";
+            const percentPath = isFood ? "bill.partnerPayoutPercent" : "details.partnerPayoutPercent";
+            const initialized = await Model.updateOne({
+              _id: allocation.orderId,
+              partnerId: partner._id,
+              status: isFood ? "DELIVERED" : { $in: ["DELIVERED", "COMPLETED"] },
+              [percentPath]: null,
+            }, { $set: { [payoutPath]: allocationRow.payable, [percentPath]: payoutPercent } }, { session });
+            if (initialized.modifiedCount !== 1) throw new Error("SETTLEMENT_BALANCE_CHANGED");
+          }
           const updated = await Model.updateOne({ _id: allocation.orderId, partnerId: partner._id, status: isFood ? "DELIVERED" : { $in: ["DELIVERED", "COMPLETED"] }, $expr: { $lte: [{ $add: [{ $ifNull: [`$${path}`, 0] }, allocation.amount] }, { $ifNull: [payablePath, 0] }] } }, { $inc: { [path]: allocation.amount } }, { session });
           if (updated.modifiedCount !== 1) throw new Error("SETTLEMENT_BALANCE_CHANGED");
         }
