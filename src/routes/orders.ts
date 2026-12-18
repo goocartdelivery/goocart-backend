@@ -3,6 +3,7 @@ import { AuditLog, Banner, FoodItem, Order, Restaurant, User, nextSequence } fro
 import { calculateBill, calculateDistanceDeliveryFee, type CouponRule } from "../lib/pricing.js";
 import { assertCouponEligible, loadActiveCoupon, resolveFoodGiftLines, toCouponRule, CouponError } from "../lib/coupons.js";
 import { getPricingSnapshotForVendor } from "../lib/pricingSettings.js";
+import { getPricingSettings } from "../lib/pricingSettings.js";
 import { canTransition, generateOrderNumber, generateOtp, TERMINAL_STATUSES, type OrderStatus } from "../lib/orderState.js";
 import { canAdmin, canPartner, canTelecaller, canVendor, hasVendorPermission, requireAuth, type AuthedRequest } from "../lib/auth.js";
 import { ok, fail } from "../lib/http.js";
@@ -13,6 +14,7 @@ import { getAutomationSettings } from "../lib/automationSettings.js";
 import { applyBannerDeal, isBannerOfferOpen, loadBannerForCheckout, recordBannerClaim } from "../lib/bannerOffers.js";
 import { estimateDeliveryWindow, haversineKm, isValidCoordinate, ORDER_PREPARATION_MINUTES, parseCoordinate } from "../lib/geo.js";
 import { getPartnerRatingSummary } from "../lib/ratings.js";
+import { financialsForVendorOrders } from "../lib/vendorSettlement.js";
 
 export const ordersRouter = Router();
 const canTenantAdmin = (user: { role: string }) => user.role === "FRANCHISE_ADMIN" || user.role === "BRANCH_ADMIN";
@@ -412,10 +414,17 @@ ordersRouter.get("/", requireAuth, async (req: AuthedRequest, res) => {
     const user = req.user!;
     const limit = Math.min(Number(req.query.limit) || 50, 200);
     let filter: Record<string, unknown>;
+    const vendorCommissionByRestaurant = new Map<string, number | null>();
+    let platformCommissionPercent = 0;
 
     if (canAdmin(user) || canTenantAdmin(user)) filter = {};
     else if (canVendor(user)) {
-      const owned = await Restaurant.find({ $or: [{ ownerUserId: user._id }, { _id: (user as any).vendorId ?? null }] }, { _id: 1 }).lean();
+      const [owned, pricing] = await Promise.all([
+        Restaurant.find({ $or: [{ ownerUserId: user._id }, { _id: (user as any).vendorId ?? null }] }, { _id: 1, commissionPercent: 1 }).lean(),
+        getPricingSettings(),
+      ]);
+      for (const row of owned as any[]) vendorCommissionByRestaurant.set(String(row._id), row.commissionPercent ?? null);
+      platformCommissionPercent = pricing.vendorCommissionPercent;
       filter = { restaurantId: { $in: owned.map((r: any) => r._id) } };
     } else if (canPartner(user)) {
       // A partner sees jobs actually offered to them (still within the
@@ -431,7 +440,10 @@ ordersRouter.get("/", requireAuth, async (req: AuthedRequest, res) => {
 
     const rows = await Order.find(filter).sort({ createdAt: -1 }).limit(limit).lean();
     res.json(ok({ orders: rows.map((r: any) => {
-      const dto: any = toOrderDTO(r, user);
+      const commissionFallback = canVendor(user)
+        ? vendorCommissionByRestaurant.get(String(r.restaurantId)) ?? platformCommissionPercent
+        : undefined;
+      const dto: any = toOrderDTO(r, user, commissionFallback);
       // The query is already scoped to this vendor's own restaurant(s). Give
       // owners who predate vendorId linking the handoff code on their order too.
       if (canVendor(user)) dto.pickupOtp = r.pickupOtp ?? null;
@@ -447,7 +459,15 @@ ordersRouter.get("/:id", requireAuth, async (req: AuthedRequest, res) => {
     const order: any = await Order.findById(req.params.id).lean().catch(() => null);
     if (!order) return res.status(404).json(fail("ORDER_NOT_FOUND", "Order not found"));
     if (!(await mayView(req.user!, order))) return res.status(403).json(fail("FORBIDDEN", "This order is outside your scope"));
-    const dto: any = toOrderDTO(order, req.user!);
+    let commissionFallback: number | undefined;
+    if (canVendor(req.user!)) {
+      const [restaurant, pricing] = await Promise.all([
+        Restaurant.findById(order.restaurantId, { commissionPercent: 1 }).lean(),
+        getPricingSettings(),
+      ]);
+      commissionFallback = (restaurant as any)?.commissionPercent ?? pricing.vendorCommissionPercent;
+    }
+    const dto: any = toOrderDTO(order, req.user!, commissionFallback);
     // mayView() already verified this vendor owns the restaurant, including
     // older owner accounts that have no vendorId set on their user document.
     if (canVendor(req.user!)) dto.pickupOtp = order.pickupOtp ?? null;
@@ -758,7 +778,7 @@ async function transitionGroup(user: any, order: any): Promise<string | null> {
   return null;
 }
 
-export function toOrderDTO(o: any, viewer: any) {
+export function toOrderDTO(o: any, viewer: any, vendorCommissionFallback?: number) {
   // Keep the delivery PIN with the customer. The partner must ask for it
   // after arriving and enter it manually; it is never returned in their API data.
   const isCustomer = String(viewer._id) === String(o.customerId);
@@ -804,14 +824,18 @@ export function toOrderDTO(o: any, viewer: any) {
     // Customer delivery, tax, platform charges and the customer grand total
     // must never be presented as vendor earnings.
     bill: canVendor(viewer)
-      ? {
-          itemTotal: Number(o.bill?.itemTotal ?? 0),
-          restaurantDiscount: Number(o.bill?.restaurantDiscount ?? 0),
-          couponDiscount: Number(o.bill?.couponDiscount ?? 0),
-          vendorCommission: Number(o.bill?.vendorCommission ?? 0),
-          vendorPayable: Number(o.bill?.vendorPayable ?? 0),
-          settlementPaid: Number(o.bill?.settlementPaid ?? 0),
-        }
+      ? (() => {
+          const financial = financialsForVendorOrders([o], vendorCommissionFallback ?? Number(o.bill?.vendorCommissionPercent ?? 0))[0];
+          return {
+            itemTotal: Number(o.bill?.itemTotal ?? 0),
+            restaurantDiscount: Number(o.bill?.restaurantDiscount ?? 0),
+            couponDiscount: Number(o.bill?.couponDiscount ?? 0),
+            vendorCommissionPercent: financial.commissionPercent,
+            vendorCommission: financial.commission,
+            vendorPayable: financial.payable,
+            settlementPaid: financial.paid,
+          };
+        })()
       : o.bill,
     deliveryAddress: o.deliveryAddress,
     deliveryOtp: seesOtp ? o.deliveryOtp : null,

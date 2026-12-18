@@ -1194,6 +1194,7 @@ const orderSchema = new Schema(
       platformFee: { type: Number, default: 0 },
       taxes: { type: Number, default: 0 },
       tip: { type: Number, default: 0 },
+      vendorCommissionPercent: { type: Number, default: null, min: 0, max: 100 },
       vendorCommission: { type: Number, default: 0 },
       vendorPayable: { type: Number, default: 0 },
       settlementPaid: { type: Number, default: 0, min: 0 },

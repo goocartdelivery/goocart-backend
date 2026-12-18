@@ -259,8 +259,20 @@ adminRouter.get("/restaurants", async (req, res) => {
             ...toRestaurantDTO({ ...r, ...rating }, customerLocation),
             address: r.address ?? "",
             businessType: r.businessType ?? null,
+            gst: r.gst ?? null,
+            pan: r.pan ?? null,
+            bankDetails: r.bankDetails ?? null,
+            cuisines: r.cuisines ?? [],
+            deliveryTimeMin: r.deliveryTimeMin ?? null,
+            deliveryTimeMax: r.deliveryTimeMax ?? null,
+            priceForOne: r.priceForOne ?? null,
+            priceForTwo: r.priceForTwo ?? null,
+            vegOnly: Boolean(r.vegOnly),
             commissionPercent: r.commissionPercent ?? null,
             settlementFrequency: r.settlementFrequency ?? "WEEKLY",
+            openingTime: r.openingTime ?? null,
+            closingTime: r.closingTime ?? null,
+            serviceRadiusKm: r.serviceRadiusKm ?? 8,
             effectiveCommissionPercent: commissionPercent,
             totalOrders: stat?.orders ?? 0,
             totalOrderValue: Math.round(stat?.value ?? 0),
@@ -406,7 +418,7 @@ adminRouter.post("/restaurants", async (req: AuthedRequest, res) => {
   }
 });
 
-const EDITABLE_RESTAURANT_FIELDS = ["name", "imageUrl", "area", "address", "businessType", "gst", "pan", "bankDetails", "commissionPercent", "settlementFrequency", "openingTime", "closingTime", "serviceRadiusKm", "autoAcceptanceMode", "temporaryBusyMode", "maxSimultaneousOrders", "averagePreparationMinutes", "maximumQueue", "branchId"];
+const EDITABLE_RESTAURANT_FIELDS = ["name", "imageUrl", "area", "address", "businessType", "gst", "pan", "bankDetails", "cuisines", "deliveryTimeMin", "deliveryTimeMax", "priceForOne", "priceForTwo", "vegOnly", "isOpen", "commissionPercent", "settlementFrequency", "openingTime", "closingTime", "serviceRadiusKm", "autoAcceptanceMode", "temporaryBusyMode", "maxSimultaneousOrders", "averagePreparationMinutes", "maximumQueue", "branchId"];
 
 adminRouter.patch("/restaurants/:id", async (req: AuthedRequest, res) => {
   try {
@@ -426,6 +438,22 @@ adminRouter.patch("/restaurants/:id", async (req: AuthedRequest, res) => {
     if (req.body?.settlementFrequency !== undefined && !["PER_ORDER", "DAILY", "WEEKLY"].includes(String(req.body.settlementFrequency))) {
       return res.status(400).json(fail("INVALID_SETTLEMENT_FREQUENCY", "Settlement frequency must be per order, daily, or weekly."));
     }
+    for (const field of ["deliveryTimeMin", "deliveryTimeMax", "priceForOne", "priceForTwo", "serviceRadiusKm", "maxSimultaneousOrders", "averagePreparationMinutes", "maximumQueue"]) {
+      if (req.body?.[field] === undefined || req.body[field] === null || req.body[field] === "") continue;
+      const value = Number(req.body[field]);
+      const min = field === "serviceRadiusKm" ? 0.1 : 0;
+      const max = field === "serviceRadiusKm" ? 500 : field === "deliveryTimeMin" || field === "deliveryTimeMax" || field === "averagePreparationMinutes" ? 1440 : 100000;
+      if (!Number.isFinite(value) || value < min || value > max) return res.status(400).json(fail("INVALID_VENDOR_SETTING", `${field} must be between ${min} and ${max}.`));
+    }
+    const nextDeliveryMin = req.body?.deliveryTimeMin === undefined ? restaurant.deliveryTimeMin : req.body.deliveryTimeMin === null || req.body.deliveryTimeMin === "" ? null : Number(req.body.deliveryTimeMin);
+    const nextDeliveryMax = req.body?.deliveryTimeMax === undefined ? restaurant.deliveryTimeMax : req.body.deliveryTimeMax === null || req.body.deliveryTimeMax === "" ? null : Number(req.body.deliveryTimeMax);
+    if (nextDeliveryMin !== null && nextDeliveryMin !== undefined && nextDeliveryMax !== null && nextDeliveryMax !== undefined && nextDeliveryMin > nextDeliveryMax) {
+      return res.status(400).json(fail("INVALID_DELIVERY_TIME", "Minimum preparation time cannot exceed maximum time."));
+    }
+    if (req.body?.vegOnly !== undefined && typeof req.body.vegOnly !== "boolean") return res.status(400).json(fail("INVALID_VENDOR_SETTING", "vegOnly must be true or false."));
+    if (req.body?.isOpen !== undefined && typeof req.body.isOpen !== "boolean") return res.status(400).json(fail("INVALID_VENDOR_SETTING", "isOpen must be true or false."));
+    if (req.body?.cuisines !== undefined && (!Array.isArray(req.body.cuisines) || req.body.cuisines.some((value: unknown) => typeof value !== "string"))) return res.status(400).json(fail("INVALID_CUISINES", "Cuisines must be a list of names."));
+    if (req.body?.bankDetails !== undefined && req.body.bankDetails !== null && (typeof req.body.bankDetails !== "object" || Array.isArray(req.body.bankDetails))) return res.status(400).json(fail("INVALID_BANK_DETAILS", "Bank details must be an object."));
 
     const hasLatitude = req.body?.latitude !== undefined;
     const hasLongitude = req.body?.longitude !== undefined;
@@ -599,7 +627,7 @@ adminRouter.get("/restaurants/:id/users", async (req, res) => {
     const restaurant = await Restaurant.findById(req.params.id, { ownerUserId: 1 }).lean();
     if (!restaurant) return res.status(404).json(fail("RESTAURANT_NOT_FOUND", "Restaurant not found"));
 
-    const users = await User.find({ vendorId: req.params.id }, { name: 1, email: 1, phone: 1, role: 1, status: 1, staffTitle: 1, vendorPermissions: 1, createdAt: 1 }).sort({ createdAt: 1 }).lean();
+    const users = await User.find({ vendorId: req.params.id }, { name: 1, email: 1, phone: 1, username: 1, role: 1, status: 1, staffTitle: 1, vendorPermissions: 1, createdAt: 1 }).sort({ createdAt: 1 }).lean();
     res.json(
       ok({
         users: users.map((u: any) => ({
@@ -607,6 +635,7 @@ adminRouter.get("/restaurants/:id/users", async (req, res) => {
           name: u.name,
           email: u.email,
           phone: u.phone ?? null,
+          username: u.username ?? null,
           role: u.role,
           status: u.status,
           staffTitle: u.staffTitle,
@@ -675,17 +704,48 @@ adminRouter.patch("/restaurants/:id/users/:userId", async (req: AuthedRequest, r
     if (!user) return res.status(404).json(fail("VENDOR_USER_NOT_FOUND", "Vendor user not found"));
 
     const body = req.body ?? {};
-    const before = { status: user.status, vendorPermissions: user.vendorPermissions, staffTitle: user.staffTitle, role: user.role };
+    const before = { name: user.name, email: user.email, phone: user.phone, username: user.username, status: user.status, vendorPermissions: user.vendorPermissions, staffTitle: user.staffTitle, role: user.role };
+    const contactChanges: Record<string, unknown> = {};
 
-    if (body.name !== undefined) user.name = String(body.name).trim();
+    if (body.name !== undefined) {
+      const name = String(body.name).trim();
+      if (name.length < 2) return res.status(400).json(fail("INVALID_NAME", "Enter a full name."));
+      user.name = name;
+      contactChanges.name = name;
+    }
+    if (body.email !== undefined) {
+      const email = String(body.email ?? "").trim().toLowerCase();
+      if (!EMAIL_RE.test(email)) return res.status(400).json(fail("INVALID_EMAIL", "Enter a valid email address."));
+      if (await User.exists({ email, _id: { $ne: user._id } })) return res.status(409).json(fail("EMAIL_TAKEN", "An account with this email already exists."));
+      user.email = email;
+      contactChanges.email = email;
+    }
+    if (body.phone !== undefined) {
+      const phoneRaw = String(body.phone ?? "").trim();
+      if (!phoneRaw) { user.phone = undefined; contactChanges.phone = null; }
+      else {
+        const normalized = normalizePhoneNumber(phoneRaw);
+        if (!normalized.valid) return res.status(400).json(fail("INVALID_PHONE", normalized.error ?? "Enter a valid phone number."));
+        if (await User.exists({ phone: normalized.normalized, phoneScope: "VENDOR", _id: { $ne: user._id } })) return res.status(409).json(fail("PHONE_TAKEN", "This phone number is already registered in the Vendor app."));
+        user.phone = normalized.normalized;
+        contactChanges.phone = normalized.normalized;
+      }
+    }
+    if (body.username !== undefined) {
+      const username = String(body.username ?? "").trim().toLowerCase();
+      if (username && !USERNAME_RE.test(username)) return res.status(400).json(fail("INVALID_USERNAME", "Username must be 3-30 lowercase letters, numbers, dots or underscores."));
+      if (username && await User.exists({ username, _id: { $ne: user._id } })) return res.status(409).json(fail("USERNAME_TAKEN", "This username is already in use."));
+      user.username = username || undefined;
+      contactChanges.username = username || null;
+    }
     if (body.staffTitle !== undefined) user.staffTitle = body.staffTitle;
     if (Array.isArray(body.permissions)) user.vendorPermissions = body.permissions.filter((p: unknown) => VENDOR_PERMISSIONS.includes(p as any));
     if (body.role !== undefined && VENDOR_ROLES.includes(body.role)) user.role = body.role;
     if (body.status !== undefined && ["ACTIVE", "SUSPENDED", "DISABLED"].includes(body.status)) user.status = body.status;
 
     await user.save();
-    await audit(req, "vendor_user.edit", "user", req.params.userId, before, { status: user.status, vendorPermissions: user.vendorPermissions, staffTitle: user.staffTitle, role: user.role });
-    res.json(ok({ user: { id: String(user._id), name: user.name, status: user.status, role: user.role, permissions: user.vendorPermissions, staffTitle: user.staffTitle } }, "Vendor user updated"));
+    await audit(req, "vendor_user.edit", "user", req.params.userId, before, { ...contactChanges, status: user.status, vendorPermissions: user.vendorPermissions, staffTitle: user.staffTitle, role: user.role });
+    res.json(ok({ user: { id: String(user._id), name: user.name, email: user.email, phone: user.phone ?? null, username: user.username ?? null, status: user.status, role: user.role, permissions: user.vendorPermissions, staffTitle: user.staffTitle } }, "Vendor user updated"));
   } catch (e) {
     res.status(500).json(fail("VENDOR_USER_UPDATE_FAILED", e instanceof Error ? e.message : "Could not update vendor user"));
   }
@@ -1756,6 +1816,8 @@ adminRouter.get("/finance", async (_req, res) => {
       Restaurant.find({}, { commissionPercent: 1 }).lean(),
     ]);
     const commissionByRestaurant = new Map((restaurants as any[]).map((restaurant) => [String(restaurant._id), restaurant.commissionPercent]));
+    const foodFinancials = financialsForVendorOrders(foodOrders as any[], (order: any) => commissionByRestaurant.get(String(order.restaurantId)) ?? currentPricing.vendorCommissionPercent);
+    const foodFinancialsById = new Map(foodFinancials.map((row: any) => [row.orderId, row]));
 
     const successful = new Set(["DELIVERED", "COMPLETED"]);
     const cancelled = new Set(["VENDOR_REJECTED", "CANCELLED_BY_CUSTOMER", "CANCELLED_BY_ADMIN", "AUTO_CANCELLED", "CANCELLED"]);
@@ -1765,12 +1827,12 @@ adminRouter.get("/finance", async (_req, res) => {
     for (const order of foodOrders as any[]) {
       const bill = order.bill ?? {};
       const netFood = Math.max(0, Number(bill.itemTotal ?? 0) - Number(bill.restaurantDiscount ?? 0) - Number(bill.couponDiscount ?? 0));
-      const hasSnapshot = bill.vendorPayable !== undefined && bill.vendorCommission !== undefined && bill.deliveryPartnerPayout !== undefined;
+      const vendorFinancial = foodFinancialsById.get(String(order._id)) as any;
+      const hasSnapshot = !vendorFinancial?.estimated && bill.deliveryPartnerPayout !== undefined;
       if (!hasSnapshot) legacyEstimatedOrders += 1;
-      const commissionPercent = commissionByRestaurant.get(String(order.restaurantId)) ?? currentPricing.vendorCommissionPercent;
-      const vendorCommission = hasSnapshot ? Number(bill.vendorCommission ?? 0) : Math.round(Number(bill.itemTotal ?? 0) * commissionPercent / 100);
-      const vendorPayable = hasSnapshot ? Number(bill.vendorPayable ?? 0) : Math.max(0, netFood - vendorCommission);
-      const partnerPayout = hasSnapshot ? Number(bill.deliveryPartnerPayout ?? 0) : currentPricing.deliveryPartnerPayout;
+      const vendorCommission = Number(vendorFinancial?.commission ?? 0);
+      const vendorPayable = Number(vendorFinancial?.payable ?? Math.max(0, netFood - vendorCommission));
+      const partnerPayout = bill.deliveryPartnerPayout === undefined ? currentPricing.deliveryPartnerPayout : Number(bill.deliveryPartnerPayout ?? 0);
       const platformGross = Number(bill.platformFee ?? 0) + Number(bill.deliveryFee ?? 0) + vendorCommission;
       rows.push({
         id: String(order._id), reference: order.orderNumber, service: "Food", vendorId: String(order.restaurantId), vendorName: order.restaurantName,

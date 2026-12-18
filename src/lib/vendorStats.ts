@@ -64,8 +64,11 @@ const COUNTS_GROUP: Record<string, any> = {
 function vendorEarningsExpression(defaultCommissionPercent: number) {
   const itemTotal = { $ifNull: ["$bill.itemTotal", 0] };
   const discounts = { $add: [{ $ifNull: ["$bill.restaurantDiscount", 0] }, { $ifNull: ["$bill.couponDiscount", 0] }] };
-  const commission = { $ifNull: ["$bill.vendorCommission", { $round: [{ $multiply: [itemTotal, { $divide: [{ $ifNull: ["$restaurantCommissionPercent", defaultCommissionPercent] }, 100] }] }, 0] }] };
-  return { $ifNull: ["$bill.vendorPayable", { $max: [0, { $subtract: [{ $max: [0, { $subtract: [itemTotal, discounts] }] }, commission] }] }] };
+  const storedCommission = { $ifNull: ["$bill.vendorCommission", 0] };
+  const hasCommissionRate = { $ne: [{ $ifNull: ["$bill.vendorCommissionPercent", null] }, null] };
+  const hasSnapshot = { $or: [hasCommissionRate, { $gt: [storedCommission, 0] }, { $eq: [itemTotal, 0] }] };
+  const commission = { $cond: [hasSnapshot, storedCommission, { $round: [{ $multiply: [itemTotal, { $divide: [{ $ifNull: ["$restaurantCommissionPercent", defaultCommissionPercent] }, 100] }] }, 0] }] };
+  return { $cond: [hasSnapshot, { $ifNull: ["$bill.vendorPayable", 0] }, { $max: [0, { $subtract: [{ $max: [0, { $subtract: [itemTotal, discounts] }] }, commission] }] }] };
 }
 
 function zeroCounts() {

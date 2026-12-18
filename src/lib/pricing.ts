@@ -60,6 +60,7 @@ export type Bill = {
   platformFee: number;
   taxes: number;
   tip: number;
+  vendorCommissionPercent: number;
   vendorCommission: number;
   vendorPayable: number;
   deliveryPartnerPayout: number;
@@ -107,6 +108,7 @@ export function calculateBill(lines: PricedLine[], coupon: CouponRule | null, ti
     platformFee: settings.platformFee,
     taxes,
     tip: safeTip,
+    vendorCommissionPercent: settings.vendorCommissionPercent,
     vendorCommission,
     vendorPayable,
     deliveryPartnerPayout,

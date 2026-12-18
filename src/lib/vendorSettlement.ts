@@ -5,17 +5,27 @@ export function orderDeliveredAt(order: any): Date {
   return event?.at ? new Date(event.at) : new Date(order.updatedAt ?? order.createdAt);
 }
 
-export function financialsForVendorOrders(orders: any[], defaultCommissionPercent: number) {
+export function financialsForVendorOrders(orders: any[], defaultCommissionPercent: number | ((order: any) => number)) {
   return orders.map((order) => {
     const bill = order.bill ?? {};
     const merchandiseValue = Math.max(0, Number(bill.itemTotal ?? 0));
     const discounts = Math.max(0, Number(bill.restaurantDiscount ?? 0) + Number(bill.couponDiscount ?? 0));
     const payoutBase = Math.max(0, merchandiseValue - discounts);
-    const commissionPercent = Number.isFinite(Number(order.restaurantCommissionPercent))
-      ? Number(order.restaurantCommissionPercent)
-      : defaultCommissionPercent;
-    const hasSnapshot = bill.vendorCommission !== undefined && bill.vendorPayable !== undefined;
-    const commission = hasSnapshot ? Math.max(0, Number(bill.vendorCommission ?? 0)) : Math.round(merchandiseValue * commissionPercent / 100);
+    const configuredPercent = typeof defaultCommissionPercent === "function" ? Number(defaultCommissionPercent(order)) : Number(defaultCommissionPercent);
+    const savedPercent = bill.vendorCommissionPercent ?? order.restaurantCommissionPercent;
+    const storedCommission = Math.max(0, Number(bill.vendorCommission ?? 0));
+    const hasRateSnapshot = savedPercent !== undefined && savedPercent !== null && Number.isFinite(Number(savedPercent));
+    const commissionPercent = hasRateSnapshot
+      ? Number(savedPercent)
+      : storedCommission > 0 && merchandiseValue > 0
+        ? storedCommission * 100 / merchandiseValue
+        : Number.isFinite(configuredPercent) ? configuredPercent : 0;
+    // Older order documents received schema defaults of 0 for commission
+    // and payable. Treat those as legacy estimates when there is no saved
+    // rate; a new explicit 0% commission is retained via vendorCommissionPercent.
+    const hasSnapshot = bill.vendorCommission !== undefined && bill.vendorPayable !== undefined
+      && (hasRateSnapshot || storedCommission > 0 || merchandiseValue === 0);
+    const commission = hasSnapshot ? storedCommission : Math.round(merchandiseValue * commissionPercent / 100);
     const payable = hasSnapshot ? Math.max(0, Number(bill.vendorPayable ?? 0)) : Math.max(0, payoutBase - commission);
     const paid = Math.min(payable, Math.max(0, Number(bill.settlementPaid ?? 0)));
     return {
