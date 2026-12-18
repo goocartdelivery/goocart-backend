@@ -2612,7 +2612,14 @@ adminRouter.get("/food-catalog-items", async (req, res) => {
     const category = String(req.query.category ?? "").trim();
     const uncategorized = String(req.query.uncategorized ?? "") === "true";
     const filter: Record<string, unknown> = {};
-    if (category && !uncategorized) filter.categoryKey = { $regex: `^${escapeRegex(category)}$`, $options: "i" };
+    if (category && !uncategorized) {
+      const requestedCategory = normalizedFoodCategoryLabel(category);
+      const storedKeys = await FoodItem.distinct("categoryKey", { categoryKey: { $type: "string", $ne: "" } });
+      const equivalentKeys = storedKeys.filter((key: unknown) => normalizedFoodCategoryLabel(key) === requestedCategory);
+      filter.categoryKey = equivalentKeys.length
+        ? { $in: equivalentKeys }
+        : { $regex: `^${escapeRegex(category)}$`, $options: "i" };
+    }
     else if (uncategorized) filter.$or = [{ categoryKey: { $exists: false } }, { categoryKey: null }, { categoryKey: "" }];
 
     const items = await FoodItem.find(filter).sort({ categoryKey: 1, name: 1 }).limit(2000).lean();
@@ -2719,6 +2726,30 @@ function productCategoryFromVirtualId(id: string): { service: string; key: strin
   const key = value.slice(separator + 1);
   if (!(catalogServices as readonly string[]).includes(service) || !key) return null;
   return { service, key, source: "product" };
+}
+function normalizedFoodCategoryLabel(value: unknown): string {
+  return String(value ?? "")
+    .trim()
+    .replace(/([a-z0-9])([A-Z])/g, "$1 $2")
+    .replace(/[_-]+/g, " ")
+    .replace(/\s+/g, " ")
+    .toLocaleLowerCase();
+}
+function isPlaceholderFoodCategory(value: unknown): boolean {
+  const normalized = normalizedFoodCategoryLabel(value);
+  return !normalized || /^(uncategorized|un categorised|misc|miscellaneous|other|others|dummy|test|sample|default)$/.test(normalized);
+}
+function foodCategoryDisplayLabel(value: unknown): string {
+  const normalized = normalizedFoodCategoryLabel(value);
+  const familiar = new Map([
+    ["tiffin", "Tiffins"], ["tiffins", "Tiffins"],
+    ["pizza", "Pizzas"], ["pizzas", "Pizzas"],
+    ["burger", "Burgers"], ["burgers", "Burgers"],
+    ["biryani", "Biryani"], ["biryanis", "Biryani"],
+    ["starter", "Starters"], ["starters", "Starters"],
+  ]);
+  if (familiar.has(normalized)) return familiar.get(normalized)!;
+  return String(value ?? "").trim().replace(/([a-z0-9])([A-Z])/g, "$1 $2").replace(/[_-]+/g, " ").replace(/\s+/g, " ").replace(/\b\w/g, (c) => c.toUpperCase());
 }
 async function updateRestaurantCuisineKey(key: string, replacement: string | null) {
   const restaurants = await Restaurant.find({ cuisines: { $exists: true, $ne: [] } }, { cuisines: 1 }).lean();
@@ -2944,7 +2975,24 @@ adminRouter.get("/product-categories", async (req, res) => {
       });
     }
 
-    const result = [...categories.values()].sort((a, b) => a.service.localeCompare(b.service) || a.sortOrder - b.sortOrder || a.label.localeCompare(b.label));
+    let categoryRows = [...categories.values()];
+    if (service.toLowerCase() === "food") {
+      // Food categories are sourced from both saved admin categories and menu
+      // items. Collapse case/spacing variants into one visible shelf and keep
+      // the stored menu records untouched. Placeholder products remain
+      // manageable through the dedicated uncategorized filter.
+      const unique = new Map<string, any>();
+      for (const category of categoryRows) {
+        if (category.service !== "Food" || isPlaceholderFoodCategory(category.label ?? category.key)) continue;
+        const normalized = normalizedFoodCategoryLabel(category.label ?? category.key);
+        const existing = unique.get(normalized);
+        if (!existing || (category.source !== "food-item" && existing.source === "food-item") || category.sortOrder < existing.sortOrder) {
+          unique.set(normalized, { ...category, label: foodCategoryDisplayLabel(category.label ?? category.key) });
+        }
+      }
+      categoryRows = [...categoryRows.filter((category) => category.service !== "Food"), ...unique.values()];
+    }
+    const result = categoryRows.sort((a, b) => a.service.localeCompare(b.service) || a.sortOrder - b.sortOrder || a.label.localeCompare(b.label));
     res.json(ok({ categories: result.map((category) => ({
       id: String(category._id), service: category.service, key: category.key,
       label: category.label, imageUrl: category.imageUrl ?? null,
