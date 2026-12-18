@@ -2607,6 +2607,42 @@ adminRouter.delete("/restaurants/:id/offers/:offerId", async (req: AuthedRequest
 // --- Menu items (spec: admin must be able to manage everything, not just
 // wait for a vendor to log into the separate Vendor App) --------------------
 
+adminRouter.get("/food-catalog-items", async (req, res) => {
+  try {
+    const category = String(req.query.category ?? "").trim();
+    const filter: Record<string, unknown> = {};
+    if (category && category !== "uncategorized") filter.categoryKey = category;
+    else if (category === "uncategorized") filter.$or = [{ categoryKey: { $exists: false } }, { categoryKey: null }, { categoryKey: "" }];
+
+    const items = await FoodItem.find(filter).sort({ categoryKey: 1, name: 1 }).limit(2000).lean();
+    const restaurantIds = [...new Set(items.map((item: any) => String(item.restaurantId)))];
+    const restaurants = restaurantIds.length
+      ? await Restaurant.find({ _id: { $in: restaurantIds } }, { name: 1, imageUrl: 1 }).lean()
+      : [];
+    const restaurantsById = new Map((restaurants as any[]).map((restaurant) => [String(restaurant._id), restaurant]));
+
+    res.json(ok({ items: items.map((item: any) => {
+      const restaurant: any = restaurantsById.get(String(item.restaurantId));
+      return {
+        id: String(item._id),
+        restaurantId: String(item.restaurantId),
+        restaurantName: restaurant?.name ?? "Restaurant",
+        restaurantImageUrl: restaurant ? documentImageUrl(restaurant) : null,
+        categoryKey: item.categoryKey ?? "",
+        name: item.name,
+        description: item.description ?? "",
+        imageUrl: documentImageUrl(item),
+        price: Number(item.price ?? 0),
+        discountPercent: Number(item.discountPercent ?? 0),
+        veg: Boolean(item.veg),
+        available: Boolean(item.available),
+      };
+    }) }));
+  } catch (e) {
+    res.status(500).json(fail("FOOD_CATALOG_UNAVAILABLE", e instanceof Error ? e.message : "Unable to load restaurant dishes"));
+  }
+});
+
 adminRouter.get("/restaurants/:id/menu", async (req, res) => {
   try {
     const restaurant = await Restaurant.findById(req.params.id, { _id: 1 }).lean();
