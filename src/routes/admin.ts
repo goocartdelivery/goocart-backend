@@ -2610,9 +2610,10 @@ adminRouter.delete("/restaurants/:id/offers/:offerId", async (req: AuthedRequest
 adminRouter.get("/food-catalog-items", async (req, res) => {
   try {
     const category = String(req.query.category ?? "").trim();
+    const uncategorized = String(req.query.uncategorized ?? "") === "true";
     const filter: Record<string, unknown> = {};
-    if (category && category !== "uncategorized") filter.categoryKey = category;
-    else if (category === "uncategorized") filter.$or = [{ categoryKey: { $exists: false } }, { categoryKey: null }, { categoryKey: "" }];
+    if (category && !uncategorized) filter.categoryKey = { $regex: `^${escapeRegex(category)}$`, $options: "i" };
+    else if (uncategorized) filter.$or = [{ categoryKey: { $exists: false } }, { categoryKey: null }, { categoryKey: "" }];
 
     const items = await FoodItem.find(filter).sort({ categoryKey: 1, name: 1 }).limit(2000).lean();
     const restaurantIds = [...new Set(items.map((item: any) => String(item.restaurantId)))];
@@ -2880,13 +2881,20 @@ adminRouter.get("/product-categories", async (req, res) => {
     const service = String(req.query.service ?? "");
     const filter: Record<string, unknown> = {};
     if (service) filter.service = service;
-    const [rows, productCategories] = await Promise.all([
+    const [rows, productCategories, foodItemCategories] = await Promise.all([
       CatalogCategory.find(filter).sort({ service: 1, sortOrder: 1, label: 1 }).lean(),
       Product.aggregate([
         { $match: { ...(service ? { service } : {}), category: { $type: "string", $ne: "" } } },
         { $group: { _id: { service: "$service", key: "$category" }, imageUrl: { $first: "$imageUrl" } } },
         { $sort: { "_id.service": 1, "_id.key": 1 } },
       ]).option({ maxTimeMS: 8000 }),
+      service && service.toLowerCase() === "food"
+        ? FoodItem.aggregate([
+            { $match: { categoryKey: { $type: "string", $ne: "" } } },
+            { $group: { _id: "$categoryKey", imageUrl: { $first: "$imageUrl" } } },
+            { $sort: { _id: 1 } },
+          ]).option({ maxTimeMS: 8000 })
+        : Promise.resolve([]),
     ]);
 
     // Customer shelves include categories directly from products so older
@@ -2915,6 +2923,24 @@ adminRouter.get("/product-categories", async (req, res) => {
         imageUrl: documentImageUrl({ imageUrl: row.imageUrl }),
         sortOrder: 10_000,
         source: "product",
+      });
+    }
+    for (const row of foodItemCategories as any[]) {
+      const rowKey = String(row._id);
+      const key = `Food:${rowKey}`;
+      const saved = categories.get(key);
+      if (saved) {
+        if (!saved.imageUrl) saved.imageUrl = documentImageUrl({ imageUrl: row.imageUrl });
+        continue;
+      }
+      categories.set(key, {
+        _id: `product-category:Food:${rowKey}`,
+        service: "Food",
+        key: rowKey,
+        label: rowKey.replace(/([a-z0-9])([A-Z])/g, "$1 $2").replace(/[_-]+/g, " ").replace(/\b\w/g, (c: string) => c.toUpperCase()),
+        imageUrl: documentImageUrl({ imageUrl: row.imageUrl }),
+        sortOrder: 10_000,
+        source: "food-item",
       });
     }
 
@@ -2965,6 +2991,7 @@ adminRouter.patch("/product-categories/:id", async (req: AuthedRequest, res) => 
       if (imageUrl && imageUrl.length > 1_500_000) return res.status(400).json(fail("IMAGE_TOO_LARGE", "Choose a smaller category image."));
       const promoted = await CatalogCategory.create({ service: virtual.service, key, label, imageUrl, sortOrder });
       if (key !== virtual.key) await Product.updateMany({ service: virtual.service, category: virtual.key }, { $set: { category: key } });
+      if (virtual.service === "Food" && key !== virtual.key) await FoodItem.updateMany({ categoryKey: virtual.key }, { $set: { categoryKey: key } });
       if (virtual.source === "restaurant-cuisine" && key !== virtual.key) await updateRestaurantCuisineKey(virtual.key, label);
       await audit(req, "product_category.edit", "product_category", String(promoted._id), { service: virtual.service, key: virtual.key }, promoted.toObject());
       return res.json(ok({ category: catalogCategoryDTO(promoted) }, "Category updated"));
@@ -2980,6 +3007,7 @@ adminRouter.patch("/product-categories/:id", async (req: AuthedRequest, res) => 
     if (category.imageUrl && category.imageUrl.length > 1_500_000) return res.status(400).json(fail("IMAGE_TOO_LARGE", "Choose a smaller category image."));
     await category.save();
     if (before.key !== category.key) await Product.updateMany({ service: category.service, category: before.key }, { $set: { category: category.key } });
+    if (category.service === "Food" && before.key !== category.key) await FoodItem.updateMany({ categoryKey: before.key }, { $set: { categoryKey: category.key } });
     if (category.service === "Food" && before.key !== category.key) await updateRestaurantCuisineKey(String(before.key), category.label);
     await audit(req, "product_category.edit", "product_category", req.params.id, before, category.toObject());
     res.json(ok({ category: catalogCategoryDTO(category) }, "Category updated"));
@@ -2999,6 +3027,7 @@ adminRouter.delete("/product-categories/:id", async (req: AuthedRequest, res) =>
     const service = category?.service ?? virtual!.service;
     const key = category?.key ?? virtual!.key;
     await Product.updateMany({ service, category: key }, { $set: { category: "" } });
+    if (service === "Food") await FoodItem.updateMany({ categoryKey: key }, { $set: { categoryKey: "" } });
     if (service === "Food") await updateRestaurantCuisineKey(key, null);
     await audit(req, "product_category.delete", "product_category", req.params.id, category ? catalogCategoryDTO(category) : { service, key, source: "product" }, null);
     res.json(ok({ deleted: true }, "Category deleted"));
