@@ -29,6 +29,10 @@ API listens on `PORT` (default `3001`). Health check: `GET /health`.
 | `npm test` | Build + unit tests |
 | `npm run seed` | Seed catalog data |
 
+### Integration test database
+
+`npm test` uses an in-memory MongoDB replica set by default. The first run may download a large MongoDB binary. To use an already installed **local** replica set, set `TEST_MONGODB_URI` to a loopback URL before running the suite. The harness rejects non-loopback hosts and creates a uniquely named `goocart_test_*` database for that process. It does not drop databases automatically; use a disposable local test instance and remove old test databases there when appropriate.
+
 ## Production
 
 - Deploy via GitHub Actions (`.github/workflows/deploy.yml`) to EC2. The workflow health-checks a candidate Docker container before replacing the live one and restores the previous container if the replacement fails.

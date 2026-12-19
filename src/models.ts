@@ -1887,7 +1887,11 @@ function installTenantQueryGuard(schema: mongoose.Schema) {
     // allow tenant admins to read a customer profile only after route-level
     // scoped-order ownership checks. Other user lookups stay tenant scoped.
     if (schema === userSchema && scope.userId && initialFilter._id !== undefined && String(initialFilter._id) === scope.userId) return next();
-    if (schema === userSchema && readOnlyOperation && initialFilter.role === "CUSTOMER" && initialFilter._id !== undefined) return next();
+    if (schema === userSchema && readOnlyOperation && initialFilter.role === "CUSTOMER" && scope.authorizedCustomerIds?.length) {
+      const selector = initialFilter._id as any;
+      const requestedIds = Array.isArray(selector?.$in) ? selector.$in : selector === undefined ? [] : [selector];
+      if (requestedIds.length && requestedIds.every((id: unknown) => scope.authorizedCustomerIds!.includes(String(id)))) return next();
+    }
     if ([orderSchema, serviceOrderSchema].includes(schema as any) && scope.role === "CUSTOMER" && String(this.getFilter().customerId ?? "") === scope.userId) return next();
     const inheritable = [couponSchema, productSchema, catalogCategorySchema, catalogServiceCategorySchema, bannerSchema, comboOfferSchema, pricingRuleSchema, vendorOfferSchema].includes(schema as any);
     const branchScoped = Boolean(schema.path("branchId") && (scope.role === "BRANCH_ADMIN" || scope.branchIds.length));

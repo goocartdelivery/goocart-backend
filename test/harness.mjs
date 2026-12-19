@@ -14,11 +14,25 @@ let server;
 let baseUrl;
 
 export async function startTestServer() {
-  replSet = await MongoMemoryReplSet.create({ replSet: { count: 1, storageEngine: "wiredTiger" } });
-  await replSet.waitUntilRunning();
-
-  process.env.MONGODB_URI = replSet.getUri();
-  process.env.MONGODB_DB = "goocart_test";
+  const configuredTestUri = process.env.TEST_MONGODB_URI?.trim();
+  if (configuredTestUri) {
+    // Integration tests require a local replica set because order and stock
+    // paths use Mongo transactions. Restrict this override to loopback so a
+    // typo cannot point the suite at staging or production data.
+    let hostname;
+    try { hostname = new URL(configuredTestUri).hostname; }
+    catch { throw new Error("TEST_MONGODB_URI must be a valid MongoDB URL"); }
+    if (!["localhost", "127.0.0.1", "::1", "[::1]"].includes(hostname)) {
+      throw new Error("TEST_MONGODB_URI must point to a local MongoDB replica set");
+    }
+    process.env.MONGODB_URI = configuredTestUri;
+    process.env.MONGODB_DB = `goocart_test_${process.pid}_${Date.now()}`;
+  } else {
+    replSet = await MongoMemoryReplSet.create({ replSet: { count: 1, storageEngine: "wiredTiger" } });
+    await replSet.waitUntilRunning();
+    process.env.MONGODB_URI = replSet.getUri();
+    process.env.MONGODB_DB = "goocart_test";
+  }
   // Prevents server/src/index.ts from also calling httpServer.listen() on the
   // configured PORT — we bind our own ephemeral port below instead.
   process.env.VERCEL = "1";

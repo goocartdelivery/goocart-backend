@@ -35,6 +35,7 @@ import { writeAuditLog } from "../lib/audit.js";
 import { getPartnerWorkload, hasPartnerCapacity, refreshPartnerBusy, withPartnerCapacityLock } from "../lib/partnerCapacity.js";
 import { financialsForVendorOrders, orderDeliveredAt, settlementPeriod, type SettlementFrequency } from "../lib/vendorSettlement.js";
 import { sendPushCampaign } from "../lib/pushCampaigns.js";
+import { runWithAuthorizedCustomerIds } from "../lib/tenantContext.js";
 
 export const adminRouter = Router();
 
@@ -124,14 +125,19 @@ adminRouter.get("/customers", async (req, res) => {
   try {
     const q = String(req.query.q ?? "").trim();
     const filter: Record<string, unknown> = { role: "CUSTOMER" };
+    let authorizedCustomerIds: string[] | null = null;
     if (["FRANCHISE_ADMIN", "BRANCH_ADMIN"].includes((req as AuthedRequest).user!.role)) {
       const customerIds = await Order.distinct("customerId", { customerId: { $ne: null } });
       if (!customerIds.length) return res.json(ok({ customers: [] }));
       filter._id = { $in: customerIds };
+      authorizedCustomerIds = customerIds.map(String);
     }
     if (q) filter.$or = [{ name: { $regex: escapeRegex(q), $options: "i" } }, { email: { $regex: escapeRegex(q), $options: "i" } }, { phone: { $regex: escapeRegex(q), $options: "i" } }];
 
-    const customers = await User.find(filter, { name: 1, email: 1, phone: 1, status: 1, createdAt: 1, lastLoginAt: 1 }).sort({ createdAt: -1 }).limit(500).lean();
+    const loadCustomers = async () => User.find(filter, { name: 1, email: 1, phone: 1, status: 1, createdAt: 1, lastLoginAt: 1 }).sort({ createdAt: -1 }).limit(500).lean();
+    const customers = authorizedCustomerIds
+      ? await runWithAuthorizedCustomerIds(authorizedCustomerIds, loadCustomers)
+      : await loadCustomers();
     const ids = customers.map((c: any) => c._id);
 
     const stats = await Order.aggregate([
@@ -177,8 +183,12 @@ adminRouter.get("/customers", async (req, res) => {
 
 adminRouter.get("/customers/:id", async (req, res) => {
   try {
-    if (["FRANCHISE_ADMIN", "BRANCH_ADMIN"].includes((req as AuthedRequest).user!.role) && !await Order.exists({ customerId: req.params.id })) return res.status(404).json(fail("CUSTOMER_NOT_FOUND", "Customer not found in your franchise."));
-    const customer: any = await User.findOne({ _id: req.params.id, role: "CUSTOMER" }, { name: 1, email: 1, phone: 1, status: 1, createdAt: 1, lastLoginAt: 1, addresses: 1 }).lean();
+    const isTenantAdmin = ["FRANCHISE_ADMIN", "BRANCH_ADMIN"].includes((req as AuthedRequest).user!.role);
+    if (isTenantAdmin && !await Order.exists({ customerId: req.params.id })) return res.status(404).json(fail("CUSTOMER_NOT_FOUND", "Customer not found in your franchise."));
+    const loadCustomer = async () => User.findOne({ _id: req.params.id, role: "CUSTOMER" }, { name: 1, email: 1, phone: 1, status: 1, createdAt: 1, lastLoginAt: 1, addresses: 1 }).lean();
+    const customer: any = isTenantAdmin
+      ? await runWithAuthorizedCustomerIds([req.params.id], loadCustomer)
+      : await loadCustomer();
     if (!customer) return res.status(404).json(fail("CUSTOMER_NOT_FOUND", "Customer not found"));
 
     const orders = await Order.find({ customerId: customer._id }).sort({ createdAt: -1 }).limit(100).lean();
