@@ -226,7 +226,17 @@ const serviceJobDTO = (o: any, pickupDistanceKm: number | null = null) => {
 partnerRouter.get("/service-jobs", async (req: AuthedRequest, res) => {
   try {
     const partner = req.user!;
-    const jobs = await ServiceOrder.find({ $or: [{ partnerId: partner._id }, { partnerId: null, status: "READY_FOR_PICKUP" }] }).sort({ createdAt: -1 }).limit(200).lean();
+    // Only offer unassigned work to accounts that can actually claim it. Keep
+    // already assigned work visible even if the partner later goes offline.
+    const locationUpdatedAt = partner.locationUpdatedAt ? new Date(partner.locationUpdatedAt) : null;
+    const locationAge = locationUpdatedAt ? Date.now() - locationUpdatedAt.getTime() : Infinity;
+    const canReceiveOffers = partner.status === "ACTIVE" && partner.partnerApprovalStatus === "APPROVED" &&
+      Boolean(partner.partnerOnline) && !partner.partnerBusy &&
+      isValidCoordinate(partner.currentLatitude, partner.currentLongitude) &&
+      Number.isFinite(locationAge) && locationAge >= -10_000 && locationAge <= PARTNER_LOCATION_MAX_AGE_MS;
+    const conditions: any[] = [{ partnerId: partner._id }];
+    if (canReceiveOffers) conditions.push({ partnerId: null, status: "READY_FOR_PICKUP" });
+    const jobs = await ServiceOrder.find({ $or: conditions }).sort({ createdAt: -1 }).limit(200).lean();
 
     const hasPartnerFix = isValidCoordinate(partner.currentLatitude, partner.currentLongitude);
     const withDistance = jobs.map((job: any) => {
@@ -259,9 +269,11 @@ partnerRouter.post("/service-jobs/:id/claim", async (req: AuthedRequest, res) =>
   try {
     const partner = await User.findById(req.user!._id).lean();
     const locationAge = partner?.locationUpdatedAt ? Date.now() - new Date(partner.locationUpdatedAt).getTime() : Infinity;
-    if (!partner || partner.status !== "ACTIVE" || partner.partnerApprovalStatus !== "APPROVED" || !partner.partnerOnline || partner.partnerBusy) {
-      return res.status(409).json(fail("PARTNER_NOT_ELIGIBLE", "You must be approved, online and free to accept this job."));
-    }
+    if (!partner) return res.status(404).json(fail("PARTNER_NOT_FOUND", "Partner account not found."));
+    if (partner.status !== "ACTIVE") return res.status(403).json(fail("PARTNER_INACTIVE", "Your partner account is not active. Contact Admin."));
+    if (partner.partnerApprovalStatus !== "APPROVED") return res.status(403).json(fail("PARTNER_NOT_APPROVED", "Your account is waiting for Admin approval."));
+    if (!partner.partnerOnline) return res.status(409).json(fail("PARTNER_OFFLINE", "Go online before accepting a job."));
+    if (partner.partnerBusy) return res.status(409).json(fail("PARTNER_BUSY", "Finish or release your current job before accepting another."));
     if (!isValidCoordinate(partner.currentLatitude, partner.currentLongitude) || !Number.isFinite(locationAge) || locationAge < -10_000 || locationAge > PARTNER_LOCATION_MAX_AGE_MS) {
       return res.status(409).json(fail("FRESH_LOCATION_REQUIRED", "Refresh your GPS location before accepting this job."));
     }
