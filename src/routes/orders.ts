@@ -15,6 +15,8 @@ import { applyBannerDeal, isBannerOfferOpen, loadBannerForCheckout, recordBanner
 import { estimateDeliveryWindow, haversineKm, isValidCoordinate, ORDER_PREPARATION_MINUTES, parseCoordinate } from "../lib/geo.js";
 import { getPartnerRatingSummary } from "../lib/ratings.js";
 import { financialsForVendorOrders } from "../lib/vendorSettlement.js";
+import { completeRazorpayIntent, createRazorpayPaymentIntent, findRazorpayIntent, RazorpayError, verifyRazorpayPayment } from "../lib/razorpay.js";
+import { refreshPartnerBusy } from "../lib/partnerCapacity.js";
 
 export const ordersRouter = Router();
 const canTenantAdmin = (user: { role: string }) => user.role === "FRANCHISE_ADMIN" || user.role === "BRANCH_ADMIN";
@@ -160,7 +162,18 @@ async function vendorRecipients(restaurantId: unknown): Promise<any[]> {
 
 ordersRouter.post("/", requireAuth, async (req: AuthedRequest, res) => {
   try {
-    const body = req.body ?? {};
+    const proof = {
+      intentId: String(req.body?.paymentIntentId ?? "").trim(),
+      paymentId: String(req.body?.razorpayPaymentId ?? "").trim(),
+      signature: String(req.body?.razorpaySignature ?? "").trim(),
+    };
+    let body = req.body ?? {};
+    let paymentIntent: any = null;
+    if (proof.intentId) {
+      paymentIntent = await findRazorpayIntent(proof.intentId, req.user!._id, "FOOD");
+      if (!paymentIntent) return res.status(404).json(fail("PAYMENT_INTENT_NOT_FOUND", "This payment attempt has expired. Please start checkout again."));
+      body = paymentIntent.payload ?? {};
+    }
 
     // Idempotency (spec section 48): a double-tapped "Place Order" or a
     // client retry after a dropped response must never create a second
@@ -169,7 +182,10 @@ ordersRouter.post("/", requireAuth, async (req: AuthedRequest, res) => {
     const idempotencyKey = body.idempotencyKey ? String(body.idempotencyKey).slice(0, 128) : null;
     if (idempotencyKey) {
       const existing = await Order.findOne({ customerId: req.user!._id, idempotencyKey }).lean();
-      if (existing) return res.json(ok({ order: toOrderDTO(existing, req.user!) }, "Order already placed"));
+      if (existing) {
+        if (paymentIntent && paymentIntent.status !== "COMPLETED") await completeRazorpayIntent(paymentIntent, "Order", existing._id);
+        return res.json(ok({ order: toOrderDTO(existing, req.user!) }, "Order already placed"));
+      }
     }
 
     const restaurant: any = await Restaurant.findById(body.restaurantId).lean().catch(() => null);
@@ -280,6 +296,25 @@ ordersRouter.post("/", requireAuth, async (req: AuthedRequest, res) => {
       }
     }
 
+    if (paymentMethod !== "COD") {
+      if (!paymentIntent) {
+        const prepared = await createRazorpayPaymentIntent({
+          customerId: req.user!._id,
+          scope: "FOOD",
+          amountRupees: bill.total,
+          idempotencyKey,
+          payload: body,
+        });
+        if (prepared.completed) {
+          const priorOrder = await Order.findOne({ customerId: req.user!._id, idempotencyKey: prepared.intent.idempotencyKey }).lean();
+          if (priorOrder) return res.json(ok({ order: toOrderDTO(priorOrder, req.user!) }, "Order already placed"));
+          return res.status(409).json(fail("PAYMENT_ALREADY_COMPLETED", "This payment attempt is already complete. Contact support if you were charged."));
+        }
+        return res.json(ok({ paymentRequired: true, payment: prepared.payment }, "Continue to secure payment"));
+      }
+      await verifyRazorpayPayment({ intent: paymentIntent, paymentId: proof.paymentId, signature: proof.signature, expectedAmountRupees: bill.total });
+    }
+
     const orderNumber = generateOrderNumber(await nextSequence("orderNumber"));
     const now = new Date();
     const estimatedDelivery = initialDistanceKm !== null
@@ -320,6 +355,9 @@ ordersRouter.post("/", requireAuth, async (req: AuthedRequest, res) => {
           status: initialStatus,
           paymentMethod,
           paymentStatus: paymentMethod === "COD" ? "NOT_APPLICABLE" : "PAID",
+          paymentProvider: paymentMethod === "COD" ? null : "RAZORPAY",
+          razorpayOrderId: paymentIntent?.razorpayOrderId ?? null,
+          razorpayPaymentId: paymentIntent?.razorpayPaymentId ?? null,
           couponCode: appliedCouponCode,
           instructions: Array.isArray(body.instructions) ? body.instructions : [],
           bill,
@@ -361,6 +399,8 @@ ordersRouter.post("/", requireAuth, async (req: AuthedRequest, res) => {
       }
       throw e;
     }
+
+    if (paymentIntent) await completeRazorpayIntent(paymentIntent, "Order", order._id);
 
     await AuditLog.create({
       actorId: req.user!._id,
@@ -405,6 +445,7 @@ ordersRouter.post("/", requireAuth, async (req: AuthedRequest, res) => {
     res.json(ok({ order: dto }, "Order placed"));
   } catch (e) {
     if (e instanceof OrderError) return res.status(e.status).json(fail(e.code, e.message));
+    if (e instanceof RazorpayError) return res.status(e.status).json(fail(e.code, e.message));
     res.status(500).json(fail("ORDER_FAILED", e instanceof Error ? e.message : "Could not place order"));
   }
 });
@@ -584,13 +625,8 @@ ordersRouter.post("/:id/transition", requireAuth, async (req: AuthedRequest, res
     // A partner finishing (or a terminal state clearing their assignment)
     // frees them up for the next job.
     if (updated.partnerId && (to === "DELIVERED" || TERMINAL_STATUSES.includes(to))) {
-      await User.updateOne(
-        { _id: updated.partnerId },
-        {
-          $set: { partnerBusy: false },
-          ...(to === "DELIVERED" ? { $inc: { partnerCompletedDeliveries: 1 } } : {}),
-        },
-      );
+      if (to === "DELIVERED") await User.updateOne({ _id: updated.partnerId }, { $inc: { partnerCompletedDeliveries: 1 } });
+      await refreshPartnerBusy(updated.partnerId);
     }
     if (TERMINAL_STATUSES.includes(to)) {
       clearOrderTimers(updated._id);

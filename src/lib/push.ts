@@ -23,7 +23,7 @@ export async function notifyUser(userId: unknown, title: string, body: string, d
     const tokenValues: string[] = [];
     // Map channel to Android notification channel ID
     const androidChannel = channel === "VENDOR" ? "new-order"
-      : channel === "DELIVERY" ? "delivery-offer"
+      : channel === "DELIVERY" ? "delivery-offer-alert-v2"
       : "default";
     for (const t of tokens) {
       if (!Expo.isExpoPushToken(t.token)) continue;
@@ -34,6 +34,7 @@ export async function notifyUser(userId: unknown, title: string, body: string, d
         body,
         data,
         channelId: androidChannel,
+        ...(channel === "DELIVERY" ? { categoryId: "delivery_offer" } : {}),
       } as ExpoPushMessage);
       tokenValues.push(t.token);
     }

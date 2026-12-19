@@ -1185,6 +1185,9 @@ const orderSchema = new Schema(
     status: { type: String, required: true, default: "PLACED", index: true },
     paymentMethod: { type: String, required: true },
     paymentStatus: { type: String, required: true },
+    paymentProvider: { type: String, default: null },
+    razorpayOrderId: { type: String, default: null },
+    razorpayPaymentId: { type: String, default: null },
     couponCode: { type: String, default: null },
     instructions: { type: [String], default: [] },
     bill: {
@@ -1283,6 +1286,7 @@ orderSchema.index({ restaurantId: 1, createdAt: -1 });
 // Admin / portal global feed: sort by createdAt without a customer/restaurant scope.
 orderSchema.index({ createdAt: -1 });
 orderSchema.index({ deliveryOfferStatus: 1, deliveryOfferExpiresAt: 1 });
+orderSchema.index({ razorpayPaymentId: 1 }, { unique: true, partialFilterExpression: { razorpayPaymentId: { $type: "string" } } });
 // A partial unique index, not a sparse one: for a COMPOUND index, "sparse"
 // only excludes a document that is missing every indexed field, and
 // customerId is always present — so a plain sparse index would still treat
@@ -1565,6 +1569,11 @@ const serviceOrderSchema = new Schema(
     partnerName: { type: String, default: null },
     status: { type: String, required: true, index: true },
     total: { type: Number, required: true },
+    paymentMethod: { type: String, default: "COD" },
+    paymentStatus: { type: String, default: "NOT_APPLICABLE" },
+    paymentProvider: { type: String, default: null },
+    razorpayOrderId: { type: String, default: null },
+    razorpayPaymentId: { type: String, default: null },
     details: { type: Schema.Types.Mixed, default: {} },
   },
   opts,
@@ -1574,6 +1583,27 @@ serviceOrderSchema.index(
   { customerId: 1 },
   { unique: true, partialFilterExpression: { service: "Bike Taxi", "details.firstRidePromo.applied": true } },
 );
+
+const paymentIntentSchema = new Schema({
+  customerId: { type: Schema.Types.ObjectId, ref: "User", required: true, index: true },
+  scope: { type: String, enum: ["FOOD", "SERVICE"], required: true },
+  idempotencyKey: { type: String, required: true },
+  amountPaise: { type: Number, required: true, min: 100 },
+  payload: { type: Schema.Types.Mixed, required: true },
+  keyId: { type: String, required: true },
+  razorpayOrderId: { type: String, default: null },
+  razorpayPaymentId: { type: String, default: null },
+  reservationIds: { type: [{ type: Schema.Types.ObjectId, ref: "Reservation" }], default: [] },
+  refundId: { type: String, default: null },
+  status: { type: String, enum: ["CREATING", "PENDING", "VERIFIED", "COMPLETED", "REFUNDED", "FAILED"], required: true, default: "CREATING", index: true },
+  expiresAt: { type: Date, required: true, index: true },
+  cleanupAt: { type: Date, required: true },
+  verifiedAt: { type: Date, default: null },
+  resourceType: { type: String, enum: ["Order", "ServiceOrder", null], default: null },
+  resourceId: { type: Schema.Types.ObjectId, default: null },
+}, opts);
+paymentIntentSchema.index({ customerId: 1, scope: 1, idempotencyKey: 1 }, { unique: true });
+paymentIntentSchema.index({ cleanupAt: 1 }, { expireAfterSeconds: 0 });
 
 const vendorOfferSchema = new Schema(
   {
@@ -1919,6 +1949,7 @@ export const Banner = model("Banner", bannerSchema);
 export const ComboOffer = model("ComboOffer", comboOfferSchema);
 export const Reservation = model("Reservation", reservationSchema);
 export const ServiceOrder = model("ServiceOrder", serviceOrderSchema);
+export const PaymentIntent = model("PaymentIntent", paymentIntentSchema);
 export const VendorOffer = model("VendorOffer", vendorOfferSchema);
 export const PricingRule = model("PricingRule", pricingRuleSchema);
 export const PricingSettings = model("PricingSettings", pricingSettingsSchema);

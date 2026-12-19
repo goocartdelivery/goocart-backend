@@ -11,6 +11,7 @@ Updated 2026-12-14. This progress note records backend capabilities; the corresp
 - Vendor order APIs return item value, discounts, commission and vendor payable without customer delivery/tax/platform totals. Vendor commission is based on item menu price before discounts, and historical checkout snapshots retain each order's values.
 - Added vendor payout frequency configuration (per order/daily/weekly), vendor-only settlement summaries, and Super Admin payout recording with order-level balance tracking, transaction protection and audit records.
 - Added additive product quantity options with unit-specific prices. Admin writes variant options, customer catalog and banner APIs expose them, and store checkout validates the selected option and calculates the order from its server-side price. Existing products continue to use their base price.
+- Added Razorpay Standard payment intents for Food and Goocart Store checkout. The backend creates provider orders from server-calculated totals, reserves store inventory during checkout, verifies signatures and captured payment details, and only then creates and dispatches orders. Production still needs server-side Razorpay keys and deployment; see `RAZORPAY_SETUP.md`.
 - Added test coverage source for tenant query isolation and selected tenant admin routes.
 - Updated backend architecture, schema, API, permission, offer, pricing, tenant and synchronization documentation.
 
@@ -18,7 +19,7 @@ Updated 2026-12-14. This progress note records backend capabilities; the corresp
 
 - Full inventory operations (SKU/barcode, stock movement ledger, expiry and low-stock notifications) are not complete across all workflows. Quantity variants and option-priced store checkout are implemented, but these inventory controls remain open.
 - Coupons exist, but the unified rule engine in the prompt (stacking, BOGO/combo, segments, redemption counters and transactional eligibility) is not implemented.
-- Payout recording is a manual Admin ledger; it does not transfer money or verify bank/UPI transactions. Payment gateway flow, wallet/ledger, partial refund processor, partner settlement and franchise revenue sharing remain incomplete. Refund-pending records are operational markers only.
+- Payout recording is a manual Admin ledger; it does not transfer money or verify bank/UPI transactions. Wallet/ledger, webhook-based payment recovery, partial refund processing, partner settlement and franchise revenue sharing remain incomplete. Refund-pending records are operational markers only.
 - Service configuration supports inheritance and availability checks, but dedicated service-area/geofence CRUD, every tax/cancellation/commission rule, and operational coverage need further work.
 - Partner GPS, assignment and status APIs exist; incentives/penalties, full bike taxi and parcel lifecycle coverage and push delivery are incomplete.
 - JWTs were not introduced: the existing opaque hashed session-token model was retained, with atomic refresh rotation and revocation.

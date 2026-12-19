@@ -22,7 +22,7 @@ export type ReserveResult =
  * decrement is itself guarded (stock >= quantity) so two customers racing
  * for the last unit can never both succeed.
  */
-export async function reserveLines(lines: ReserveLine[], customerId: unknown): Promise<ReserveResult> {
+export async function reserveLines(lines: ReserveLine[], customerId: unknown, ttlMs = RESERVATION_TTL_MS): Promise<ReserveResult> {
   const session = await mongoose.startSession();
   const held: HeldReservation[] = [];
   try {
@@ -40,7 +40,7 @@ export async function reserveLines(lines: ReserveLine[], customerId: unknown): P
           throw err;
         }
         const [reservation] = await Reservation.create(
-          [{ productId: product._id, vendorId: product.vendorId, quantity: line.quantity, customerId, status: "RESERVED", expiresAt: new Date(Date.now() + RESERVATION_TTL_MS) }],
+          [{ productId: product._id, vendorId: product.vendorId, quantity: line.quantity, customerId, status: "RESERVED", expiresAt: new Date(Date.now() + Math.max(1_000, ttlMs)) }],
           { session },
         );
         held.push({ productId: String(product._id), reservationId: String(reservation._id), quantity: line.quantity });

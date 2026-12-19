@@ -1,5 +1,5 @@
 import { Router } from "express";
-import { AuditLog, Banner, CatalogCategory, ComboOffer, Order, OrderRating, PricingRule, Product, Restaurant, ServiceConfig, ServiceOrder, Setting, SupportTicket, User, nextSequence } from "../models.js";
+import { AuditLog, Banner, CatalogCategory, ComboOffer, Order, OrderRating, PricingRule, Product, Restaurant, Reservation, ServiceConfig, ServiceOrder, Setting, SupportTicket, User, nextSequence } from "../models.js";
 import { requireAuth, type AuthedRequest } from "../lib/auth.js";
 import { ok, fail } from "../lib/http.js";
 import { haversineKm, isValidCoordinate } from "../lib/geo.js";
@@ -17,7 +17,7 @@ import {
   resolveStoreGiftLines,
   STORE_COUPON_SERVICES,
 } from "../lib/coupons.js";
-import { reserveLines, consumeReservations, releaseReservations } from "../lib/inventory.js";
+import { reserveLines, consumeReservations, releaseReservations, type ReserveResult } from "../lib/inventory.js";
 import { applyBannerDeal, isBannerOfferOpen, loadBannerForCheckout, recordBannerClaim } from "../lib/bannerOffers.js";
 import {
   applyComboOfferDeal,
@@ -28,6 +28,7 @@ import {
 } from "../lib/comboOffers.js";
 import { getPartnerRatingSummaries } from "../lib/ratings.js";
 import { notifyNearbyPartnersServiceJob } from "../lib/delivery.js";
+import { completeRazorpayIntent, createRazorpayPaymentIntent, findCompletedRazorpayIntent, findRazorpayIntent, findRazorpayIntentByKey, paymentIdempotencyKey, PAYMENT_RESERVATION_TTL_MS, RazorpayError, refundRazorpayPayment, verifyRazorpayPayment } from "../lib/razorpay.js";
 
 export const customerRouter = Router();
 
@@ -341,7 +342,7 @@ const serviceOrderDTO = (o: any, partnerMap?: Map<string, any>) => {
   const trackingActive = !["DELIVERED", "COMPLETED", "CANCELLED", "CANCELED", "REJECTED", "FAILED", "EXPIRED"].includes(String(o.status ?? "").toUpperCase());
   return {
     id: String(o._id), reference: o.reference, service: o.service, vendorName: o.vendorName, status: o.status,
-    total: o.total, details: o.details ?? {},
+    total: o.total, details: o.details ?? {}, paymentMethod: o.paymentMethod ?? "COD", paymentStatus: o.paymentStatus ?? "NOT_APPLICABLE",
     partner: o.partnerId
       ? {
           id: String(o.partnerId), name: o.partnerName ?? null,
@@ -636,9 +637,32 @@ customerRouter.get("/store-location", async (_req, res) => {
 
 customerRouter.post("/service-orders", requireAuth, async (req: AuthedRequest, res) => {
   try {
-    const body = req.body ?? {};
+    const proof = {
+      intentId: String(req.body?.paymentIntentId ?? "").trim(),
+      paymentId: String(req.body?.razorpayPaymentId ?? "").trim(),
+      signature: String(req.body?.razorpaySignature ?? "").trim(),
+    };
+    let body = req.body ?? {};
+    let paymentIntent: any = null;
+    if (proof.intentId) {
+      paymentIntent = await findRazorpayIntent(proof.intentId, req.user!._id, "SERVICE");
+      if (!paymentIntent) return res.status(404).json(fail("PAYMENT_INTENT_NOT_FOUND", "This payment attempt has expired. Please start checkout again."));
+      body = paymentIntent.payload ?? {};
+    }
     const service = SERVICE_NAMES[String(body.service ?? "").toUpperCase()];
     if (!service) return res.status(400).json(fail("INVALID_SERVICE", "Choose a valid service."));
+    if (paymentIntent?.status === "COMPLETED" && paymentIntent.resourceType === "ServiceOrder" && paymentIntent.resourceId) {
+      const completed = await ServiceOrder.findById(paymentIntent.resourceId).lean();
+      if (completed) return res.json(ok({ order: serviceOrderDTO(completed) }, `${service} order already placed`));
+    }
+    if (!paymentIntent && String(body.paymentMethod ?? "COD") !== "COD") {
+      const key = paymentIdempotencyKey(body, body.idempotencyKey);
+      const previous = await findCompletedRazorpayIntent(req.user!._id, "SERVICE", key);
+      if (previous?.resourceId) {
+        const completed = await ServiceOrder.findById(previous.resourceId).lean();
+        if (completed) return res.json(ok({ order: serviceOrderDTO(completed) }, `${service} order already placed`));
+      }
+    }
     const config: any = await ServiceConfig.findById(service).lean();
     if (!await isServiceEnabled(service, config?.enabled !== false)) return res.status(409).json(fail("SERVICE_UNAVAILABLE", `${service} is temporarily unavailable.`));
 
@@ -932,15 +956,75 @@ customerRouter.post("/service-orders", requireAuth, async (req: AuthedRequest, r
     const vendorPayable = Math.max(0, afterDiscount - vendorCommission);
     const partnerPayout = Math.round(deliveryFee * pricing.defaultDeliveryPayoutPercent / 100);
     const total = afterDiscount + deliveryFee + pricing.platformFee + taxes + rawTip;
-    // Reserve is atomic and all-or-nothing across every line (a Mongo
-    // transaction): either the whole cart's stock is held, or none of it is
-    // — a cart that fails on its third item can no longer leave the first
-    // two silently decremented with nothing to show for it.
+
+    // Reserve inventory before opening a paid checkout so a customer cannot
+    // pay successfully for items that another cart sells while they are in
+    // Razorpay. Unfinished holds are returned by the reservation watchdog.
     const reservePayload = [
       ...lines.map((line) => ({ productId: line.product._id, quantity: line.quantity })),
       ...giftItemRows.filter((g) => g.productId).map((g) => ({ productId: g.productId, quantity: g.quantity })),
     ];
-    const reserved = await reserveLines(reservePayload, req.user!._id);
+    let reserved: ReserveResult | null = null;
+
+    const paymentMethod = String(body.paymentMethod ?? "COD");
+    const validPaymentMethods = ["UPI", "GPAY", "PHONEPE", "PAYTM", "CARD", "NETBANKING", "WALLET", "COD"];
+    if (!validPaymentMethods.includes(paymentMethod)) return res.status(400).json(fail("INVALID_PAYMENT_METHOD", "Choose a valid payment method."));
+    if (paymentMethod !== "COD") {
+      if (!paymentIntent) {
+        const intentKey = paymentIdempotencyKey(body, body.idempotencyKey);
+        const previous = await findRazorpayIntentByKey(req.user!._id, "SERVICE", intentKey);
+        if (previous && ["PENDING", "VERIFIED"].includes(previous.status) && previous.expiresAt > new Date()) {
+          const prepared = await createRazorpayPaymentIntent({ customerId: req.user!._id, scope: "SERVICE", amountRupees: total, idempotencyKey: intentKey, payload: body });
+          if (prepared.completed) {
+            const completed = await ServiceOrder.findById(prepared.intent.resourceId).lean();
+            if (completed) return res.json(ok({ order: serviceOrderDTO(completed) }, `${service} order already placed`));
+          }
+          const heldRows: any[] = await Reservation.find({ _id: { $in: previous.reservationIds ?? [] }, status: "RESERVED", expiresAt: { $gt: new Date() } }, { _id: 1 }).lean();
+          if (heldRows.length !== (previous.reservationIds ?? []).length) return res.status(409).json(fail("PAYMENT_ATTEMPT_EXPIRED", "This payment attempt no longer holds the items. Go back to checkout and start again."));
+          if (!prepared.completed) return res.json(ok({ paymentRequired: true, payment: prepared.payment }, "Continue to secure payment"));
+        }
+
+        const held = await reserveLines(reservePayload, req.user!._id, PAYMENT_RESERVATION_TTL_MS);
+        if (!held.ok) {
+          const failedLine = lines.find((line) => String(line.product._id) === held.productId);
+          return res.status(409).json(fail("OUT_OF_STOCK", `${failedLine?.product.name ?? "An item"} just sold out.`));
+        }
+        let prepared;
+        try {
+          prepared = await createRazorpayPaymentIntent({
+            customerId: req.user!._id,
+            scope: "SERVICE",
+            amountRupees: total,
+            idempotencyKey: intentKey,
+            payload: body,
+            reservationIds: held.reservations.map((r) => r.reservationId),
+          });
+        } catch (error) {
+          await releaseReservations(held.reservations.map((r) => r.reservationId));
+          throw error;
+        }
+        if (prepared.completed) {
+          await releaseReservations(held.reservations.map((r) => r.reservationId));
+          const completed = await ServiceOrder.findById(prepared.intent.resourceId).lean();
+          if (completed) return res.json(ok({ order: serviceOrderDTO(completed) }, `${service} order already placed`));
+          return res.status(409).json(fail("PAYMENT_ALREADY_COMPLETED", "This payment attempt is already complete. Contact support if you were charged."));
+        }
+        return res.json(ok({ paymentRequired: true, payment: prepared.payment }, "Continue to secure payment"));
+      }
+      await verifyRazorpayPayment({ intent: paymentIntent, paymentId: proof.paymentId, signature: proof.signature, expectedAmountRupees: total });
+      const heldRows: any[] = await Reservation.find({ _id: { $in: paymentIntent.reservationIds ?? [] }, status: "RESERVED", expiresAt: { $gt: new Date() } }).lean();
+      if (!paymentIntent.reservationIds?.length || heldRows.length !== paymentIntent.reservationIds.length) {
+        await refundRazorpayPayment(paymentIntent);
+        return res.status(409).json(fail("PAYMENT_REFUND_STARTED", "Items became unavailable before payment was confirmed. We started a refund; please place the order again."));
+      }
+      reserved = { ok: true, reservations: heldRows.map((row) => ({ productId: String(row.productId), reservationId: String(row._id), quantity: row.quantity })) };
+    }
+
+    // Reserve is atomic and all-or-nothing across every line (a Mongo
+    // transaction): either the whole cart's stock is held, or none of it is
+    // — a cart that fails on its third item can no longer leave the first
+    // two silently decremented with nothing to show for it.
+    if (!reserved) reserved = await reserveLines(reservePayload, req.user!._id);
     if (!reserved.ok) {
       const failedLine = lines.find((line) => String(line.product._id) === reserved.productId);
       return res.status(409).json(fail("OUT_OF_STOCK", `${failedLine?.product.name ?? "An item"} just sold out.`));
@@ -956,6 +1040,11 @@ customerRouter.post("/service-orders", requireAuth, async (req: AuthedRequest, r
         configVersion: pricingContext.configVersion,
         pricingSnapshot: { ...pricingContext, capturedAt: new Date() },
         reference, service, vendorId: lines[0].product.vendorId, vendorName: lines[0].product.vendorName, customerId: req.user!._id, customerName: req.user!.name,
+        paymentMethod,
+        paymentStatus: paymentMethod === "COD" ? "NOT_APPLICABLE" : "PAID",
+        paymentProvider: paymentMethod === "COD" ? null : "RAZORPAY",
+        razorpayOrderId: paymentIntent?.razorpayOrderId ?? null,
+        razorpayPaymentId: paymentIntent?.razorpayPaymentId ?? null,
         status: "READY_FOR_PICKUP", total,
         details: {
           items: [
@@ -1019,9 +1108,11 @@ customerRouter.post("/service-orders", requireAuth, async (req: AuthedRequest, r
       // created — give the stock back now rather than leaving it stuck
       // until the expiry sweep catches it minutes from now.
       await releaseReservations(reserved.reservations.map((r) => r.reservationId));
+      if (paymentIntent) await refundRazorpayPayment(paymentIntent);
       throw e;
     }
     await consumeReservations(reserved.reservations.map((r) => r.reservationId), order._id);
+    if (paymentIntent) await completeRazorpayIntent(paymentIntent, "ServiceOrder", order._id);
 
     // First-N banner offers: if checkout carried a bannerId and the cart
     // includes an offered product, count this customer once toward the limit.
@@ -1048,6 +1139,7 @@ customerRouter.post("/service-orders", requireAuth, async (req: AuthedRequest, r
     void notifyNearbyPartnersServiceJob(order.toObject()).catch((error) => console.error("[delivery] service job notification failed", error));
     res.json(ok({ order: serviceOrderDTO(order.toObject()) }, `${service} order placed`));
   } catch (e) {
+    if (e instanceof RazorpayError) return res.status(e.status).json(fail(e.code, e.message));
     res.status(500).json(fail("SERVICE_ORDER_FAILED", e instanceof Error ? e.message : "Could not place this order"));
   }
 });
