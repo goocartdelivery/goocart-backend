@@ -12,6 +12,7 @@ import { MongoMemoryReplSet } from "mongodb-memory-server";
 let replSet;
 let server;
 let baseUrl;
+let externalTestDatabaseName;
 
 export async function startTestServer() {
   const configuredTestUri = process.env.TEST_MONGODB_URI?.trim();
@@ -26,7 +27,8 @@ export async function startTestServer() {
       throw new Error("TEST_MONGODB_URI must point to a local MongoDB replica set");
     }
     process.env.MONGODB_URI = configuredTestUri;
-    process.env.MONGODB_DB = `goocart_test_${process.pid}_${Date.now()}`;
+    externalTestDatabaseName = `goocart_test_${process.pid}_${Date.now()}`;
+    process.env.MONGODB_DB = externalTestDatabaseName;
   } else {
     replSet = await MongoMemoryReplSet.create({ replSet: { count: 1, storageEngine: "wiredTiger" } });
     await replSet.waitUntilRunning();
@@ -63,8 +65,15 @@ export async function startTestServer() {
 export async function stopTestServer() {
   await new Promise((resolve) => server?.close(resolve));
   const mongoose = (await import("mongoose")).default;
+  // TEST_MONGODB_URI is restricted to loopback above. Drop only the exact
+  // generated database name, never a caller-selected database or URI value.
+  const expectedName = `goocart_test_${process.pid}_`;
+  if (externalTestDatabaseName?.startsWith(expectedName) && mongoose.connection.readyState === 1) {
+    await mongoose.connection.dropDatabase();
+  }
   await mongoose.disconnect();
   await replSet?.stop();
+  externalTestDatabaseName = undefined;
 }
 
 export function getBaseUrl() {

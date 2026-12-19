@@ -33,3 +33,13 @@ Updated 2026-12-14. This progress note records backend capabilities; the corresp
 - `test/tenant-isolation.test.mjs` parses with Node, but the integration suite has not run. The configured MongoDB memory server binary was not available locally; an earlier download exhausted available disk space. See `BACKEND_TEST_REPORT.md`.
 
 This is an implementation progress record, not a claim that the full five-prompt platform is complete or production-ready.
+
+## 2026-12-19 master-upgrade work (partial)
+
+- Added request IDs, JSON path-only access logs, query-free correlation, `/health/live`, `/health/ready`, generic unhandled-error responses, body-parser error envelopes, and graceful realtime/Mongo shutdown. Push campaign worker interval is now included in shutdown cleanup.
+- Test harness now drops only its generated `goocart_test_*` database when a loopback external replica URI was explicitly configured.
+- Added `POST /api/v1/serviceability/resolve` for configured branch GPS radius/pincode zones. Branch API now validates and persists optional coordinates and serviceability zones. Coverage is dynamic by plan/tenant service key; no default radius or service allowlist is assumed.
+- Extended the read-only tenant ownership report with missing tenant/city/branch references and duplicate unique-index group counts. It does not emit record IDs or indexed values.
+- Added a dry-run-first explicit ownership mapping migration runner, local synthetic-database apply/rollback restrictions, journal/resume support, and migration runbook.
+- Verification on 2026-12-19: `npm run build`, `npm run typecheck`, syntax checks for both migration/audit scripts, and four focused tests passed. Full Mongo integration suite and migration rehearsal remain unrun.
+- B01, B03, B04, B09 and B10 remain partial; B25 is blocked on complete regression evidence. See `BACKEND_IMPLEMENTATION_TRACKER.md`, `TEST_REPORT.md` and `KNOWN_ISSUES.md`.

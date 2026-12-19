@@ -12,6 +12,7 @@ const tenantModels = Object.entries(models)
   .filter(([, model]) => model?.schema?.path?.("tenantId") && model?.collection?.collectionName)
   .map(([name, model]) => ({ name, model }));
 const branchModel = models.Branch;
+const cityModel = models.City;
 
 try {
   await mongoose.connect(uri, {
@@ -29,6 +30,8 @@ try {
   };
 
   const branchCollection = branchModel?.collection?.collectionName;
+  const cityCollection = cityModel?.collection?.collectionName;
+  const tenantCollection = models.Tenant?.collection?.collectionName;
   for (const { name, model } of tenantModels) {
     const collection = model.collection;
     const total = await collection.countDocuments({});
@@ -47,6 +50,16 @@ try {
       distinctAssignedTenantCount: tenantIds.length,
     };
 
+    if (tenantCollection) {
+      const [unknown] = await collection.aggregate([
+        { $match: { tenantId: { $exists: true, $nin: [null, ""] } } },
+        { $lookup: { from: tenantCollection, localField: "tenantId", foreignField: "tenantId", as: "__tenant" } },
+        { $match: { __tenant: { $size: 0 } } },
+        { $count: "count" },
+      ]).toArray();
+      row.tenantIdReferencesMissingTenant = unknown?.count ?? 0;
+    }
+
     if (model.schema.path("branchId")) {
       row.branchIdMissing = await collection.countDocuments({ branchId: { $exists: false } });
       row.branchIdNull = await collection.countDocuments({ branchId: null, $and: [{ branchId: { $exists: true } }] });
@@ -64,6 +77,37 @@ try {
         ]).toArray();
         row.missingOrCrossTenantBranchReference = result?.count ?? 0;
       }
+    }
+
+    if (model.schema.path("cityId") && cityCollection) {
+      const [invalidCities] = await collection.aggregate([
+        { $match: { cityId: { $exists: true, $ne: null } } },
+        { $lookup: { from: cityCollection, localField: "cityId", foreignField: "_id", as: "__city" } },
+        { $match: { $expr: { $or: [
+          { $eq: [{ $size: "$__city" }, 0] },
+          { $ne: ["$tenantId", { $arrayElemAt: ["$__city.tenantId", 0] }] },
+        ] } } },
+        { $count: "count" },
+      ]).toArray();
+      row.missingOrCrossTenantCityReference = invalidCities?.count ?? 0;
+    }
+
+    // Report counts only; never include indexed field values that may contain
+    // phone numbers, email addresses, or other personal data.
+    row.uniqueIndexDuplicateGroups = [];
+    for (const [keys, options] of model.schema.indexes()) {
+      const fields = Object.keys(keys);
+      if (!options.unique || fields.length === 0 || fields.length > 3 || fields.some((field) => field.startsWith("$"))) continue;
+      const match = { ...options.partialFilterExpression };
+      for (const field of fields) match[field] ??= { $exists: true, $ne: null };
+      const groupId = Object.fromEntries(fields.map((field) => [field, `$${field}`]));
+      const [duplicates] = await collection.aggregate([
+        { $match: match },
+        { $group: { _id: groupId, count: { $sum: 1 } } },
+        { $match: { count: { $gt: 1 } } },
+        { $count: "count" },
+      ]).toArray();
+      row.uniqueIndexDuplicateGroups.push({ fields, duplicateGroupCount: duplicates?.count ?? 0 });
     }
     report.collections.push(row);
   }

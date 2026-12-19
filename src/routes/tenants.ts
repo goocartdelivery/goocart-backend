@@ -5,6 +5,7 @@ import { writeAuditLog } from "../lib/audit.js";
 import type { AuthedRequest } from "../lib/auth.js";
 import { emitGlobalConfigUpdate, emitTenantUpdate } from "../lib/realtime.js";
 import { hashPassword, revokeAllSessions } from "../lib/auth.js";
+import { isCoordinates, isValidServiceabilityConfig } from "../lib/serviceability.js";
 
 export const tenantsRouter = Router();
 const SUPER_ADMIN = "SUPER_ADMIN";
@@ -346,7 +347,10 @@ tenantsRouter.post("/:tenantId/branches", async (req: AuthedRequest, res) => {
     if (!cityRecord) cityRecord = await City.create({ tenantId, name: city });
     const config = req.body?.config ?? {};
     if (!validConfig(config)) return res.status(400).json(fail("INVALID_CONFIG", "Branch configuration must be a valid object."));
-    const branch = await Branch.create({ tenantId, cityId: cityRecord._id, name, city, address: String(req.body?.address ?? "").slice(0, 300), config });
+    if (config.serviceability !== undefined && !isValidServiceabilityConfig(config.serviceability)) return res.status(400).json(fail("INVALID_SERVICEABILITY", "Configure up to 50 valid service zones using radius, pincode, or both."));
+    const location = req.body?.location;
+    if (location !== undefined && !isCoordinates(location)) return res.status(400).json(fail("INVALID_LOCATION", "Branch coordinates must contain a valid latitude and longitude."));
+    const branch = await Branch.create({ tenantId, cityId: cityRecord._id, name, city, address: String(req.body?.address ?? "").slice(0, 300), ...(location ? { location } : {}), config });
     await writeAuditLog({ actor: user, action: "branch.create", entityType: "branch", entityId: String(branch._id), after: branch.toObject(), requestId: req.header("x-request-id") });
     res.status(201).json(ok({ branch }, "Branch created"));
   } catch (e: any) {
@@ -424,7 +428,12 @@ tenantsRouter.patch("/:tenantId/branches/:branchId", async (req: AuthedRequest, 
   }
   if (req.body?.config !== undefined) {
     if (!validConfig(req.body.config)) return res.status(400).json(fail("INVALID_CONFIG", "Branch configuration must be a valid object."));
+    if (req.body.config.serviceability !== undefined && !isValidServiceabilityConfig(req.body.config.serviceability)) return res.status(400).json(fail("INVALID_SERVICEABILITY", "Configure up to 50 valid service zones using radius, pincode, or both."));
     patch.config = req.body.config;
+  }
+  if (req.body?.location !== undefined) {
+    if (!isCoordinates(req.body.location)) return res.status(400).json(fail("INVALID_LOCATION", "Branch coordinates must contain a valid latitude and longitude."));
+    patch.location = req.body.location;
   }
   if (req.body?.address !== undefined) patch.address = String(req.body.address).slice(0, 300);
   try {

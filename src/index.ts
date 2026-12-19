@@ -3,7 +3,7 @@ import http from "node:http";
 import express from "express";
 import cors from "cors";
 import helmet from "helmet";
-import { connectDb, dbName } from "./lib/db.js";
+import { connectDb, dbName, disconnectDb, isDbReady } from "./lib/db.js";
 import { attachUser } from "./lib/auth.js";
 import { runWithTenantScope } from "./lib/tenantContext.js";
 import { authRouter } from "./routes/auth.js";
@@ -26,8 +26,9 @@ import { startDeliveryAutoCancel } from "./lib/deliveryAutoCancel.js";
 import { startReservationWatchdog } from "./lib/inventory.js";
 import { startPushCampaignWorker } from "./lib/pushCampaigns.js";
 import { corsOrigin } from "./lib/cors.js";
-import { requestLog } from "./lib/requestLog.js";
+import { requestId, requestLog } from "./lib/requestLog.js";
 import { getLegacyCommerceAsset } from "./lib/s3.js";
+import { serviceabilityRouter } from "./routes/serviceability.js";
 
 dotenv.config();
 // Local secrets can be split from the Atlas connection file. Both files are
@@ -49,15 +50,20 @@ app.use(
   cors({
     credentials: true,
     origin: corsOrigin,
+    exposedHeaders: ["x-request-id"],
   }),
 );
 // 6mb accommodates a single base64-encoded photo (shop/menu-item/partner
 // images are compressed client-side before upload); everything else on this
 // API is small JSON.
-app.use(express.json({ limit: "6mb" }));
-
+app.use(requestId);
 // Access log: METHOD /path → status (duration). Socket.IO polls are skipped.
 app.use(requestLog);
+// Parse after request IDs/logging so malformed payloads remain traceable.
+app.use(express.json({ limit: "6mb" }));
+
+// Liveness is process-only and must remain available if MongoDB is down.
+app.get("/health/live", (_req, res) => res.status(200).json(ok({ status: "alive" })));
 
 // Serverless platforms start a fresh process per cold start, so the database
 // connection is established on demand rather than once at boot. connectDb()
@@ -67,7 +73,7 @@ app.use(async (_req, res, next) => {
     await connectDb();
     next();
   } catch (error) {
-    console.error("MongoDB unreachable:", error instanceof Error ? error.message : error);
+    console.error(JSON.stringify({ level: "error", event: "database.unavailable", name: error instanceof Error ? error.name : "UnknownError" }));
     res.status(503).json(
       fail("DATABASE_UNAVAILABLE", "Could not reach the database. Check MONGODB_URI and that this host's IP is allowed in Atlas -> Network Access."),
     );
@@ -147,6 +153,13 @@ app.get("/health", async (_req, res) => {
   res.json(ok({ status: "up", database: dbName(), mongo: states[mongoose.default.connection.readyState] ?? "unknown" }));
 });
 
+app.get("/health/ready", (_req, res) => {
+  const ready = isDbReady();
+  res.status(ready ? 200 : 503).json(ready
+    ? ok({ status: "ready", database: dbName(), mongo: "connected" })
+    : fail("DATABASE_UNAVAILABLE", "The service is not ready to accept database requests."));
+});
+
 // Older catalog records store image URLs under this API path. Serve only
 // simple image filenames from the existing commerce asset prefixes in S3.
 app.get("/api/v1/commerce/assets/:filename", async (req, res) => {
@@ -169,6 +182,7 @@ app.get("/api/v1/commerce/assets/:filename", async (req, res) => {
 });
 
 app.use("/api/v1/auth", authRouter);
+app.use("/api/v1/serviceability", serviceabilityRouter);
 // The web portal predates the versioned mobile API and keeps this shorter
 // path. Both mounts share the same users and sessions in Atlas.
 app.use("/api/auth", authRouter);
@@ -197,9 +211,13 @@ app.use((_req, res) => res.status(404).json(fail("NOT_FOUND", "No such endpoint"
 
 // Final safety net: an unhandled throw returns the standard envelope rather
 // than an HTML stack trace the mobile client cannot parse.
-app.use((err: unknown, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
-  console.error("Unhandled error:", err);
-  res.status(500).json(fail("INTERNAL_ERROR", err instanceof Error ? err.message : "Something went wrong"));
+app.use((err: unknown, req: express.Request, res: express.Response, _next: express.NextFunction) => {
+  const requestId = (req as express.Request & { requestId?: string }).requestId;
+  console.error(JSON.stringify({ level: "error", event: "http.unhandled_error", requestId, name: err instanceof Error ? err.name : "UnknownError" }));
+  const httpError = err as { status?: number; type?: string };
+  if (httpError?.status === 400 && httpError.type === "entity.parse.failed") return res.status(400).json(fail("INVALID_JSON", "Request body must contain valid JSON."));
+  if (httpError?.status === 413) return res.status(413).json(fail("PAYLOAD_TOO_LARGE", "Request body exceeds the 6 MB limit."));
+  res.status(500).json(fail("INTERNAL_ERROR", "Something went wrong."));
 });
 
 // Exported for serverless hosts (Vercel), which import the app and handle
@@ -215,26 +233,25 @@ const isServerless = Boolean(process.env.VERCEL || process.env.AWS_LAMBDA_FUNCTI
 
 if (!isServerless) {
   const httpServer = http.createServer(app);
-  initRealtime(httpServer);
+  const realtime = initRealtime(httpServer);
+  const workerTimers: NodeJS.Timeout[] = [];
+
+  const startWorkers = () => {
+    workerTimers.push(startAcceptanceWatchdog(), startReservationWatchdog(), startDeliveryAutoCancel(), startPushCampaignWorker());
+  };
 
   connectDb()
     .then(() => {
       // "connected" listener in db.ts already logs success.
-      startAcceptanceWatchdog();
-      startReservationWatchdog();
-      startDeliveryAutoCancel();
-      startPushCampaignWorker();
+      startWorkers();
     })
     .catch((e) => {
       // Log loudly but keep serving: watchdogs / requests will retry connectDb().
       // /health reports the real state instead of the process vanishing.
-      console.error("Could not reach MongoDB:", e instanceof Error ? e.message : e);
+      console.error(JSON.stringify({ level: "error", event: "database.startup_unavailable", name: e instanceof Error ? e.name : "UnknownError" }));
       console.error("Check MONGODB_URI in goocart-backend/.env, DNS, and Atlas → Network Access (allow this IP or 0.0.0.0/0 for dev).");
       // Still start watchdogs — they no-op until Atlas is reachable again.
-      startAcceptanceWatchdog();
-      startReservationWatchdog();
-      startDeliveryAutoCancel();
-      startPushCampaignWorker();
+      startWorkers();
     });
 
   // No host argument => Node binds the default dual-stack address (:: on
@@ -247,4 +264,24 @@ if (!isServerless) {
     console.log(`Health check: http://localhost:${PORT}/health`);
     console.log(`Realtime (Socket.IO) is live on the same port.`);
   });
+
+  let shuttingDown = false;
+  const shutdown = (signal: string) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    console.log(JSON.stringify({ level: "info", event: "process.shutdown", signal }));
+    for (const timer of workerTimers) clearInterval(timer);
+    const forceExit = setTimeout(() => process.exit(1), 10_000).unref();
+    realtime.close(async () => {
+      try {
+        await disconnectDb();
+        clearTimeout(forceExit);
+        process.exit(0);
+      } catch {
+        process.exit(1);
+      }
+    });
+  };
+  process.once("SIGTERM", () => shutdown("SIGTERM"));
+  process.once("SIGINT", () => shutdown("SIGINT"));
 }

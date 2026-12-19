@@ -34,7 +34,7 @@ function attachConnectionListeners(): void {
 
   mongoose.connection.on("error", (err) => {
     connecting = null;
-    console.error("MongoDB connection error:", err instanceof Error ? err.message : err);
+    console.error(JSON.stringify({ level: "error", event: "database.connection_error", name: err instanceof Error ? err.name : "UnknownError" }));
   });
 
   mongoose.connection.on("reconnected", () => {
@@ -103,6 +103,6 @@ export function logDbSkip(job: string, err?: unknown): void {
   const now = Date.now();
   if (now - lastDbSkipLogAt < 60_000) return;
   lastDbSkipLogAt = now;
-  const detail = err instanceof Error ? err.message : err ? String(err) : "database not ready";
-  console.warn(`[${job}] skipped — ${detail}`);
+  const name = err instanceof Error ? err.name : err ? "UnknownError" : "DatabaseUnavailable";
+  console.warn(JSON.stringify({ level: "warn", event: "worker.skipped", job, errorName: name }));
 }

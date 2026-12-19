@@ -87,8 +87,8 @@ export async function processDuePushCampaigns(): Promise<void> {
   for (const row of due) void sendPushCampaign(row._id);
 }
 
-export function startPushCampaignWorker(): void {
+export function startPushCampaignWorker(): NodeJS.Timeout {
   const poll = () => void processDuePushCampaigns().catch((error) => console.error("Push campaign scheduler failed:", error));
   poll();
-  setInterval(poll, 30_000).unref();
+  return setInterval(poll, 30_000).unref();
 }
