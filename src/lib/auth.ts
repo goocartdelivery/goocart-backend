@@ -61,14 +61,13 @@ export function hasVendorPermission(u: { role: string; vendorPermissions?: strin
   return (u.vendorPermissions ?? []).includes(permission);
 }
 
-/** A delivery partner is eligible for new work only when all three hold. */
+/** Account eligibility is separate from per-service workload capacity. */
 export function isPartnerEligible(u: {
   status: string;
   partnerApprovalStatus?: string;
   partnerOnline?: boolean;
-  partnerBusy?: boolean;
 }): boolean {
-  return u.status === "ACTIVE" && u.partnerApprovalStatus === "APPROVED" && Boolean(u.partnerOnline) && !u.partnerBusy;
+  return u.status === "ACTIVE" && u.partnerApprovalStatus === "APPROVED" && Boolean(u.partnerOnline);
 }
 
 export function defaultRoleForEmail(email: string): string {

@@ -20,6 +20,8 @@ import { reserveLines, consumeReservations, releaseReservations } from "../lib/i
 import { writeAuditLog } from "../lib/audit.js";
 import { claimDelivery } from "../lib/delivery.js";
 import { isValidCoordinate } from "../lib/geo.js";
+import { getAutomationSettings } from "../lib/automationSettings.js";
+import { getPartnerWorkload, hasPartnerCapacity, refreshPartnerBusy, withPartnerCapacityLock } from "../lib/partnerCapacity.js";
 
 export const portalRouter = Router();
 
@@ -139,6 +141,22 @@ async function buildSnapshot(user: any, opts: SnapshotPageOpts = {}) {
   const productsPage = clampPage(opts.productsPage, 1);
   const productsLimit = clampLimit(opts.productsLimit, 40);
 
+  let foodCanAccept = false;
+  let serviceOfferServices: string[] = [];
+  let partnerWorkload = { foodOrders: 0, parcels: 0, rides: 0 };
+  let partnerFoodOrderLimit = 3;
+  if (partner) {
+    const [workload, automation] = await Promise.all([getPartnerWorkload(user._id), getAutomationSettings()]);
+    partnerWorkload = workload;
+    partnerFoodOrderLimit = automation.dispatch.maxConcurrentFoodOrders;
+    foodCanAccept = hasPartnerCapacity(workload, "FOOD", automation.dispatch.maxConcurrentFoodOrders);
+    serviceOfferServices = [
+      ...(hasPartnerCapacity(workload, "PARCEL", automation.dispatch.maxConcurrentFoodOrders) ? ["Parcel"] : []),
+      ...(hasPartnerCapacity(workload, "RIDE", automation.dispatch.maxConcurrentFoodOrders) ? ["Bike Taxi"] : []),
+      ...(foodCanAccept ? ["Grocery", "Vegetables", "Mart", "Medicine", "Meat"] : []),
+    ];
+  }
+
   // Partners see only work already assigned to them plus food delivery offers
   // explicitly broadcast to them. Knowing an order id must never be enough to
   // self-assign an arbitrary ready order.
@@ -147,7 +165,10 @@ async function buildSnapshot(user: any, opts: SnapshotPageOpts = {}) {
     : vendor
       ? { restaurantId: { $in: owned } }
       : partner
-        ? { $or: [{ partnerId: user._id }, { partnerId: null, deliveryOfferStatus: "OFFERING", deliveryOfferedPartnerIds: user._id, deliveryOfferExpiresAt: { $gt: new Date() } }] }
+        ? { $or: [
+            { partnerId: user._id },
+            ...(foodCanAccept ? [{ partnerId: null, deliveryOfferStatus: "OFFERING", deliveryOfferedPartnerIds: user._id, deliveryOfferExpiresAt: { $gt: new Date() } }] : []),
+          ] }
         : { customerId: user._id };
 
   const serviceFilter = admin
@@ -155,7 +176,10 @@ async function buildSnapshot(user: any, opts: SnapshotPageOpts = {}) {
     : vendor
       ? { vendorId: user._id }
       : partner
-        ? { $or: [{ partnerId: user._id }, { partnerId: null, status: { $in: ["READY_FOR_PICKUP", "REQUESTED", "CREATED"] } }] }
+        ? { $or: [
+            { partnerId: user._id },
+            ...(serviceOfferServices.length ? [{ partnerId: null, service: { $in: serviceOfferServices }, status: { $in: ["READY_FOR_PICKUP", "REQUESTED", "CREATED"] } }] : []),
+          ] }
         : { customerId: user._id };
 
   const productFilter = admin ? {} : vendor ? { vendorId: user._id } : { stock: { $gt: 0 } };
@@ -242,6 +266,15 @@ async function buildSnapshot(user: any, opts: SnapshotPageOpts = {}) {
       status: user.status,
       mustChangePassword: Boolean(user.mustChangePassword),
     },
+    ...(partner ? { partnerCapacity: {
+      foodOrders: partnerWorkload.foodOrders,
+      maxFoodOrders: partnerFoodOrderLimit,
+      parcelActive: partnerWorkload.parcels > 0,
+      rideActive: partnerWorkload.rides > 0,
+      canAcceptFood: foodCanAccept,
+      canAcceptParcel: hasPartnerCapacity(partnerWorkload, "PARCEL", partnerFoodOrderLimit),
+      canAcceptRide: hasPartnerCapacity(partnerWorkload, "RIDE", partnerFoodOrderLimit),
+    } } : {}),
     products: (products as any[]).map((p) => ({
       id: String(p._id),
       service: p.service,
@@ -420,9 +453,8 @@ portalRouter.post("/", requireAuth, async (req: AuthedRequest, res) => {
             return res.status(409).json(fail("FRESH_LOCATION_REQUIRED", "Capture a fresh GPS location before going online."));
           }
         }
-        await User.updateOne({ _id: user._id }, { $set: { partnerOnline: goingOnline, ...(goingOnline ? { partnerLastOnlineAt: new Date() } : { partnerBusy: false }) } });
+        await User.updateOne({ _id: user._id }, { $set: { partnerOnline: goingOnline, ...(goingOnline ? { partnerLastOnlineAt: new Date() } : {}) } });
         user.partnerOnline = goingOnline;
-        if (!goingOnline) user.partnerBusy = false;
         return res.json(ok(await buildSnapshot(user), goingOnline ? "You are online" : "You are offline"));
       }
 
@@ -671,10 +703,11 @@ async function transitionDoc(
     if (!partnerUser?.partnerOnline) {
       return { ok: false, status: 409, code: "PARTNER_OFFLINE", message: "Go online before accepting a request" };
     }
-    const busy =
-      (await Order.exists({ partnerId: user._id, status: { $nin: TERMINAL } })) ||
-      (await ServiceOrder.exists({ partnerId: user._id, status: { $nin: TERMINAL } }));
-    if (busy) return { ok: false, status: 409, code: "ACTIVE_TASK_EXISTS", message: "Complete your current task before accepting another" };
+    const [workload, automation] = await Promise.all([getPartnerWorkload(user._id), getAutomationSettings()]);
+    const serviceType = Model === ServiceOrder ? (doc.service === "Parcel" ? "PARCEL" : doc.service === "Bike Taxi" ? "RIDE" : "FOOD") : "FOOD";
+    if (!hasPartnerCapacity(workload, serviceType, automation.dispatch.maxConcurrentFoodOrders)) {
+      return { ok: false, status: 409, code: "PARTNER_CAPACITY_REACHED", message: "You have reached the active job limit for this service." };
+    }
   }
 
   // Handover is confirmed by the code the customer holds, never by the partner alone.
@@ -689,6 +722,31 @@ async function transitionDoc(
     return { ok: false, status: 401, code: "INVALID_CODE", message: "That pickup code is incorrect." };
   }
 
+  if (claiming && Model === ServiceOrder) {
+    const reservation = await withPartnerCapacityLock(user._id, async () => {
+      const [workload, automation] = await Promise.all([getPartnerWorkload(user._id), getAutomationSettings()]);
+      const serviceType = doc.service === "Parcel" ? "PARCEL" : doc.service === "Bike Taxi" ? "RIDE" : "FOOD";
+      if (!hasPartnerCapacity(workload, serviceType, automation.dispatch.maxConcurrentFoodOrders)) return { code: "PARTNER_CAPACITY_REACHED" as const };
+      const claimed = await ServiceOrder.findOneAndUpdate(
+        { _id: doc._id, status: from, partnerId: null },
+        { $set: { status: to, partnerId: user._id, partnerName: user.name } },
+        { new: true },
+      ).lean();
+      if (!claimed) return { code: "CONFLICT" as const };
+      await User.updateOne({ _id: user._id }, { $set: { partnerBusy: true, partnerLastAssignedAt: new Date() } });
+      return { code: "OK" as const };
+    });
+    if (!reservation.acquired) return { ok: false, status: 409, code: "PARTNER_CAPACITY_BUSY", message: "Another assignment is being processed. Refresh and try again." };
+    if (reservation.value.code !== "OK") return {
+      ok: false,
+      status: 409,
+      code: reservation.value.code,
+      message: reservation.value.code === "PARTNER_CAPACITY_REACHED" ? "You have reached the active job limit for this service." : "That order was just updated. Refresh and try again.",
+    };
+    await audit(user, "order.transition", "service_order", String(doc._id), { status: from }, { status: to });
+    return { ok: true };
+  }
+
   const update: any = { $set: { status: to } };
   if (claiming) {
     update.$set.partnerId = user._id;
@@ -701,6 +759,9 @@ async function transitionDoc(
   // Guarded on the prior status so two partners racing cannot both win.
   const updated = await Model.findOneAndUpdate({ _id: doc._id, status: from }, update, { new: true }).lean();
   if (!updated) return { ok: false, status: 409, code: "CONFLICT", message: "That order was just updated. Refresh and try again." };
+
+  if (group === "partner" && claiming) await User.updateOne({ _id: user._id }, { $set: { partnerBusy: true, partnerLastAssignedAt: new Date() } });
+  if (group === "partner" && ["DELIVERED", "COMPLETED"].includes(to)) await refreshPartnerBusy(user._id);
 
   await audit(user, "order.transition", Model === Order ? "food_order" : "service_order", String(doc._id), { status: from }, { status: to });
   return { ok: true };

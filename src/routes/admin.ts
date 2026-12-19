@@ -32,6 +32,7 @@ import { createFoodItem, updateFoodItem, MenuItemError } from "../lib/menuItems.
 import { EMAIL_RE, PHONE_RE, escapeRegex, normalizePhoneNumber } from "../lib/http.js";
 import { sendWelcomeEmail } from "../lib/email.js";
 import { writeAuditLog } from "../lib/audit.js";
+import { getPartnerWorkload, hasPartnerCapacity, refreshPartnerBusy, withPartnerCapacityLock } from "../lib/partnerCapacity.js";
 import { financialsForVendorOrders, orderDeliveredAt, settlementPeriod, type SettlementFrequency } from "../lib/vendorSettlement.js";
 
 export const adminRouter = Router();
@@ -56,7 +57,7 @@ function isTenantAdminAllowed(role: string, method: string, path: string): boole
   // only. All other approved routes operate on tenant-keyed collections and
   // are constrained by the model query guards in the request context.
   if (["/store-location", "/pricing-settings", "/recommendations-settings", "/automation/settings", "/service-pricing"].some((p) => path === p || path.startsWith(`${p}/`))) return false;
-  if (/^\/(customers(?:\/[^/]+(?:\/status)?)?|restaurants(?:\/[^/]+(?:\/(?:status|manual-acceptance|automation|owner|users(?:\/[^/]+(?:\/reset-access)?)?|menu(?:\/[^/]+)?|offers(?:\/[^/]+)?)?)?)?|vendors|partners(?:\/[^/]+(?:\/(?:approval|status))?)?|orders\/live|orders\/[^/]+\/detail|orders\/[^/]+\/(?:assign-partner|reassign-partner)|service-orders\/[^/]+\/assign-partner|audit-logs|support-tickets(?:\/[^/]+\/status)?|finance(?:\/partner-settlements(?:\/[^/]+)?)?|coupons(?:\/[^/]+)?|catalog-categories(?:\/[^/]+)?|product-categories(?:\/[^/]+)?|products(?:\/[^/]+)?|food-items|banners(?:\/[^/]+)?|combo-offers(?:\/[^/]+)?|uploads\/(?:banner|catalog-image))$/.test(path)) {
+  if (/^\/(customers(?:\/[^/]+(?:\/status)?)?|restaurants(?:\/[^/]+(?:\/(?:status|manual-acceptance|automation|owner|users(?:\/[^/]+(?:\/reset-access)?)?|menu(?:\/[^/]+)?|offers(?:\/[^/]+)?)?)?)?|vendors|partners(?:\/[^/]+(?:\/(?:approval|status))?)?|orders\/live|orders\/[^/]+\/detail|orders\/[^/]+\/(?:assign-partner|reassign-partner)|service-orders\/[^/]+\/(?:assign-partner|reassign-partner)|audit-logs|support-tickets(?:\/[^/]+\/status)?|finance(?:\/partner-settlements(?:\/[^/]+)?)?|coupons(?:\/[^/]+)?|catalog-categories(?:\/[^/]+)?|product-categories(?:\/[^/]+)?|products(?:\/[^/]+)?|food-items|banners(?:\/[^/]+)?|combo-offers(?:\/[^/]+)?|uploads\/(?:banner|catalog-image))$/.test(path)) {
     if (path === "/customers" || /^\/customers\/[^/]+$/.test(path)) { if (m !== "GET") return false; }
     if (/^\/customers\/[^/]+\/status$/.test(path)) return false;
     if (role === "BRANCH_ADMIN" && ["POST", "DELETE"].includes(m) && (/^\/(?:restaurants|partners|coupons|catalog-categories|product-categories|banners|combo-offers)(?:\/|$)/.test(path))) return false;
@@ -801,14 +802,18 @@ adminRouter.get("/partners", async (req, res) => {
     if (q) filter.$or = [{ name: { $regex: escapeRegex(q), $options: "i" } }, { email: { $regex: escapeRegex(q), $options: "i" } }, { phone: { $regex: escapeRegex(q), $options: "i" } }];
 
     const partners = await User.find(filter).sort({ createdAt: -1 }).limit(500).lean();
-    const ratingSummaries = await getPartnerRatingSummaries(partners.map((p: any) => p._id));
-    res.json(ok({ partners: partners.map((partner: any) => partnerDTO(partner, ratingSummaries.get(String(partner._id)))) }));
+    const [ratingSummaries, automation, workloads] = await Promise.all([
+      getPartnerRatingSummaries(partners.map((p: any) => p._id)),
+      getAutomationSettings(),
+      Promise.all(partners.map((partner: any) => getPartnerWorkload(partner._id))),
+    ]);
+    res.json(ok({ partners: partners.map((partner: any, index: number) => partnerDTO(partner, ratingSummaries.get(String(partner._id)), workloads[index], automation.dispatch.maxConcurrentFoodOrders)) }));
   } catch (e) {
     res.status(500).json(fail("PARTNERS_UNAVAILABLE", e instanceof Error ? e.message : "Unable to load delivery partners"));
   }
 });
 
-function partnerDTO(u: any, rating?: { rating: number; ratingCount: number }) {
+function partnerDTO(u: any, rating?: { rating: number; ratingCount: number }, workload?: { foodOrders: number; parcels: number; rides: number }, maxFoodOrders = 3) {
   return {
     id: String(u._id),
     name: u.name,
@@ -825,7 +830,15 @@ function partnerDTO(u: any, rating?: { rating: number; ratingCount: number }) {
     status: u.status,
     partnerApprovalStatus: u.partnerApprovalStatus,
     partnerOnline: u.partnerOnline,
-    partnerBusy: u.partnerBusy,
+    partnerBusy: workload ? workload.foodOrders + workload.parcels + workload.rides > 0 : Boolean(u.partnerBusy),
+    workload: workload ?? null,
+    capacity: workload ? {
+      maxFoodOrders,
+      foodOrdersRemaining: Math.max(0, maxFoodOrders - workload.foodOrders),
+      canAcceptFood: hasPartnerCapacity(workload, "FOOD", maxFoodOrders),
+      canAcceptParcel: hasPartnerCapacity(workload, "PARCEL", maxFoodOrders),
+      canAcceptRide: hasPartnerCapacity(workload, "RIDE", maxFoodOrders),
+    } : null,
     partnerRating: rating?.rating ?? 0,
     partnerRatingCount: rating?.ratingCount ?? 0,
     partnerCompletedDeliveries: u.partnerCompletedDeliveries ?? 0,
@@ -839,8 +852,8 @@ function partnerDTO(u: any, rating?: { rating: number; ratingCount: number }) {
 }
 
 async function partnerDTOWithLiveRating(u: any) {
-  const rating = await getPartnerRatingSummaries([u._id]);
-  return partnerDTO(u, rating.get(String(u._id)));
+  const [rating, workload, automation] = await Promise.all([getPartnerRatingSummaries([u._id]), getPartnerWorkload(u._id), getAutomationSettings()]);
+  return partnerDTO(u, rating.get(String(u._id)), workload, automation.dispatch.maxConcurrentFoodOrders);
 }
 
 const AADHAAR_RE = /^[0-9]{12}$/;
@@ -1648,7 +1661,6 @@ adminRouter.post("/orders/:id/assign-partner", async (req: AuthedRequest, res) =
 });
 
 adminRouter.post("/service-orders/:id/assign-partner", async (req: AuthedRequest, res) => {
-  let reservedPartnerId: unknown = null;
   try {
     const partnerId = String(req.body?.partnerId ?? "");
     if (!partnerId) return res.status(400).json(fail("PARTNER_REQUIRED", "Choose a delivery partner."));
@@ -1660,41 +1672,67 @@ adminRouter.post("/service-orders/:id/assign-partner", async (req: AuthedRequest
     if (job.partnerId) return res.status(409).json(fail("SERVICE_ORDER_ALREADY_ASSIGNED", "A delivery partner has already accepted this request."));
     if (job.status !== "READY_FOR_PICKUP") return res.status(409).json(fail("SERVICE_ORDER_NOT_READY", "This request is not waiting for a rider."));
 
-    const activeStatuses = { $nin: ["DELIVERED", "COMPLETED", "CANCELLED_BY_ADMIN", "CANCELLED_BY_CUSTOMER", "AUTO_CANCELLED"] };
-    const [foodTask, serviceTask] = await Promise.all([
-      Order.exists({ partnerId, status: activeStatuses }),
-      ServiceOrder.exists({ partnerId, status: activeStatuses }),
-    ]);
-    if (foodTask || serviceTask) return res.status(409).json(fail("PARTNER_HAS_ACTIVE_TASK", "That rider already has an active delivery or ride."));
-
-    const partner = await User.findOneAndUpdate(
-      { _id: partnerId, role: "DELIVERY_PARTNER", status: "ACTIVE", partnerApprovalStatus: "APPROVED", partnerOnline: true, partnerBusy: false },
-      { $set: { partnerBusy: true } },
-      { new: true },
-    );
-    if (!partner) return res.status(409).json(fail("PARTNER_NOT_ELIGIBLE", "Choose an active, approved rider who is online and not busy."));
-    reservedPartnerId = partner._id;
-
-    const assigned = await ServiceOrder.findOneAndUpdate(
-      { _id: job._id, service: { $in: ["Bike Taxi", "Parcel"] }, partnerId: null, status: "READY_FOR_PICKUP" },
-      { $set: { partnerId: partner._id, partnerName: partner.name, status: "PARTNER_ASSIGNED" } },
-      { new: true },
-    ).lean();
-    if (!assigned) {
-      await User.updateOne({ _id: partner._id, partnerBusy: true }, { $set: { partnerBusy: false } });
-      reservedPartnerId = null;
-      const current: any = await ServiceOrder.findById(job._id).lean();
-      if (!current) return res.status(404).json(fail("SERVICE_ORDER_NOT_FOUND", "Bike Taxi or Parcel request not found."));
-      if (current.partnerId) return res.status(409).json(fail("SERVICE_ORDER_ALREADY_ASSIGNED", "A delivery partner has already accepted this request."));
-      return res.status(409).json(fail("SERVICE_ORDER_NOT_READY", "This request is no longer waiting for a rider."));
-    }
+    const [automation] = await Promise.all([getAutomationSettings()]);
+    const reservation = await withPartnerCapacityLock(partnerId, async (partner) => {
+      const workload = await getPartnerWorkload(partnerId);
+      const capacityType = job.service === "Parcel" ? "PARCEL" : "RIDE";
+      if (!hasPartnerCapacity(workload, capacityType, automation.dispatch.maxConcurrentFoodOrders)) return { kind: "capacity" as const };
+      const assigned = await ServiceOrder.findOneAndUpdate(
+        { _id: job._id, service: job.service, partnerId: null, status: "READY_FOR_PICKUP" },
+        { $set: { partnerId: partner._id, partnerName: partner.name, status: "PARTNER_ASSIGNED" } },
+        { new: true },
+      ).lean();
+      if (!assigned) return { kind: "race" as const };
+      await User.updateOne({ _id: partner._id }, { $set: { partnerBusy: true, partnerLastAssignedAt: new Date() } });
+      return { kind: "assigned" as const, partner, assigned };
+    });
+    if (!reservation.acquired) return res.status(409).json(fail("PARTNER_CAPACITY_BUSY", "That partner is unavailable for another assignment right now."));
+    if (reservation.value.kind === "capacity") return res.status(409).json(fail("PARTNER_CAPACITY_REACHED", "That partner already has a job in this service category."));
+    if (reservation.value.kind === "race") return res.status(409).json(fail("SERVICE_ORDER_NOT_READY", "This request is no longer waiting for a rider."));
+    const { partner, assigned } = reservation.value;
 
     await writeAuditLog({ actorId: req.user!._id, actorRole: req.user!.role, action: "service_order.assign_partner", entityType: job.service, entityId: String(job._id), before: { partnerId: null, status: job.status }, after: { partnerId: String(partner._id), partnerName: partner.name, status: assigned.status } });
     void notifyUser(partner._id, `New ${job.service} assignment`, `${job.reference} has been assigned to you.`, { type: "SERVICE_JOB_ASSIGNED", jobId: String(job._id), service: job.service });
     res.json(ok({ job: assigned, partner: { id: String(partner._id), name: partner.name } }, "Rider assigned"));
   } catch (e) {
-    if (reservedPartnerId) await User.updateOne({ _id: reservedPartnerId, partnerBusy: true }, { $set: { partnerBusy: false } }).catch(() => undefined);
     res.status(500).json(fail("SERVICE_PARTNER_ASSIGN_FAILED", e instanceof Error ? e.message : "Could not assign rider"));
+  }
+});
+
+adminRouter.post("/service-orders/:id/reassign-partner", async (req: AuthedRequest, res) => {
+  try {
+    const partnerId = String(req.body?.partnerId ?? "");
+    if (!partnerId) return res.status(400).json(fail("PARTNER_REQUIRED", "Choose the replacement delivery partner."));
+    const job: any = await ServiceOrder.findById(req.params.id).lean();
+    if (!job) return res.status(404).json(fail("SERVICE_ORDER_NOT_FOUND", "Ride or parcel request not found."));
+    if (!["Bike Taxi", "Parcel"].includes(job.service)) return res.status(400).json(fail("INVALID_SERVICE", "Only ride and parcel requests can be reassigned here."));
+    if (["DELIVERED", "COMPLETED", "CANCELLED_BY_ADMIN", "CANCELLED_BY_CUSTOMER", "AUTO_CANCELLED"].includes(job.status)) return res.status(409).json(fail("SERVICE_ORDER_FINISHED", "This request is already finished."));
+    if (!job.partnerId) return res.status(409).json(fail("SERVICE_ORDER_UNASSIGNED", "This request has no current partner; use Assign partner instead."));
+    if (String(job.partnerId) === partnerId) return res.status(400).json(fail("SAME_PARTNER", "Choose a different partner."));
+
+    const reservation = await withPartnerCapacityLock(partnerId, async (partner) => {
+      const workload = await getPartnerWorkload(partnerId);
+      const type = job.service === "Parcel" ? "PARCEL" : "RIDE";
+      const automation = await getAutomationSettings();
+      if (!hasPartnerCapacity(workload, type, automation.dispatch.maxConcurrentFoodOrders)) return { kind: "capacity" as const };
+      const reassigned = await ServiceOrder.findOneAndUpdate(
+        { _id: job._id, partnerId: job.partnerId, status: job.status },
+        { $set: { partnerId: partner._id, partnerName: partner.name } },
+        { new: true },
+      ).lean();
+      if (!reassigned) return { kind: "conflict" as const };
+      await User.updateOne({ _id: partner._id }, { $set: { partnerBusy: true, partnerLastAssignedAt: new Date() } });
+      return { kind: "ok" as const, partner, reassigned };
+    });
+    if (!reservation.acquired) return res.status(409).json(fail("PARTNER_UNAVAILABLE", "The replacement partner is inactive, unapproved, offline, or processing another assignment."));
+    if (reservation.value.kind === "capacity") return res.status(409).json(fail("PARTNER_CAPACITY_REACHED", "The replacement partner already has an active ride or parcel."));
+    if (reservation.value.kind === "conflict") return res.status(409).json(fail("SERVICE_ORDER_CHANGED", "This request changed while you were reassigning it. Refresh and try again."));
+    await refreshPartnerBusy(job.partnerId);
+    await writeAuditLog({ actorId: req.user!._id, actorRole: req.user!.role, action: "service_order.reassign_partner", entityType: job.service, entityId: String(job._id), before: { partnerId: String(job.partnerId), partnerName: job.partnerName }, after: { partnerId: String(reservation.value.partner._id), partnerName: reservation.value.partner.name } });
+    void notifyUser(reservation.value.partner._id, `New ${job.service} assignment`, `${job.reference} has been reassigned to you.`, { type: "SERVICE_JOB_ASSIGNED", jobId: String(job._id), service: job.service });
+    res.json(ok({ job: reservation.value.reassigned, partner: { id: String(reservation.value.partner._id), name: reservation.value.partner.name } }, "Partner reassigned"));
+  } catch (e) {
+    res.status(500).json(fail("SERVICE_PARTNER_REASSIGN_FAILED", e instanceof Error ? e.message : "Could not reassign partner"));
   }
 });
 
@@ -1708,7 +1746,7 @@ adminRouter.post("/orders/:id/reassign-partner", async (req: AuthedRequest, res)
 
     if (order.partnerId) {
       await unassignPartner(order._id, "ADMIN_REASSIGN");
-      await User.updateOne({ _id: order.partnerId }, { $set: { partnerBusy: false } });
+      await refreshPartnerBusy(order.partnerId);
     } else {
       const { broadcastDeliveryOffer } = await import("../lib/delivery.js");
       await broadcastDeliveryOffer(order._id);

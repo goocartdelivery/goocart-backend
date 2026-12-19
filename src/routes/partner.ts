@@ -7,6 +7,8 @@ import { emitOrderUpdate } from "../lib/realtime.js";
 import { unassignPartner } from "../lib/delivery.js";
 import { ACTIVE_DELIVERY_STATUSES } from "../lib/orderState.js";
 import { getPartnerRatingSummary } from "../lib/ratings.js";
+import { getAutomationSettings } from "../lib/automationSettings.js";
+import { getPartnerWorkload, hasPartnerCapacity, refreshPartnerBusy, withPartnerCapacityLock } from "../lib/partnerCapacity.js";
 
 export const partnerRouter = Router();
 partnerRouter.use(requireRole(canPartner, "Delivery partner access required"));
@@ -34,10 +36,18 @@ const publicProfile = (u: any, rating: { rating: number; ratingCount: number }) 
 });
 
 partnerRouter.get("/status", async (req: AuthedRequest, res) => {
-  const locationUpdatedAt = req.user!.locationUpdatedAt ? new Date(req.user!.locationUpdatedAt) : null;
-  const locationAge = locationUpdatedAt ? Date.now() - locationUpdatedAt.getTime() : Infinity;
-  const gpsReady = isValidCoordinate(req.user!.currentLatitude, req.user!.currentLongitude) && Number.isFinite(locationAge) && locationAge >= -10_000 && locationAge <= PARTNER_LOCATION_MAX_AGE_MS;
-  res.json(ok({ online: Boolean(req.user!.partnerOnline), busy: Boolean(req.user!.partnerBusy), approvalStatus: req.user!.partnerApprovalStatus, locationUpdatedAt, gpsReady }));
+  try {
+    const locationUpdatedAt = req.user!.locationUpdatedAt ? new Date(req.user!.locationUpdatedAt) : null;
+    const locationAge = locationUpdatedAt ? Date.now() - locationUpdatedAt.getTime() : Infinity;
+    const gpsReady = isValidCoordinate(req.user!.currentLatitude, req.user!.currentLongitude) && Number.isFinite(locationAge) && locationAge >= -10_000 && locationAge <= PARTNER_LOCATION_MAX_AGE_MS;
+    const [busy, workload, automation] = await Promise.all([refreshPartnerBusy(req.user!._id), getPartnerWorkload(req.user!._id), getAutomationSettings()]);
+    res.json(ok({
+      online: Boolean(req.user!.partnerOnline), busy, approvalStatus: req.user!.partnerApprovalStatus, locationUpdatedAt, gpsReady,
+      capacity: { foodOrders: workload.foodOrders, maxFoodOrders: automation.dispatch.maxConcurrentFoodOrders, parcels: workload.parcels, rides: workload.rides, canAcceptFood: hasPartnerCapacity(workload, "FOOD", automation.dispatch.maxConcurrentFoodOrders), canAcceptParcel: hasPartnerCapacity(workload, "PARCEL", automation.dispatch.maxConcurrentFoodOrders), canAcceptRide: hasPartnerCapacity(workload, "RIDE", automation.dispatch.maxConcurrentFoodOrders) },
+    }));
+  } catch (e) {
+    res.status(500).json(fail("PARTNER_STATUS_UNAVAILABLE", e instanceof Error ? e.message : "Could not load partner status"));
+  }
 });
 
 partnerRouter.get("/profile", async (req: AuthedRequest, res) => {
@@ -159,7 +169,7 @@ partnerRouter.post("/active-delivery/release", async (req: AuthedRequest, res) =
     if (!order) return res.status(404).json(fail("NO_ACTIVE_DELIVERY", "You have no active delivery to release."));
 
     await unassignPartner(order._id, String(req.body?.reason ?? "PARTNER_UNABLE_TO_COMPLETE"));
-    await User.updateOne({ _id: req.user!._id }, { $set: { partnerBusy: false } });
+    await refreshPartnerBusy(req.user!._id);
     res.json(ok(null, "Delivery released"));
   } catch (e) {
     res.status(500).json(fail("RELEASE_FAILED", e instanceof Error ? e.message : "Could not release this delivery"));
@@ -231,12 +241,20 @@ partnerRouter.get("/service-jobs", async (req: AuthedRequest, res) => {
     const locationUpdatedAt = partner.locationUpdatedAt ? new Date(partner.locationUpdatedAt) : null;
     const locationAge = locationUpdatedAt ? Date.now() - locationUpdatedAt.getTime() : Infinity;
     const canReceiveOffers = partner.status === "ACTIVE" && partner.partnerApprovalStatus === "APPROVED" &&
-      Boolean(partner.partnerOnline) && !partner.partnerBusy &&
+      Boolean(partner.partnerOnline) &&
       isValidCoordinate(partner.currentLatitude, partner.currentLongitude) &&
       Number.isFinite(locationAge) && locationAge >= -10_000 && locationAge <= PARTNER_LOCATION_MAX_AGE_MS;
-    const conditions: any[] = [{ partnerId: partner._id }];
-    if (canReceiveOffers) conditions.push({ partnerId: null, status: "READY_FOR_PICKUP" });
-    const jobs = await ServiceOrder.find({ $or: conditions }).sort({ createdAt: -1 }).limit(200).lean();
+    const assignedJobs = await ServiceOrder.find({ partnerId: partner._id }).sort({ createdAt: -1 }).limit(200).lean();
+    let availableJobs: any[] = [];
+    if (canReceiveOffers) {
+      const [workload, settings] = await Promise.all([getPartnerWorkload(partner._id), getAutomationSettings()]);
+      const offers = await ServiceOrder.find({ partnerId: null, status: "READY_FOR_PICKUP" }).sort({ createdAt: -1 }).limit(200).lean();
+      availableJobs = offers.filter((job: any) => {
+        const type = job.service === "Parcel" ? "PARCEL" : job.service === "Bike Taxi" ? "RIDE" : "FOOD";
+        return hasPartnerCapacity(workload, type, settings.dispatch.maxConcurrentFoodOrders);
+      });
+    }
+    const jobs = [...assignedJobs, ...availableJobs];
 
     const hasPartnerFix = isValidCoordinate(partner.currentLatitude, partner.currentLongitude);
     const withDistance = jobs.map((job: any) => {
@@ -273,30 +291,39 @@ partnerRouter.post("/service-jobs/:id/claim", async (req: AuthedRequest, res) =>
     if (partner.status !== "ACTIVE") return res.status(403).json(fail("PARTNER_INACTIVE", "Your partner account is not active. Contact Admin."));
     if (partner.partnerApprovalStatus !== "APPROVED") return res.status(403).json(fail("PARTNER_NOT_APPROVED", "Your account is waiting for Admin approval."));
     if (!partner.partnerOnline) return res.status(409).json(fail("PARTNER_OFFLINE", "Go online before accepting a job."));
-    if (partner.partnerBusy) return res.status(409).json(fail("PARTNER_BUSY", "Finish or release your current job before accepting another."));
     if (!isValidCoordinate(partner.currentLatitude, partner.currentLongitude) || !Number.isFinite(locationAge) || locationAge < -10_000 || locationAge > PARTNER_LOCATION_MAX_AGE_MS) {
       return res.status(409).json(fail("FRESH_LOCATION_REQUIRED", "Refresh your GPS location before accepting this job."));
     }
-    const jobDetailsForPayout: any = await ServiceOrder.findById(req.params.id, { service: 1, details: 1 }).lean();
-    const partnerPayoutPercent = Number(partner.deliveryPayoutPercent ?? 90);
-    const isStoreDelivery = ["Grocery", "Vegetables", "Mart", "Medicine", "Meat"].includes(String(jobDetailsForPayout?.service));
-    const job = await ServiceOrder.findOneAndUpdate(
-      { _id: req.params.id, partnerId: null, status: "READY_FOR_PICKUP" },
-      { $set: {
-        partnerId: partner._id,
-        partnerName: partner.name,
-        status: "PARTNER_ASSIGNED",
-        ...(isStoreDelivery ? {
-          "details.partnerPayoutPercent": partnerPayoutPercent,
-          "details.partnerPayout": Math.round(Number(jobDetailsForPayout?.details?.deliveryFee ?? 0) * partnerPayoutPercent / 100),
-          "details.platformNetRevenue": Number(jobDetailsForPayout?.details?.deliveryFee ?? 0) + Number(jobDetailsForPayout?.details?.platformFee ?? 0) + Number(jobDetailsForPayout?.details?.vendorCommission ?? 0) - Math.round(Number(jobDetailsForPayout?.details?.deliveryFee ?? 0) * partnerPayoutPercent / 100),
-        } : {}),
-      } },
-      { new: true },
-    );
-    if (!job) return res.status(409).json(fail("JOB_ALREADY_ASSIGNED", "This job was already accepted by another partner."));
-    await User.updateOne({ _id: partner._id }, { $set: { partnerBusy: true } });
-    res.json(ok({ job: serviceJobDTO(job.toObject()) }, "Job accepted"));
+    const settings = await getAutomationSettings();
+    const reservation = await withPartnerCapacityLock(partner._id, async (lockedPartner) => {
+      const jobDetailsForPayout: any = await ServiceOrder.findById(req.params.id, { service: 1, details: 1 }).lean();
+      if (!jobDetailsForPayout) return { kind: "missing" as const };
+      const workload = await getPartnerWorkload(partner._id);
+      const type = jobDetailsForPayout.service === "Parcel" ? "PARCEL" : jobDetailsForPayout.service === "Bike Taxi" ? "RIDE" : "FOOD";
+      if (!hasPartnerCapacity(workload, type, settings.dispatch.maxConcurrentFoodOrders)) return { kind: "capacity" as const };
+      const partnerPayoutPercent = Number(lockedPartner.deliveryPayoutPercent ?? 90);
+      const isStoreDelivery = ["Grocery", "Vegetables", "Mart", "Medicine", "Meat"].includes(String(jobDetailsForPayout.service));
+      const job = await ServiceOrder.findOneAndUpdate(
+        { _id: req.params.id, partnerId: null, status: "READY_FOR_PICKUP" },
+        { $set: {
+          partnerId: partner._id, partnerName: lockedPartner.name, status: "PARTNER_ASSIGNED",
+          ...(isStoreDelivery ? {
+            "details.partnerPayoutPercent": partnerPayoutPercent,
+            "details.partnerPayout": Math.round(Number(jobDetailsForPayout.details?.deliveryFee ?? 0) * partnerPayoutPercent / 100),
+            "details.platformNetRevenue": Number(jobDetailsForPayout.details?.deliveryFee ?? 0) + Number(jobDetailsForPayout.details?.platformFee ?? 0) + Number(jobDetailsForPayout.details?.vendorCommission ?? 0) - Math.round(Number(jobDetailsForPayout.details?.deliveryFee ?? 0) * partnerPayoutPercent / 100),
+          } : {}),
+        } },
+        { new: true },
+      );
+      if (!job) return { kind: "claimed" as const };
+      await User.updateOne({ _id: partner._id }, { $set: { partnerBusy: true, partnerLastAssignedAt: new Date() } });
+      return { kind: "accepted" as const, job };
+    });
+    if (!reservation.acquired) return res.status(409).json(fail("PARTNER_CAPACITY_BUSY", "Another assignment is being processed. Refresh and try again."));
+    if (reservation.value.kind === "capacity") return res.status(409).json(fail("PARTNER_CAPACITY_REACHED", "You already have an active job in this category."));
+    if (reservation.value.kind === "missing") return res.status(404).json(fail("JOB_NOT_FOUND", "This job is no longer available."));
+    if (reservation.value.kind === "claimed") return res.status(409).json(fail("JOB_ALREADY_ASSIGNED", "This job was already accepted by another partner."));
+    res.json(ok({ job: serviceJobDTO(reservation.value.job.toObject()) }, "Job accepted"));
   } catch (e) {
     res.status(500).json(fail("JOB_CLAIM_FAILED", e instanceof Error ? e.message : "Could not accept this job"));
   }
@@ -320,7 +347,7 @@ partnerRouter.post("/service-jobs/:id/status", async (req: AuthedRequest, res) =
     }
     job.status = to;
     await job.save();
-    if (["COMPLETED", "DELIVERED"].includes(to)) await User.updateOne({ _id: req.user!._id }, { $set: { partnerBusy: false } });
+    if (["COMPLETED", "DELIVERED"].includes(to)) await refreshPartnerBusy(req.user!._id);
     res.json(ok({ job: serviceJobDTO(job.toObject()) }, "Job updated"));
   } catch (e) {
     res.status(500).json(fail("JOB_UPDATE_FAILED", e instanceof Error ? e.message : "Could not update this job"));

@@ -8,6 +8,7 @@ import { getAutomationSettings, type AutomationSettings } from "./automationSett
 import { runWithTenantScope } from "./tenantContext.js";
 import { getCurrentBusinessConfig } from "./pricingSettings.js";
 import { getPartnerRatingSummaries } from "./ratings.js";
+import { getPartnerWorkload, hasPartnerCapacity, refreshPartnerBusy, withPartnerCapacityLock } from "./partnerCapacity.js";
 
 // Configurable via env so ops can tune without a redeploy of business logic.
 export const OFFER_TIMEOUT_SECONDS = Number(process.env.DELIVERY_OFFER_TIMEOUT_SECONDS) || 30;
@@ -78,7 +79,6 @@ async function eligiblePartnersNear(latitude: number, longitude: number, radiusK
         status: "ACTIVE",
         partnerApprovalStatus: "APPROVED",
         partnerOnline: true,
-        partnerBusy: false,
         location: { $exists: true, $ne: null },
         locationUpdatedAt: { $gte: new Date(Date.now() - PARTNER_LOCATION_MAX_AGE_MS) },
         ...(excludeIds.length > 0 ? { _id: { $nin: excludeIds.map((id) => new mongoose.Types.ObjectId(id)) } } : {}),
@@ -102,8 +102,12 @@ async function eligiblePartnersNear(latitude: number, longitude: number, radiusK
     },
   ]);
 
-  const ratingSummaries = await getPartnerRatingSummaries(raw.map((partner: any) => partner._id));
+  const [ratingSummaries, workloads] = await Promise.all([
+    getPartnerRatingSummaries(raw.map((partner: any) => partner._id)),
+    Promise.all(raw.map((partner: any) => getPartnerWorkload(partner._id))),
+  ]);
   return raw
+    .filter((_partner: any, index: number) => hasPartnerCapacity(workloads[index], "FOOD", automation.dispatch.maxConcurrentFoodOrders))
     .map((partner: any) => {
       const distanceKm = Math.round((partner.distanceMeters / 1000) * 100) / 100;
       const rating = ratingSummaries.get(String(partner._id))?.rating ?? 0;
@@ -360,7 +364,9 @@ export type ClaimResult =
   | { ok: false; code: "ORDER_NOT_READY" }
   | { ok: false; code: "PARTNER_NOT_ELIGIBLE" }
   | { ok: false; code: "PARTNER_LOCATION_STALE" }
-  | { ok: false; code: "PARTNER_HAS_ACTIVE_TASK" };
+  | { ok: false; code: "PARTNER_HAS_ACTIVE_TASK" }
+  | { ok: false; code: "PARTNER_CAPACITY_REACHED" }
+  | { ok: false; code: "PARTNER_CAPACITY_BUSY" };
 
 /**
  * The one function that decides who gets a delivery. Multiple partners can
@@ -369,18 +375,15 @@ export type ClaimResult =
  * the race; there is no read-then-write window for two partners to both
  * "win".
  */
-export async function claimDelivery(orderId: string, partner: { _id: unknown; name: string; status: string; partnerApprovalStatus?: string; partnerOnline?: boolean; partnerBusy?: boolean; currentLatitude?: number | null; currentLongitude?: number | null; locationUpdatedAt?: Date | string | null }): Promise<ClaimResult> {
+async function claimDeliveryForPartner(orderId: string, partner: { _id: unknown; name: string; status: string; partnerApprovalStatus?: string; partnerOnline?: boolean; partnerBusy?: boolean; currentLatitude?: number | null; currentLongitude?: number | null; locationUpdatedAt?: Date | string | null }): Promise<ClaimResult> {
   if (!isPartnerEligible(partner as any)) return { ok: false, code: "PARTNER_NOT_ELIGIBLE" };
   const locationAge = partner.locationUpdatedAt ? Date.now() - new Date(partner.locationUpdatedAt).getTime() : Infinity;
   if (!isValidCoordinate(partner.currentLatitude, partner.currentLongitude) || !Number.isFinite(locationAge) || locationAge < -10_000 || locationAge > PARTNER_LOCATION_MAX_AGE_MS) {
     return { ok: false, code: "PARTNER_LOCATION_STALE" };
   }
 
-  const activeTask = await Order.exists({
-    partnerId: partner._id,
-    status: { $nin: ["DELIVERED", "CANCELLED_BY_ADMIN", "CANCELLED_BY_CUSTOMER", "VENDOR_REJECTED", "AUTO_CANCELLED"] },
-  });
-  if (activeTask) return { ok: false, code: "PARTNER_HAS_ACTIVE_TASK" };
+  const [workload, automation] = await Promise.all([getPartnerWorkload(partner._id), getAutomationSettings()]);
+  if (!hasPartnerCapacity(workload, "FOOD", automation.dispatch.maxConcurrentFoodOrders)) return { ok: false, code: "PARTNER_CAPACITY_REACHED" };
 
   const now = new Date();
   const partnerFinance: any = await User.findById(partner._id, { deliveryPayoutPercent: 1 }).lean();
@@ -433,11 +436,20 @@ export async function claimDelivery(orderId: string, partner: { _id: unknown; na
   return { ok: false, code: "ORDER_ALREADY_ASSIGNED" };
 }
 
+export async function claimDelivery(orderId: string, partner: Parameters<typeof claimDeliveryForPartner>[1]): Promise<ClaimResult> {
+  const reservation = await withPartnerCapacityLock(partner._id, async (latestPartner) =>
+    claimDeliveryForPartner(orderId, { ...partner, name: latestPartner.name, status: latestPartner.status, partnerApprovalStatus: latestPartner.partnerApprovalStatus, partnerOnline: latestPartner.partnerOnline }),
+  );
+  if (!reservation.acquired) return { ok: false, code: "PARTNER_CAPACITY_BUSY" };
+  return reservation.value;
+}
+
 /**
  * Safely detaches a partner from an order that they can no longer complete
  * (cancelled, went offline, timed out) and restarts the search (spec 42).
  */
 export async function unassignPartner(orderId: unknown, reason: string): Promise<void> {
+  const previous: any = await Order.findById(orderId, { partnerId: 1 }).lean();
   const order: any = await Order.findOneAndUpdate(
     { _id: orderId, partnerId: { $ne: null }, status: { $nin: ["DELIVERED", "CANCELLED_BY_ADMIN", "CANCELLED_BY_CUSTOMER", "AUTO_CANCELLED"] } },
     {
@@ -447,6 +459,7 @@ export async function unassignPartner(orderId: unknown, reason: string): Promise
     { new: true },
   );
   if (!order) return;
+  if (previous?.partnerId) await refreshPartnerBusy(previous.partnerId);
 
   emitOrderUpdate(order, "order:update", { orderId: String(order._id), status: order.status, reason });
   void notifyUser(order.customerId, "Finding a new delivery partner", "Your previous delivery partner became unavailable — we're reassigning your order.", { type: "PARTNER_REASSIGNING", orderId: String(order._id) }, "ORDER");
@@ -458,18 +471,15 @@ export async function unassignPartner(orderId: unknown, reason: string): Promise
  * order without waiting for the broadcast race. Used when ops takes a phone
  * order and already knows which rider will deliver it.
  */
-export async function adminAssignPartner(
+async function adminAssignPartnerForPartner(
   orderId: string,
   partner: { _id: unknown; name: string; status: string; partnerApprovalStatus?: string; partnerOnline?: boolean; partnerBusy?: boolean },
   actorId: unknown,
 ): Promise<ClaimResult> {
   if (!isPartnerEligible(partner as any)) return { ok: false, code: "PARTNER_NOT_ELIGIBLE" };
 
-  const activeTask = await Order.exists({
-    partnerId: partner._id,
-    status: { $nin: ["DELIVERED", "CANCELLED_BY_ADMIN", "CANCELLED_BY_CUSTOMER", "VENDOR_REJECTED", "AUTO_CANCELLED"] },
-  });
-  if (activeTask) return { ok: false, code: "PARTNER_HAS_ACTIVE_TASK" };
+  const [workload, automation] = await Promise.all([getPartnerWorkload(partner._id), getAutomationSettings()]);
+  if (!hasPartnerCapacity(workload, "FOOD", automation.dispatch.maxConcurrentFoodOrders)) return { ok: false, code: "PARTNER_CAPACITY_REACHED" };
 
   const now = new Date();
   const partnerFinance: any = await User.findById(partner._id, { deliveryPayoutPercent: 1 }).lean();
@@ -533,6 +543,18 @@ export async function adminAssignPartner(
   void notifyUser(assigned.customerId, "Driver assigned", `${partner.name} will deliver your order.`, { type: "PARTNER_ASSIGNED", orderId: String(assigned._id) }, "ORDER");
   void notifyUser(partner._id, "New delivery assigned", `Admin assigned you order ${assigned.orderNumber}.`, { type: "ADMIN_ASSIGNED", orderId: String(assigned._id) }, "DELIVERY");
   return { ok: true, order: assigned };
+}
+
+export async function adminAssignPartner(
+  orderId: string,
+  partner: { _id: unknown; name: string; status: string; partnerApprovalStatus?: string; partnerOnline?: boolean; partnerBusy?: boolean },
+  actorId: unknown,
+): Promise<ClaimResult> {
+  const reservation = await withPartnerCapacityLock(partner._id, async (latestPartner) =>
+    adminAssignPartnerForPartner(orderId, { ...partner, name: latestPartner.name, status: latestPartner.status, partnerApprovalStatus: latestPartner.partnerApprovalStatus, partnerOnline: latestPartner.partnerOnline }, actorId),
+  );
+  if (!reservation.acquired) return { ok: false, code: "PARTNER_CAPACITY_BUSY" };
+  return reservation.value;
 }
 
 export async function restaurantEligiblePartnersCount(restaurantId: unknown): Promise<number> {

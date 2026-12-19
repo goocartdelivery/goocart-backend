@@ -857,6 +857,8 @@ const userSchema = new Schema(
     partnerOnline: { type: Boolean, default: false },
     // A partner with an active delivery cannot be offered another one.
     partnerBusy: { type: Boolean, default: false },
+    partnerCapacityLockToken: { type: String, default: undefined },
+    partnerCapacityLockUntil: { type: Date, default: null },
     partnerAcceptanceRate: { type: Number, default: 1 },
     partnerRecentRejectionRate: { type: Number, default: 0 },
     partnerRating: { type: Number, default: 0 },

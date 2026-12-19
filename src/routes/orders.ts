@@ -547,6 +547,8 @@ ordersRouter.post("/:id/transition", requireAuth, async (req: AuthedRequest, res
           PARTNER_NOT_ELIGIBLE: [409, "Go online before accepting a delivery."],
           PARTNER_LOCATION_STALE: [409, "Refresh your GPS location before accepting a delivery."],
           PARTNER_HAS_ACTIVE_TASK: [409, "Complete your current task before accepting another."],
+          PARTNER_CAPACITY_REACHED: [409, "You have reached your active food order limit."],
+          PARTNER_CAPACITY_BUSY: [409, "Another assignment is being processed. Refresh and try again."],
         };
         const [status, message] = messages[result.code] ?? [500, "Could not accept this delivery."];
         return res.status(status).json(fail(result.code, message));

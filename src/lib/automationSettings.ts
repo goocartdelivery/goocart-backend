@@ -17,6 +17,7 @@ export type AutomationSettings = {
     maxRadiusKm: number;
     radiusStepKm: number;
     maxOfferAttempts: number;
+    maxConcurrentFoodOrders: number;
     averageCitySpeedKmph: number;
     targetArrivalBufferMinutes: number;
     weights: DispatchWeights;
@@ -52,6 +53,7 @@ export const DEFAULT_AUTOMATION_SETTINGS: AutomationSettings = {
     maxRadiusKm: Number(process.env.DELIVERY_MAX_RADIUS_KM) || 12,
     radiusStepKm: Number(process.env.DELIVERY_RADIUS_STEP_KM) || 3,
     maxOfferAttempts: Number(process.env.DELIVERY_MAX_OFFER_ATTEMPTS) || 3,
+    maxConcurrentFoodOrders: Number(process.env.PARTNER_MAX_CONCURRENT_FOOD_ORDERS) || 3,
     averageCitySpeedKmph: Number(process.env.DISPATCH_AVERAGE_CITY_SPEED_KMPH) || 22,
     targetArrivalBufferMinutes: Number(process.env.DISPATCH_TARGET_ARRIVAL_BUFFER_MINUTES) || 3,
     weights: {
@@ -105,6 +107,7 @@ function normalizeSettings(raw: Partial<AutomationSettings>): AutomationSettings
       maxRadiusKm: bounded(dispatch.maxRadiusKm, base.dispatch.maxRadiusKm, 1, 100),
       radiusStepKm: bounded(dispatch.radiusStepKm, base.dispatch.radiusStepKm, 1, 25),
       maxOfferAttempts: bounded(dispatch.maxOfferAttempts, base.dispatch.maxOfferAttempts, 1, 20),
+      maxConcurrentFoodOrders: bounded(dispatch.maxConcurrentFoodOrders, base.dispatch.maxConcurrentFoodOrders, 1, 20),
       averageCitySpeedKmph: bounded(dispatch.averageCitySpeedKmph, base.dispatch.averageCitySpeedKmph, 5, 80),
       targetArrivalBufferMinutes: bounded(dispatch.targetArrivalBufferMinutes, base.dispatch.targetArrivalBufferMinutes, 0, 15),
       weights: {
