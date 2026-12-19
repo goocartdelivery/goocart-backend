@@ -1394,6 +1394,26 @@ const notificationSchema = new Schema(
 );
 notificationSchema.index({ userId: 1, createdAt: -1 });
 
+const pushCampaignSchema = new Schema({
+  title: { type: String, required: true, trim: true, maxlength: 100 },
+  body: { type: String, required: true, trim: true, maxlength: 300 },
+  imageUrl: { type: String, default: null },
+  offerTitle: { type: String, default: "", maxlength: 100 },
+  offerDescription: { type: String, default: "", maxlength: 300 },
+  offerCode: { type: String, default: "", maxlength: 40 },
+  deepLink: { type: String, default: "", maxlength: 300 },
+  audience: { type: String, enum: ["ALL", "NEW_30_DAYS", "WITH_ORDERS", "NO_ORDERS"], default: "ALL" },
+  scheduledAt: { type: Date, default: null },
+  status: { type: String, enum: ["DRAFT", "SCHEDULED", "SENDING", "SENT", "PAUSED", "FAILED"], default: "DRAFT", index: true },
+  targetUsers: { type: Number, default: 0 },
+  acceptedByExpo: { type: Number, default: 0 },
+  failed: { type: Number, default: 0 },
+  sentAt: { type: Date, default: null },
+  lastError: { type: String, default: null },
+  createdBy: { type: Schema.Types.ObjectId, ref: "User", required: true },
+}, opts);
+pushCampaignSchema.index({ status: 1, scheduledAt: 1 });
+
 // --- Multi-service commerce (vendor/admin portal) --------------------------
 // Distinct from the food catalog above: these back the Grocery, Vegetables,
 // Mart, Bike Taxi and Parcel services the web portal manages, which use a
@@ -1971,6 +1991,7 @@ export const AuditLog = model("AuditLog", auditLogSchema);
 export const Counter = model("Counter", counterSchema);
 export const DeviceToken = model("DeviceToken", deviceTokenSchema);
 export const Notification = model("Notification", notificationSchema);
+export const PushCampaign = model("PushCampaign", pushCampaignSchema);
 export const OrderRating = model("OrderRating", orderRatingSchema);
 export const SupportTicket = model("SupportTicket", supportTicketSchema);
 export const UserSearchHistory = model("UserSearchHistory", userSearchHistorySchema);

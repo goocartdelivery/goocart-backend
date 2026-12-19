@@ -24,6 +24,7 @@ import { initRealtime } from "./lib/realtime.js";
 import { startAcceptanceWatchdog } from "./lib/acceptanceWatchdog.js";
 import { startDeliveryAutoCancel } from "./lib/deliveryAutoCancel.js";
 import { startReservationWatchdog } from "./lib/inventory.js";
+import { startPushCampaignWorker } from "./lib/pushCampaigns.js";
 import { corsOrigin } from "./lib/cors.js";
 import { requestLog } from "./lib/requestLog.js";
 import { getLegacyCommerceAsset } from "./lib/s3.js";
@@ -222,6 +223,7 @@ if (!isServerless) {
       startAcceptanceWatchdog();
       startReservationWatchdog();
       startDeliveryAutoCancel();
+      startPushCampaignWorker();
     })
     .catch((e) => {
       // Log loudly but keep serving: watchdogs / requests will retry connectDb().
@@ -232,6 +234,7 @@ if (!isServerless) {
       startAcceptanceWatchdog();
       startReservationWatchdog();
       startDeliveryAutoCancel();
+      startPushCampaignWorker();
     });
 
   // No host argument => Node binds the default dual-stack address (:: on

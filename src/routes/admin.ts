@@ -1,7 +1,7 @@
 import { Router } from "express";
 import multer from "multer";
 import crypto from "node:crypto";
-import { AuditLog, Banner, Branch, CatalogCategory, CatalogServiceCategory, ComboOffer, Coupon, FoodItem, Order, PartnerSettlement, PricingRule, Product, Restaurant, ServiceOrder, Session, Setting, SubscriptionPlan, SupportTicket, Tenant, User, VendorSettlement, nextSequence } from "../models.js";
+import { AuditLog, Banner, Branch, CatalogCategory, CatalogServiceCategory, ComboOffer, Coupon, DeviceToken, FoodItem, Order, PartnerSettlement, PricingRule, Product, PushCampaign, Restaurant, ServiceOrder, Session, Setting, SubscriptionPlan, SupportTicket, Tenant, User, VendorSettlement, nextSequence } from "../models.js";
 import { canAdmin, canTelecaller, hashPassword, revokeAllSessions, type AuthedRequest } from "../lib/auth.js";
 import { ok, fail } from "../lib/http.js";
 import { isBannerService, uploadBannerImage, uploadCatalogImage } from "../lib/s3.js";
@@ -34,6 +34,7 @@ import { sendWelcomeEmail } from "../lib/email.js";
 import { writeAuditLog } from "../lib/audit.js";
 import { getPartnerWorkload, hasPartnerCapacity, refreshPartnerBusy, withPartnerCapacityLock } from "../lib/partnerCapacity.js";
 import { financialsForVendorOrders, orderDeliveredAt, settlementPeriod, type SettlementFrequency } from "../lib/vendorSettlement.js";
+import { sendPushCampaign } from "../lib/pushCampaigns.js";
 
 export const adminRouter = Router();
 
@@ -2446,6 +2447,100 @@ function validateCouponTypeForService(type: string, service: CouponService) {
     throw new Error("FREE_DELIVERY is not valid for rides.");
   }
 }
+
+const PUSH_CAMPAIGN_AUDIENCES = ["ALL", "NEW_30_DAYS", "WITH_ORDERS", "NO_ORDERS"] as const;
+
+adminRouter.get("/campaigns", async (_req, res) => {
+  try {
+    const campaigns = await PushCampaign.find().sort({ createdAt: -1 }).limit(200).lean();
+    res.json(ok({ campaigns: campaigns.map((c: any) => ({ ...c, id: String(c._id) })) }));
+  } catch (e) { res.status(500).json(fail("CAMPAIGNS_UNAVAILABLE", e instanceof Error ? e.message : "Could not load campaigns")); }
+});
+
+adminRouter.get("/campaigns/audience-counts", async (_req, res) => {
+  try {
+    const customerFilter = { role: "CUSTOMER", status: { $ne: "SUSPENDED" } };
+    const withOrders = await Order.distinct("customerId", { status: { $nin: ["CANCELLED_BY_ADMIN", "CANCELLED_BY_CUSTOMER", "VENDOR_REJECTED", "AUTO_CANCELLED"] } });
+    const [all, recent, ordered, notOrdered] = await Promise.all([
+      User.countDocuments(customerFilter),
+      User.countDocuments({ ...customerFilter, createdAt: { $gte: new Date(Date.now() - 30 * 86400000) } }),
+      User.countDocuments({ ...customerFilter, _id: { $in: withOrders } }),
+      User.countDocuments({ ...customerFilter, _id: { $nin: withOrders } }),
+    ]);
+    const customerIds = await User.distinct("_id", customerFilter);
+    const registeredDevices = await DeviceToken.countDocuments({ userId: { $in: customerIds }, appType: "customer", active: { $ne: false } });
+    res.json(ok({ audiences: { ALL: all, NEW_30_DAYS: recent, WITH_ORDERS: ordered, NO_ORDERS: notOrdered }, registeredDevices }));
+  } catch (e) { res.status(500).json(fail("CAMPAIGN_AUDIENCES_UNAVAILABLE", e instanceof Error ? e.message : "Could not load audience counts")); }
+});
+
+adminRouter.post("/campaigns", async (req: AuthedRequest, res) => {
+  try {
+    const body = req.body ?? {};
+    const title = String(body.title ?? "").trim();
+    const message = String(body.body ?? "").trim();
+    const audience = String(body.audience ?? "ALL");
+    if (title.length < 2 || title.length > 100 || !message || message.length > 300) return res.status(400).json(fail("INVALID_CAMPAIGN", "Enter a title (2–100 characters) and message (up to 300 characters)."));
+    if (!PUSH_CAMPAIGN_AUDIENCES.includes(audience as any)) return res.status(400).json(fail("INVALID_AUDIENCE", "Choose a supported customer audience."));
+    const scheduledAt = body.scheduledAt ? new Date(String(body.scheduledAt)) : null;
+    if (scheduledAt && (Number.isNaN(scheduledAt.getTime()) || scheduledAt.getTime() <= Date.now())) return res.status(400).json(fail("INVALID_SCHEDULE", "Scheduled time must be in the future."));
+    if (body.sendNow && scheduledAt) return res.status(400).json(fail("INVALID_SEND_TIME", "Choose send now or schedule for later, not both."));
+    const campaign: any = await PushCampaign.create({
+      title, body: message, audience, imageUrl: String(body.imageUrl ?? "").trim() || null,
+      offerTitle: String(body.offerTitle ?? "").trim(), offerDescription: String(body.offerDescription ?? "").trim(),
+      offerCode: String(body.offerCode ?? "").trim(), deepLink: String(body.deepLink ?? "").trim(),
+      scheduledAt, status: scheduledAt ? "SCHEDULED" : "DRAFT", createdBy: req.user!._id,
+    });
+    await audit(req, "campaign.create", "push_campaign", String(campaign._id), null, { title, audience, scheduledAt });
+    if (body.sendNow) {
+      const claimed = await PushCampaign.findOneAndUpdate({ _id: campaign._id, status: "DRAFT" }, { $set: { status: "SENDING" } }, { new: true });
+      if (claimed) void sendPushCampaign(campaign._id, true);
+    }
+    const fresh = await PushCampaign.findById(campaign._id).lean();
+    res.status(201).json(ok({ campaign: fresh ? { ...fresh, id: String((fresh as any)._id) } : null }, body.sendNow ? "Campaign created and sending" : scheduledAt ? "Campaign scheduled" : "Campaign saved as draft"));
+  } catch (e) { res.status(500).json(fail("CAMPAIGN_CREATE_FAILED", e instanceof Error ? e.message : "Could not create campaign")); }
+});
+
+adminRouter.patch("/campaigns/:id", async (req: AuthedRequest, res) => {
+  try {
+    const prior: any = await PushCampaign.findById(req.params.id).lean();
+    if (!prior) return res.status(404).json(fail("CAMPAIGN_NOT_FOUND", "Campaign not found."));
+    if (!["DRAFT", "SCHEDULED", "PAUSED"].includes(prior.status)) return res.status(409).json(fail("CAMPAIGN_LOCKED", "A campaign that is sending or has completed cannot be edited."));
+    const body = req.body ?? {};
+    const scheduledAt = body.scheduledAt ? new Date(String(body.scheduledAt)) : null;
+    if (scheduledAt && (Number.isNaN(scheduledAt.getTime()) || scheduledAt.getTime() <= Date.now())) return res.status(400).json(fail("INVALID_SCHEDULE", "Scheduled time must be in the future."));
+    const set: Record<string, unknown> = {};
+    for (const key of ["title", "body", "imageUrl", "offerTitle", "offerDescription", "offerCode", "deepLink"]) if (body[key] !== undefined) set[key] = body[key];
+    if (body.audience !== undefined) {
+      if (!PUSH_CAMPAIGN_AUDIENCES.includes(String(body.audience) as any)) return res.status(400).json(fail("INVALID_AUDIENCE", "Choose a supported customer audience."));
+      set.audience = body.audience;
+    }
+    set.scheduledAt = scheduledAt;
+    set.status = scheduledAt ? "SCHEDULED" : "DRAFT";
+    const campaign: any = await PushCampaign.findOneAndUpdate({ _id: req.params.id, status: prior.status }, { $set: set }, { new: true }).lean();
+    if (!campaign) return res.status(409).json(fail("CAMPAIGN_CHANGED", "Campaign changed while saving; refresh and try again."));
+    await audit(req, "campaign.update", "push_campaign", req.params.id, prior, campaign);
+    res.json(ok({ campaign: { ...campaign, id: String(campaign._id) } }, "Campaign updated"));
+  } catch (e) { res.status(500).json(fail("CAMPAIGN_UPDATE_FAILED", e instanceof Error ? e.message : "Could not update campaign")); }
+});
+
+adminRouter.post("/campaigns/:id/send", async (req: AuthedRequest, res) => {
+  try {
+    const campaign: any = await PushCampaign.findOneAndUpdate({ _id: req.params.id, status: { $in: ["DRAFT", "SCHEDULED", "PAUSED", "FAILED"] } }, { $set: { status: "SENDING", lastError: null, scheduledAt: null } }, { new: true }).lean();
+    if (!campaign) return res.status(409).json(fail("CAMPAIGN_NOT_SENDABLE", "Campaign is missing, already sending, or has already been sent."));
+    await audit(req, "campaign.send", "push_campaign", req.params.id, { status: campaign.status }, { status: "SENDING" });
+    void sendPushCampaign(campaign._id, true);
+    res.json(ok({ campaign: { ...campaign, id: String(campaign._id), status: "SENDING" } }, "Campaign send started"));
+  } catch (e) { res.status(500).json(fail("CAMPAIGN_SEND_FAILED", e instanceof Error ? e.message : "Could not start campaign")); }
+});
+
+adminRouter.post("/campaigns/:id/pause", async (req: AuthedRequest, res) => {
+  try {
+    const campaign: any = await PushCampaign.findOneAndUpdate({ _id: req.params.id, status: "SCHEDULED" }, { $set: { status: "PAUSED" } }, { new: true }).lean();
+    if (!campaign) return res.status(409).json(fail("CAMPAIGN_NOT_PAUSABLE", "Only scheduled campaigns can be paused."));
+    await audit(req, "campaign.pause", "push_campaign", req.params.id, { status: "SCHEDULED" }, { status: "PAUSED" });
+    res.json(ok({ campaign: { ...campaign, id: String(campaign._id) } }, "Campaign paused"));
+  } catch (e) { res.status(500).json(fail("CAMPAIGN_PAUSE_FAILED", e instanceof Error ? e.message : "Could not pause campaign")); }
+});
 
 adminRouter.get("/coupons", async (_req, res) => {
   try {
