@@ -814,6 +814,8 @@ const userSchema = new Schema(
     branchId: { type: Schema.Types.ObjectId, ref: "Branch", default: null, index: true },
     cityId: { type: Schema.Types.ObjectId, ref: "City", default: null, index: true },
     assignedBranchIds: { type: [Schema.Types.ObjectId], default: [] },
+    operationsRole: { type: String, default: null },
+    promotionsEnabled: {type:Boolean,default:true},
     // Set true when admin creates/resets a telecaller (or other staff) with a
     // temporary password — the portal blocks work until they pick a new one.
     mustChangePassword: { type: Boolean, default: false },
@@ -977,7 +979,7 @@ const otpSchema = new Schema(
 otpSchema.index({ expiresAt: 1 }, { expireAfterSeconds: 0 });
 
 const roleSchema = new Schema(
-  { _id: { type: String }, label: String, description: String, permissions: [String] },
+  { _id: { type: String }, tenantId: String, active: Boolean, label: String, description: String, permissions: [String] },
   { versionKey: false },
 );
 
@@ -1128,6 +1130,7 @@ couponSchema.index({ service: 1, active: 1 });
 
 const orderItemSchema = new Schema(
   {
+    campaignId: { type: Schema.Types.ObjectId, ref: "Banner" },
     // Generic promotional gift rows have no matching catalog item.
     foodItemId: { type: Schema.Types.ObjectId, ref: "FoodItem", default: null },
     name: String,
@@ -1395,6 +1398,9 @@ const notificationSchema = new Schema(
 notificationSchema.index({ userId: 1, createdAt: -1 });
 
 const pushCampaignSchema = new Schema({
+  tenantId:String,branchId:Schema.Types.ObjectId,
+  appType:{type:String,enum:["customer","partner","vendor"],default:"customer"},
+  cooldownHours:{type:Number,min:0,max:8760,default:0},
   title: { type: String, required: true, trim: true, maxlength: 100 },
   body: { type: String, required: true, trim: true, maxlength: 300 },
   imageUrl: { type: String, default: null },
@@ -1421,6 +1427,8 @@ pushCampaignSchema.index({ status: 1, scheduledAt: 1 });
 
 const productSchema = new Schema(
   {
+    listingState: {type:String,enum:["PENDING","APPROVED","REJECTED","HIDDEN"]}, startsAt:Date, endsAt:Date,
+    sku: String, barcode: String, brand: String, lowStock: { type: Number, min: 0 },
     tenantId: { type: String, default: null, index: true },
     branchId: { type: Schema.Types.ObjectId, ref: "Branch", default: null, index: true },
     service: { type: String, required: true, index: true },
@@ -1451,6 +1459,7 @@ const productSchema = new Schema(
   opts,
 );
 productSchema.index({ service: 1, category: 1 });
+productSchema.index({tenantId:1,branchId:1,vendorId:1,sku:1},{unique:true,partialFilterExpression:{sku:{$type:"string"}}});
 
 // Admin-managed product subcategories, including empty shelves and artwork.
 const catalogCategorySchema = new Schema({
@@ -1485,7 +1494,8 @@ const foodGiftItemSchema = new Schema({
 }, { _id: false });
 const foodGiftTierSchema = new Schema({
   minimumOrder: { type: Number, required: true, min: 1 },
-  bottleSizeMl: { type: Number, required: true, enum: [250, 500, 1000] },
+  bottleSizeMl: { type: Number, required: true, min: 1 },
+  quantity: { type: Number, default: 1, min: 1, max: 100 },
   // Generic drink gifts apply at restaurant level; the restaurant supplies
   // the drink and does not need a separate FoodItem in its customer menu.
   gifts: { type: [foodGiftItemSchema], default: [] },
@@ -1605,6 +1615,7 @@ serviceOrderSchema.index(
 );
 
 const paymentIntentSchema = new Schema({
+  tenantId: {type:String,default:null}, branchId: {type:Schema.Types.ObjectId,default:null}, capturedAt: Date,
   customerId: { type: Schema.Types.ObjectId, ref: "User", required: true, index: true },
   scope: { type: String, enum: ["FOOD", "SERVICE"], required: true },
   idempotencyKey: { type: String, required: true },
@@ -1615,15 +1626,17 @@ const paymentIntentSchema = new Schema({
   razorpayPaymentId: { type: String, default: null },
   reservationIds: { type: [{ type: Schema.Types.ObjectId, ref: "Reservation" }], default: [] },
   refundId: { type: String, default: null },
-  status: { type: String, enum: ["CREATING", "PENDING", "VERIFIED", "COMPLETED", "REFUNDED", "FAILED"], required: true, default: "CREATING", index: true },
+  status: { type: String, enum: ["CREATING", "PENDING", "VERIFIED", "COMPLETED", "REFUND_PENDING", "REFUND_REVIEW", "REFUNDED", "FAILED"], required: true, default: "CREATING", index: true },
   expiresAt: { type: Date, required: true, index: true },
-  cleanupAt: { type: Date, required: true },
+  cleanupAt: { type: Date, default: null },
   verifiedAt: { type: Date, default: null },
   resourceType: { type: String, enum: ["Order", "ServiceOrder", null], default: null },
   resourceId: { type: Schema.Types.ObjectId, default: null },
 }, opts);
 paymentIntentSchema.index({ customerId: 1, scope: 1, idempotencyKey: 1 }, { unique: true });
 paymentIntentSchema.index({ cleanupAt: 1 }, { expireAfterSeconds: 0 });
+paymentIntentSchema.index({razorpayOrderId:1});
+paymentIntentSchema.index({razorpayPaymentId:1});
 
 const vendorOfferSchema = new Schema(
   {
@@ -1811,6 +1824,7 @@ const recSettingsSchema = new Schema(
 // Tenant hierarchy is introduced additively. Existing platform records keep
 // tenantId=null and continue to use the legacy API until explicitly migrated.
 const tenantSchema = new Schema({
+  managedOnboarding: { type: Boolean, default: false },
   tenantId: { type: String, required: true, unique: true, lowercase: true, trim: true, match: /^[a-z0-9][a-z0-9-]{1,48}[a-z0-9]$/ },
   name: { type: String, required: true, trim: true, maxlength: 120 },
   status: { type: String, enum: ["PENDING", "ACTIVE", "SUSPENDED", "INACTIVE", "ARCHIVED"], default: "PENDING", index: true },
@@ -1819,6 +1833,8 @@ const tenantSchema = new Schema({
   subscriptionStatus: { type: String, enum: ["TRIAL", "ACTIVE", "PAST_DUE", "SUSPENDED", "CANCELLED"], default: "TRIAL" },
   subscriptionStartsAt: { type: Date, default: null },
   subscriptionEndsAt: { type: Date, default: null },
+  subscriptionGraceEndsAt: {type:Date,default:null},
+  subscriptionHistory:[{previous:String,status:String,reason:String,actor:Schema.Types.ObjectId,at:Date}],
   services: { type: [String], default: ["FOOD"] },
   location: { city: { type: String, default: "" }, state: { type: String, default: "" }, country: { type: String, default: "India" }, timezone: { type: String, default: "Asia/Kolkata" } },
   config: { type: Schema.Types.Mixed, default: {} },
@@ -1829,6 +1845,8 @@ const tenantSchema = new Schema({
 tenantSchema.index({ status: 1, createdAt: -1 });
 
 const branchSchema = new Schema({
+  homepageRevision: { type: Number, default: 0 },
+  schedule: Schema.Types.Mixed,
   tenantId: { type: String, required: true, index: true },
   cityId: { type: Schema.Types.ObjectId, ref: "City", default: null, index: true },
   name: { type: String, required: true, trim: true, maxlength: 120 },
@@ -1877,6 +1895,13 @@ const subscriptionPlanSchema = new Schema({
 // ownership checks; this query guard additionally scopes every query/aggregate
 // against tenant-owned collections when the authenticated request has a tenant.
 // It intentionally leaves the singleton platform settings collections alone.
+export function publishedProduct(now=new Date()) {
+  return {$and:[
+    {listingState:{$in:[null,"APPROVED"]}},
+    {$or:[{startsAt:null},{startsAt:{$lte:now}}]},
+    {$or:[{endsAt:null},{endsAt:{$gt:now}}]}
+  ]};
+}
 function installTenantQueryGuard(schema: mongoose.Schema) {
   schema.pre(/^(find|count|distinct|update|delete|replace)/, function (this: any, next) {
     const scope = currentTenantScope();
@@ -1896,6 +1921,8 @@ function installTenantQueryGuard(schema: mongoose.Schema) {
     const inheritable = [couponSchema, productSchema, catalogCategorySchema, catalogServiceCategorySchema, bannerSchema, comboOfferSchema, pricingRuleSchema, vendorOfferSchema].includes(schema as any);
     const branchScoped = Boolean(schema.path("branchId") && (scope.role === "BRANCH_ADMIN" || scope.branchIds.length));
     const predicates: Record<string, unknown>[] = [];
+    if (schema===productSchema && ["CUSTOMER","PUBLIC"].includes(scope.role) &&
+        (readOnlyOperation || this.getUpdate()?.$inc?.stock<0)) predicates.push(publishedProduct());
     if (scope.legacyOnly) {
       predicates.push({ tenantId: null });
       if (branchScoped) predicates.push({ branchId: null });
@@ -1943,6 +1970,7 @@ function installTenantQueryGuard(schema: mongoose.Schema) {
         : { tenantId: inheritable ? { $in: [scope.tenantId, null] } : scope.tenantId, ...(branchScoped ? { branchId: { $in: scope.branchIds } } : {}) } };
     const geoNearIndex = pipeline.findIndex((stage: Record<string, unknown>) => "$geoNear" in stage);
     pipeline.splice(geoNearIndex === 0 ? 1 : 0, 0, match);
+    if(schema===productSchema && ["CUSTOMER","PUBLIC"].includes(scope.role))pipeline.splice(geoNearIndex===0?2:1,0,{$match:publishedProduct()});
     next();
   });
   schema.pre("save", function (this: any, next) {

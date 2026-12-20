@@ -11,7 +11,7 @@ export const tenantsRouter = Router();
 const SUPER_ADMIN = "SUPER_ADMIN";
 const FRANCHISE_ROLES = ["FRANCHISE_ADMIN", "BRANCH_ADMIN"];
 const statuses = ["PENDING", "ACTIVE", "SUSPENDED", "INACTIVE", "ARCHIVED"];
-const services = ["GROCERY", "VEGETABLES", "MART", "FOOD", "BIKE_TAXI", "PARCEL"];
+const services = ["GROCERY", "VEGETABLES", "MART", "FOOD", "BIKE_TAXI", "PARCEL", "MEAT", "MEDICINE"];
 type Config = Record<string, unknown>;
 
 function actor(req: AuthedRequest): UserDoc { return req.user!; }
@@ -277,7 +277,8 @@ tenantsRouter.patch("/:tenantId", async (req: AuthedRequest, res) => {
     const finalServices = (patch.services ?? before.services) as string[];
     if (activePlan && finalServices.some((service) => !activePlan.services.includes(service))) return res.status(400).json(fail("PLAN_SERVICE_LIMIT", "The subscription plan does not include every enabled service."));
     if (req.body?.location && isPlainObject(req.body.location)) patch.location = { ...before.location, ...req.body.location };
-    const updated = await Tenant.findOneAndUpdate({ tenantId }, { $set: patch }, { new: true, runValidators: true }).lean();
+    const updated = await Tenant.findOneAndUpdate({ tenantId, ...(patch.status ? { managedOnboarding: { $ne: true } } : {}) }, { $set: patch }, { new: true, runValidators: true }).lean();
+    if (!updated) return res.status(409).json(fail("APPLICATION_REQUIRED","Use the application review for this franchise."));
     await writeAuditLog({ actor: user, action: "tenant.update", entityType: "tenant", entityId: tenantId, before, after: updated, requestId: req.header("x-request-id") });
     emitTenantUpdate(tenantId, "tenant:updated", { tenantId, status: updated?.status });
     res.json(ok({ tenant: updated }, "Franchise updated"));

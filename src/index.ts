@@ -1,3 +1,4 @@
+import { termExpired } from "./lib/subscription.js";
 import dotenv from "dotenv";
 import http from "node:http";
 import express from "express";
@@ -28,12 +29,24 @@ import { startPushCampaignWorker } from "./lib/pushCampaigns.js";
 import { corsOrigin } from "./lib/cors.js";
 import { requestId, requestLog } from "./lib/requestLog.js";
 import { getLegacyCommerceAsset } from "./lib/s3.js";
+import { operations } from "./lib/operations.js";
+import "./routes/stock.js";
+import "./routes/catalogImport.js";
+import "./routes/statements.js";
+import { reconcileAccounts } from "./routes/financeOperations.js";
+import { expireCredits } from "./routes/credits.js";
+import { razorpayWebhook, reconcilePayments } from "./routes/gateway.js";
+import { homepage } from "./routes/homepage.js";
+import { reconcileRewards } from "./lib/rewardPool.js";
+import { processTerms } from "./routes/franchise.js";
 import { serviceabilityRouter } from "./routes/serviceability.js";
 
 dotenv.config();
 // Local secrets can be split from the Atlas connection file. Both files are
 // ignored by Git; production continues to use host-managed environment vars.
-dotenv.config({ path: ".env.email", override: true });
+// The disposable local QA stack deliberately supplies provider credentials as
+// empty values. Do not let a developer's ignored email file override them.
+if (process.env.GOOCART_QA !== "1") dotenv.config({ path: ".env.email", override: true });
 
 const app = express();
 const PORT = Number(process.env.PORT) || 3001;
@@ -60,6 +73,8 @@ app.use(requestId);
 // Access log: METHOD /path → status (duration). Socket.IO polls are skipped.
 app.use(requestLog);
 // Parse after request IDs/logging so malformed payloads remain traceable.
+const gatewayPath="/api/v1/payments/razorpay/webhook";
+app.post(gatewayPath,express.raw({type:"application/json",limit:"256kb",inflate:false}));
 app.use(express.json({ limit: "6mb" }));
 
 // Liveness is process-only and must remain available if MongoDB is down.
@@ -80,6 +95,7 @@ app.use(async (_req, res, next) => {
   }
 });
 
+app.post(gatewayPath,razorpayWebhook);
 app.use(attachUser);
 // Tenant context is derived only from the authenticated account. The models
 // use this context to add tenant predicates to reads, writes and aggregations.
@@ -95,7 +111,7 @@ app.use(async (req: any, res, next) => {
       const tenant: any = await Tenant.findOne({ tenantId: user.tenantId }).lean();
       if (!tenant) return res.status(403).json(fail("TENANT_INVALID", "This account is not assigned to a valid franchise."));
       const tenantAppRole = ["VENDOR_OWNER", "VENDOR_MANAGER", "VENDOR_STAFF", "DELIVERY_PARTNER"].includes(user.role);
-      if (tenantAppRole && (tenant.status !== "ACTIVE" || !["ACTIVE", "TRIAL"].includes(tenant.subscriptionStatus ?? "TRIAL") || (tenant.subscriptionEndsAt && tenant.subscriptionEndsAt <= new Date()))) {
+      if (tenantAppRole && (tenant.status !== "ACTIVE" || !["ACTIVE", "TRIAL"].includes(tenant.subscriptionStatus ?? "TRIAL") || termExpired(tenant))) {
         return res.status(403).json(fail("TENANT_INACTIVE", "This franchise is not currently active."));
       }
       if (tenantAppRole && tenant.planId) {
@@ -133,7 +149,7 @@ app.use(async (req: any, res, next) => {
       const branch: any = await Branch.findById(requestedBranch).lean();
       const tenant: any = branch ? await Tenant.findOne({ tenantId: branch.tenantId }).lean() : null;
       const plan: any = tenant?.planId ? await SubscriptionPlan.findById(tenant.planId, { active: 1, services: 1 }).lean() : null;
-      if (!branch || branch.status !== "ACTIVE" || tenant?.status !== "ACTIVE" || (tenant.subscriptionStatus && !["ACTIVE", "TRIAL"].includes(tenant.subscriptionStatus)) || (tenant.subscriptionEndsAt && tenant.subscriptionEndsAt <= new Date()) || (tenant.planId && !plan?.active)) return res.status(404).json(fail("BRANCH_UNAVAILABLE", "The selected branch is unavailable."));
+      if (!branch || branch.status !== "ACTIVE" || tenant?.status !== "ACTIVE" || (tenant.subscriptionStatus && !["ACTIVE", "TRIAL"].includes(tenant.subscriptionStatus)) || termExpired(tenant) || (tenant.planId && !plan?.active)) return res.status(404).json(fail("BRANCH_UNAVAILABLE", "The selected branch is unavailable."));
       return runWithTenantScope({ tenantId: branch.tenantId, role: user?.role ?? "PUBLIC", branchIds: [String(branch._id)], ...(user ? { userId: String(user._id) } : {}) }, next);
     } catch {
       return res.status(400).json(fail("INVALID_BRANCH", "The selected branch is invalid."));
@@ -200,6 +216,8 @@ app.use("/api/v1/customer", customerRouter);
 // context serves both the store/food APIs and the recommendation engine.
 app.use("/api/v1/customer", recommendationsRouter);
 app.use("/api/v1/notifications", notificationsRouter);
+app.use("/api/v1/homepage", homepage);
+app.use("/api/v1/operations", operations);
 app.use("/api/v1/tenants", tenantsRouter);
 app.use("/api/v1/configuration", configurationRouter);
 
@@ -237,6 +255,13 @@ if (!isServerless) {
   const workerTimers: NodeJS.Timeout[] = [];
 
   const startWorkers = () => {
+    workerTimers.push(setInterval(() => {
+      if (isDbReady()) void reconcileAccounts().catch(()=>console.error("Account reconciliation failed"));
+      if (isDbReady()) void expireCredits().catch(() => console.error("Credit expiry failed"));
+      if (isDbReady()) void reconcilePayments().catch(() => console.error("Payment reconciliation failed"));
+      if (isDbReady()) void reconcileRewards().catch(() => console.error("Reward reconciliation failed"));
+      if (isDbReady()) void processTerms().catch(() => console.error("Subscription review failed"));
+    }, 60_000));
     workerTimers.push(startAcceptanceWatchdog(), startReservationWatchdog(), startDeliveryAutoCancel(), startPushCampaignWorker());
   };
 

@@ -1,10 +1,20 @@
 import { Router } from "express";
-import { DeviceToken, Notification } from "../models.js";
+import { DeviceToken, Notification, User } from "../models.js";
 import { requireAuth, type AuthedRequest } from "../lib/auth.js";
 import { ok, fail } from "../lib/http.js";
 
 export const notificationsRouter = Router();
 notificationsRouter.use(requireAuth);
+
+notificationsRouter.get("/preferences",(req:AuthedRequest,res)=>res.json(ok({promotionsEnabled:req.user!.promotionsEnabled!==false})));
+notificationsRouter.patch("/preferences",async(req:AuthedRequest,res)=>{
+  const promotionsEnabled=req.body?.promotionsEnabled;
+  if(typeof promotionsEnabled!=="boolean")return res.status(400).json(fail("INVALID_PREFERENCE","Use a boolean value."));
+  try {
+    await User.updateOne({_id:req.user!._id},{$set:{promotionsEnabled}});
+    res.json(ok({promotionsEnabled}));
+  }catch{res.status(503).json(fail("PREFERENCE_FAILED","Could not change promotion preference."));}
+});
 
 const APP_TYPES = ["customer", "vendor", "partner"];
 

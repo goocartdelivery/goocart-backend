@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { Order, ServiceOrder, User } from "../models.js";
 import { ACTIVE_DELIVERY_STATUSES } from "./orderState.js";
 
-const ACTIVE_SERVICE_STATUSES = ["PARTNER_ASSIGNED", "ARRIVING", "IN_PROGRESS", "PICKED_UP", "IN_TRANSIT"];
+const ACTIVE_SERVICE_STATUSES = ["PARTNER_ASSIGNED", "ARRIVING", "IN_PROGRESS", "PICKED_UP", "IN_TRANSIT", "DELIVERY_FAILED", "RETURNING"];
 const CAPACITY_LOCK_MS = 15_000;
 
 export type PartnerWorkType = "FOOD" | "PARCEL" | "RIDE";

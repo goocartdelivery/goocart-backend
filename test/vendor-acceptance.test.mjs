@@ -54,7 +54,7 @@ test("manual vs auto vendor acceptance, and per-user accept permission", async (
     // OTP, exactly like a customer. The dev fallback logs the code to the
     // server console; here we read it straight out of the Otp collection.
     const { Otp } = await import("../dist/models.js");
-    const req = await request("/api/v1/auth/otp/request", { method: "POST", body: { identifier, purpose: "LOGIN" } });
+    const req = await request("/api/v1/auth/otp/request", { method: "POST", body: { identifier, purpose: "LOGIN", app: "vendor" } });
     assert.equal(req.status, 200, JSON.stringify(req.json));
     // We don't have the plaintext code (only its hash is stored), so drive
     // the flow through the same doc the server itself would check against by
@@ -63,7 +63,7 @@ test("manual vs auto vendor acceptance, and per-user accept permission", async (
     const knownCode = "123456";
     const codeHash = crypto.createHash("sha256").update(knownCode).digest("hex");
     await Otp.updateOne({ identifier, purpose: "LOGIN", consumedAt: null }, { $set: { codeHash } }, { sort: { createdAt: -1 } });
-    const verify = await request("/api/v1/auth/otp/verify", { method: "POST", body: { identifier, purpose: "LOGIN", code: knownCode } });
+    const verify = await request("/api/v1/auth/otp/verify", { method: "POST", body: { identifier, purpose: "LOGIN", code: knownCode, app: "vendor" } });
     assert.equal(verify.status, 200, JSON.stringify(verify.json));
     return verify.json.data.token;
   }

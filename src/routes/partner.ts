@@ -1,4 +1,5 @@
 import { Router } from "express";
+import { randomInt } from "node:crypto";
 import { Order, PartnerSettlement, ServiceOrder, User } from "../models.js";
 import { requireRole, canPartner, type AuthedRequest } from "../lib/auth.js";
 import { ok, fail } from "../lib/http.js";
@@ -221,8 +222,9 @@ const serviceJobDTO = (o: any, pickupDistanceKm: number | null = null) => {
   const details = { ...(o.details ?? {}) };
   delete details.pickupVerificationCode;
   delete details.verificationCode;
+  delete details.returnCode;
   const requiredCodeStep = o.service === "Parcel"
-    ? o.status === "PARTNER_ASSIGNED" ? "PICKUP" : o.status === "IN_TRANSIT" ? "DELIVERY" : null
+    ? o.status === "PARTNER_ASSIGNED" ? "PICKUP" : o.status === "IN_TRANSIT" ? "DELIVERY" : o.status === "RETURNING" ? "RETURN" : null
     : o.service === "Bike Taxi"
       ? o.status === "ARRIVING" ? "START_RIDE" : o.status === "IN_PROGRESS" ? "END_RIDE" : null
       : null;
@@ -336,19 +338,30 @@ partnerRouter.post("/service-jobs/:id/status", async (req: AuthedRequest, res) =
     const to = String(req.body?.to ?? "");
     const rideFlow: Record<string, string[]> = { PARTNER_ASSIGNED: ["ARRIVING"], ARRIVING: ["IN_PROGRESS"], IN_PROGRESS: ["COMPLETED"] };
     const deliveryFlow: Record<string, string[]> = { PARTNER_ASSIGNED: ["PICKED_UP"], PICKED_UP: ["IN_TRANSIT"], IN_TRANSIT: ["DELIVERED"] };
+    if(job.service==="Parcel"){
+      deliveryFlow.IN_TRANSIT.push("DELIVERY_FAILED");
+      deliveryFlow.DELIVERY_FAILED=["IN_TRANSIT","RETURNING"];
+      deliveryFlow.RETURNING=["RETURNED"];
+    }
     const flow = job.service === "Bike Taxi" ? rideFlow : deliveryFlow;
     if (!(flow[job.status] ?? []).includes(to)) return res.status(409).json(fail("INVALID_TRANSITION", `Cannot move ${job.status} to ${to}.`));
     const pickupCodeRequired = (job.service === "Parcel" && job.status === "PARTNER_ASSIGNED" && to === "PICKED_UP") ||
       (job.service === "Bike Taxi" && job.status === "ARRIVING" && to === "IN_PROGRESS");
     const completionCodeRequired = to === "DELIVERED" || (job.service === "Bike Taxi" && to === "COMPLETED");
-    const expectedCode = pickupCodeRequired ? (job.details?.pickupVerificationCode ?? job.details?.verificationCode) : completionCodeRequired ? job.details?.verificationCode : null;
-    if ((pickupCodeRequired || completionCodeRequired) && String(req.body?.code ?? "").trim() !== String(expectedCode ?? "")) {
+    const expectedCode = to==="RETURNED" ? job.details?.returnCode : pickupCodeRequired ? (job.details?.pickupVerificationCode ?? job.details?.verificationCode) : completionCodeRequired ? job.details?.verificationCode : null;
+    if ((pickupCodeRequired || completionCodeRequired || to==="RETURNED") && (!expectedCode || String(req.body?.code ?? "").trim() !== String(expectedCode))) {
       return res.status(401).json(fail("INVALID_CODE", "Ask the customer for the correct verification code."));
     }
-    job.status = to;
-    await job.save();
-    if (["COMPLETED", "DELIVERED"].includes(to)) await refreshPartnerBusy(req.user!._id);
-    res.json(ok({ job: serviceJobDTO(job.toObject()) }, "Job updated"));
+    const reason=to==="DELIVERY_FAILED"?String(req.body?.reason??"").trim():"";
+    if(to==="DELIVERY_FAILED" && (!reason||reason.length>500))return res.status(400).json(fail("FAILURE_REASON","Describe the delivery problem."));
+    const changes:Record<string,unknown>={status:to};
+    if(to==="RETURNING")changes["details.returnCode"]=String(randomInt(100000,1000000));
+    if(to==="RETURNED")changes["details.returnCode"]=null;
+    const updated=await ServiceOrder.findOneAndUpdate({_id:job._id,status:job.status,partnerId:req.user!._id},
+      {$set:changes,$push:{"details.statusHistory":{from:job.status,to,at:new Date(),reason,actor:req.user!._id}}},{new:true});
+    if(!updated)return res.status(409).json(fail("JOB_CHANGED","Refresh this job before continuing."));
+    if (["COMPLETED", "DELIVERED","RETURNED"].includes(to)) await refreshPartnerBusy(req.user!._id);
+    res.json(ok({ job: serviceJobDTO(updated.toObject()) }, "Job updated"));
   } catch (e) {
     res.status(500).json(fail("JOB_UPDATE_FAILED", e instanceof Error ? e.message : "Could not update this job"));
   }

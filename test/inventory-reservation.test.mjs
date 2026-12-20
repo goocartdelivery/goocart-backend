@@ -9,6 +9,8 @@ import { startTestServer, stopTestServer, apiPost, signupUser } from "./harness.
 
 before(async () => {
   await startTestServer();
+  const { Setting } = await import("../dist/models.js");
+  await Setting.updateOne({ _id: "store_location" }, { $set: { value: { latitude: 17.4, longitude: 81.2 } } }, { upsert: true });
 });
 
 after(async () => {

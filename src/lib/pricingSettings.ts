@@ -1,5 +1,6 @@
 import { Branch, City, PlatformConfiguration, PricingRule, PricingSettings as PricingSettingsModel, Restaurant, Setting, SubscriptionPlan, Tenant } from "../models.js";
 import { DEFAULT_PRICING_SETTINGS, type PricingSettings } from "./pricing.js";
+import { termExpired } from "./subscription.js";
 import { currentTenantScope, runWithTenantScope } from "./tenantContext.js";
 
 const SETTINGS_ID = "food";
@@ -71,8 +72,8 @@ export async function isServiceEnabled(service: string, platformEnabled = true):
   const key = serviceConfigKey(service);
   const scope = currentTenantScope();
   if (scope?.tenantId) {
-    const tenant: any = await Tenant.findOne({ tenantId: scope.tenantId }, { status: 1, services: 1, planId: 1, subscriptionStatus: 1, subscriptionEndsAt: 1 }).lean();
-    if (!tenant || tenant.status !== "ACTIVE" || (tenant.subscriptionStatus && !["ACTIVE", "TRIAL"].includes(tenant.subscriptionStatus)) || (tenant.subscriptionEndsAt && tenant.subscriptionEndsAt <= new Date())) return false;
+    const tenant: any = await Tenant.findOne({ tenantId: scope.tenantId }, { status: 1, services: 1, planId: 1, subscriptionStatus: 1, subscriptionEndsAt: 1, subscriptionGraceEndsAt: 1 }).lean();
+    if (!tenant || tenant.status !== "ACTIVE" || (tenant.subscriptionStatus && !["ACTIVE", "TRIAL"].includes(tenant.subscriptionStatus)) || termExpired(tenant)) return false;
     if (!(tenant.services ?? []).includes(key)) return false;
     if (tenant.planId) {
       const plan: any = await SubscriptionPlan.findById(tenant.planId, { active: 1, services: 1 }).lean();

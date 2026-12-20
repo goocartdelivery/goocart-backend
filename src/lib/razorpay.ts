@@ -1,6 +1,11 @@
 import { createHash, createHmac, randomUUID, timingSafeEqual } from "node:crypto";
+import { currentTenantScope } from "./tenantContext.js";
 import { PaymentIntent } from "../models.js";
 
+function paymentScope() {
+  const scope=currentTenantScope();
+  return {tenantId:scope?.tenantId??null,branchId:scope?.branchIds[0]??null};
+}
 type PaymentScope = "FOOD" | "SERVICE";
 export const PAYMENT_RESERVATION_TTL_MS = 15 * 60_000;
 
@@ -61,15 +66,15 @@ async function razorpayRequest(path: string, method: "GET" | "POST", body?: Reco
 }
 
 export async function findRazorpayIntent(intentId: string, customerId: unknown, scope: PaymentScope) {
-  return PaymentIntent.findOne({ _id: intentId, customerId, scope });
+  return PaymentIntent.findOne({ _id: intentId, customerId, scope, ...paymentScope() });
 }
 
 export async function findCompletedRazorpayIntent(customerId: unknown, scope: PaymentScope, idempotencyKey: string) {
-  return PaymentIntent.findOne({ customerId, scope, idempotencyKey, status: "COMPLETED" });
+  return PaymentIntent.findOne({ customerId, scope, idempotencyKey, status: "COMPLETED", ...paymentScope() });
 }
 
 export async function findRazorpayIntentByKey(customerId: unknown, scope: PaymentScope, idempotencyKey: string) {
-  return PaymentIntent.findOne({ customerId, scope, idempotencyKey });
+  return PaymentIntent.findOne({ customerId, scope, idempotencyKey, ...paymentScope() });
 }
 
 export async function createRazorpayPaymentIntent(args: {
@@ -86,9 +91,13 @@ export async function createRazorpayPaymentIntent(args: {
     throw new RazorpayError("INVALID_PAYMENT_AMOUNT", "The payable amount must be at least ₹1.", 400);
   }
   const idempotencyKey = paymentIdempotencyKey(args.payload, args.idempotencyKey);
-  let intent: any = await PaymentIntent.findOne({ customerId: args.customerId, scope: args.scope, idempotencyKey });
+  const filter={customerId:args.customerId,scope:args.scope,idempotencyKey,...paymentScope()};
+  let intent: any = await PaymentIntent.findOne(filter);
   const now = new Date();
 
+  if (intent && !["COMPLETED", "PENDING", "VERIFIED", "FAILED"].includes(intent.status)) {
+    throw new RazorpayError("PAYMENT_IN_PROGRESS", "This payment is already being processed. Check its status before retrying.", 409);
+  }
   if (intent?.status === "COMPLETED") return { completed: true as const, intent };
   if (intent && ["PENDING", "VERIFIED"].includes(intent.status) && intent.expiresAt > now) {
     if (intent.amountPaise !== amountPaise || stableJson(intent.payload) !== stableJson(args.payload)) {
@@ -114,6 +123,7 @@ export async function createRazorpayPaymentIntent(args: {
   } else {
     try {
       intent = await PaymentIntent.create({
+        ...paymentScope(),
         customerId: args.customerId,
         scope: args.scope,
         idempotencyKey,
@@ -127,7 +137,7 @@ export async function createRazorpayPaymentIntent(args: {
       });
     } catch (error: any) {
       if (error?.code !== 11000) throw error;
-      const winner: any = await PaymentIntent.findOne({ customerId: args.customerId, scope: args.scope, idempotencyKey });
+      const winner: any = await PaymentIntent.findOne(filter);
       if (!winner) throw error;
       if (["PENDING", "VERIFIED"].includes(winner.status) && winner.amountPaise === amountPaise) {
         return { completed: false as const, payment: { intentId: String(winner._id), keyId: winner.keyId, orderId: winner.razorpayOrderId, amount: winner.amountPaise, currency: "INR" as const } };
@@ -168,11 +178,14 @@ export async function verifyRazorpayPayment(args: {
 }) {
   const { keySecret } = credentials();
   const intent = args.intent;
+  if (!["PENDING", "VERIFIED"].includes(intent.status) || (intent.razorpayPaymentId && intent.razorpayPaymentId !== args.paymentId)) {
+    throw new RazorpayError("PAYMENT_STATE_CHANGED", "Check the existing payment status before retrying.", 409);
+  }
   const expectedPaise = Math.round(Number(args.expectedAmountRupees) * 100);
   if (expectedPaise !== Number(intent.amountPaise)) {
     throw new RazorpayError("PAYMENT_AMOUNT_MISMATCH", "The checkout total changed. Contact support before placing this order.", 409);
   }
-  if (!intent.razorpayOrderId || !args.paymentId || !args.signature) {
+  if (!intent.razorpayOrderId || !args.paymentId || !/^[a-f0-9]{64}$/i.test(args.signature)) {
     throw new RazorpayError("PAYMENT_CONFIRMATION_MISSING", "Razorpay did not return a complete payment confirmation.", 400);
   }
   const expectedSignature = createHmac("sha256", keySecret).update(`${intent.razorpayOrderId}|${args.paymentId}`).digest();
@@ -201,30 +214,46 @@ export async function verifyRazorpayPayment(args: {
   if (verifiedPayment.status !== "captured") {
     throw new RazorpayError("PAYMENT_NOT_CAPTURED", "The payment is not complete yet. Please check your payment app and try again.", 409);
   }
+  // Persist the verified provider ID before any compensation attempt.
+  const verified = await PaymentIntent.findOneAndUpdate({
+    _id: intent._id, status: { $in: ["PENDING", "VERIFIED"] }, razorpayOrderId: intent.razorpayOrderId,
+    razorpayPaymentId: { $in: [null, args.paymentId] }, amountPaise: expectedPaise,
+  }, { $set: { status: "VERIFIED", razorpayPaymentId: args.paymentId, verifiedAt: new Date() }, $unset: { cleanupAt: 1 } }, { new: true });
+  if (!verified) throw new RazorpayError("PAYMENT_STATE_CHANGED", "This payment has already been processed.", 409);
+  Object.assign(intent, { status: verified.status, razorpayPaymentId: args.paymentId, verifiedAt: verified.verifiedAt });
   if (new Date(intent.expiresAt).getTime() <= Date.now()) {
     await refundRazorpayPayment(intent);
     throw new RazorpayError("PAYMENT_ATTEMPT_EXPIRED", "The payment attempt expired, so a refund was started. Go back to checkout and place the order again.", 409);
   }
-  intent.status = "VERIFIED";
-  intent.razorpayPaymentId = args.paymentId;
-  intent.verifiedAt = new Date();
-  await intent.save();
 }
 
 export async function refundRazorpayPayment(intent: any) {
-  if (!intent?.razorpayPaymentId) return;
-  const refund = await razorpayRequest(`/payments/${encodeURIComponent(intent.razorpayPaymentId)}/refund`, "POST", {
-    amount: Number(intent.amountPaise),
-    notes: { paymentIntentId: String(intent._id), reason: "Order could not be completed" },
-  });
-  intent.status = "REFUNDED";
-  intent.refundId = refund.id ?? null;
-  await intent.save();
+  if (!intent?.razorpayPaymentId) throw new RazorpayError("REFUND_PAYMENT_MISSING", "A verified payment is required.", 409);
+  const filter = { _id: intent._id, razorpayPaymentId: intent.razorpayPaymentId, resourceId: null };
+  const held = await PaymentIntent.findOneAndUpdate({ ...filter, status: "VERIFIED" },
+    { $set: { status: "REFUND_PENDING" }, $unset: { cleanupAt: 1 } }, { new: true });
+  if (!held) throw new RazorpayError("REFUND_STATE_CHANGED", "Check the payment status before requesting another refund.", 409);
+  try {
+    const refund = await razorpayRequest(`/payments/${encodeURIComponent(intent.razorpayPaymentId)}/refund`, "POST", {
+      amount: held.amountPaise,
+      notes: { paymentIntentId: String(held._id), reason: "Order could not be completed" },
+    });
+    if (!refund.id || refund.payment_id !== held.razorpayPaymentId || refund.amount !== held.amountPaise ||
+        refund.currency !== "INR" || !["pending", "processed"].includes(refund.status)) throw new Error("Unexpected refund response");
+    const status = refund.status === "processed" ? "REFUNDED" : "REFUND_PENDING";
+    await PaymentIntent.updateOne({ ...filter, status: "REFUND_PENDING" }, { $set: { status, refundId: refund.id } });
+    Object.assign(intent, { status, refundId: refund.id });
+  } catch {
+    // A timeout may follow a successful provider request. Never submit a second refund blindly.
+    await PaymentIntent.updateOne({ ...filter, status: "REFUND_PENDING" }, { $set: { status: "REFUND_REVIEW" } });
+    throw new RazorpayError("REFUND_REVIEW", "Refund unconfirmed. Contact support for a payment review.", 502);
+  }
 }
 
-export async function completeRazorpayIntent(intent: any, resourceType: "Order" | "ServiceOrder", resourceId: unknown) {
-  intent.status = "COMPLETED";
-  intent.resourceType = resourceType;
-  intent.resourceId = resourceId;
-  await intent.save();
+export async function completeRazorpayIntent(intent: any, resourceType: "Order" | "ServiceOrder", resourceId: unknown, session?: import("mongoose").ClientSession) {
+  const result = await PaymentIntent.updateOne({ _id: intent._id, $or: [
+    { status: "VERIFIED" }, { status: "COMPLETED", resourceId, resourceType }
+  ] }, { $set: { status: "COMPLETED", resourceType, resourceId }, $unset: { cleanupAt: 1 } },{session});
+  if (!result.matchedCount) throw new RazorpayError("PAYMENT_STATE_CHANGED", "Payment needs review.", 409);
+  Object.assign(intent, { status: "COMPLETED", resourceType, resourceId });
 }

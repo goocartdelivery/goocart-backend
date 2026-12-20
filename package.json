@@ -8,6 +8,7 @@
   },
   "scripts": {
     "dev": "tsx watch src/index.ts",
+    "qa:stack": "npm run build && node scripts/qa-local-stack.mjs",
     "dev:local-catalog": "npm run build && node scripts/local-catalog-server.mjs",
     "build": "tsc -p tsconfig.json",
     "start": "node dist/index.js",

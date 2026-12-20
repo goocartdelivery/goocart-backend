@@ -17,6 +17,7 @@ import {
   resolveStoreGiftLines,
   STORE_COUPON_SERVICES,
 } from "../lib/coupons.js";
+import { branchAccepts } from "../lib/branchSchedule.js";
 import { reserveLines, consumeReservations, releaseReservations, type ReserveResult } from "../lib/inventory.js";
 import { applyBannerDeal, isBannerOfferOpen, loadBannerForCheckout, recordBannerClaim } from "../lib/bannerOffers.js";
 import {
@@ -339,7 +340,7 @@ const SERVICE_NAMES: Record<string, string> = {
 // way food-order tracking already does.
 const serviceOrderDTO = (o: any, partnerMap?: Map<string, any>) => {
   const partnerExtra = o.partnerId ? partnerMap?.get(String(o.partnerId)) : null;
-  const trackingActive = !["DELIVERED", "COMPLETED", "CANCELLED", "CANCELED", "REJECTED", "FAILED", "EXPIRED"].includes(String(o.status ?? "").toUpperCase());
+  const trackingActive = !["DELIVERED", "RETURNED", "COMPLETED", "CANCELLED", "CANCELED", "REJECTED", "FAILED", "EXPIRED"].includes(String(o.status ?? "").toUpperCase());
   return {
     id: String(o._id), reference: o.reference, service: o.service, vendorName: o.vendorName, status: o.status,
     total: o.total, details: o.details ?? {}, paymentMethod: o.paymentMethod ?? "COD", paymentStatus: o.paymentStatus ?? "NOT_APPLICABLE",
@@ -674,6 +675,7 @@ customerRouter.post("/service-orders", requireAuth, async (req: AuthedRequest, r
       const dropCoords = isValidCoordinate(body.dropLatitude, body.dropLongitude) ? { latitude: Number(body.dropLatitude), longitude: Number(body.dropLongitude) } : null;
       const trip = await geocodeTrip(pickup, drop, pickupCoords, dropCoords);
       if (!trip) return res.status(400).json(fail("GEOCODE_FAILED", "Couldn't locate one of these addresses. Try being more specific."));
+      if (!await branchAccepts(service,[trip.pickup,trip.drop])) return res.status(409).json(fail("BRANCH_NOT_SERVICEABLE","This branch cannot serve the selected trip."));
       const { distanceKm } = trip;
       const rule: any = await getServicePricing(service);
       if (!rule) return res.status(409).json(fail("PRICING_UNAVAILABLE", `${service} pricing has not been configured by admin.`));
@@ -838,6 +840,9 @@ customerRouter.post("/service-orders", requireAuth, async (req: AuthedRequest, r
       return res.status(409).json(fail("PRESCRIPTION_REQUIRED", "Prescription medicines in your cart require a valid prescription. Confirm you have one at checkout."));
     }
 
+    for (const itemService of new Set<string>(lines.map(line=>line.product.service))) {
+      if (!await branchAccepts(itemService,[body.address])) return res.status(409).json(fail("BRANCH_NOT_SERVICEABLE","This store cannot deliver all items at this address right now."));
+    }
     const pricingContext = await getPricingSnapshotForVendor(String(lines[0].product.vendorId));
     const pricing = pricingContext.pricing;
     const rawTip = Math.max(0, Math.round(Number(body.tip ?? 0)) || 0);
@@ -1032,11 +1037,13 @@ customerRouter.post("/service-orders", requireAuth, async (req: AuthedRequest, r
 
     const distinctServices = Array.from(new Set(lines.map((line) => line.product.service)));
     const combined = distinctServices.length > 1;
-    const prefix: Record<string, string> = { Grocery: "GR", Vegetables: "VG", Mart: "MT", Medicine: "MD" };
+    const prefix: Record<string, string> = { Grocery: "GR", Vegetables: "VG", Mart: "MT", Medicine: "MD", Meat: "ME" };
     const reference = `GOO-${combined ? "ST" : prefix[service]}-${new Date().getFullYear()}-${String(await nextSequence("serviceOrderNumber")).padStart(6, "0")}`;
     let order;
+    const held=reserved.reservations.map(r=>r.reservationId);
     try {
-      order = await ServiceOrder.create({
+      order = await ServiceOrder.db.transaction(async session=>{
+        const [created]=await ServiceOrder.create([{
         configVersion: pricingContext.configVersion,
         pricingSnapshot: { ...pricingContext, capturedAt: new Date() },
         reference, service, vendorId: lines[0].product.vendorId, vendorName: lines[0].product.vendorName, customerId: req.user!._id, customerName: req.user!.name,
@@ -1098,12 +1105,24 @@ customerRouter.post("/service-orders", requireAuth, async (req: AuthedRequest, r
           deliveryDistanceKm,
           platformNetRevenue: deliveryFee + pricing.platformFee + vendorCommission - partnerPayout,
           verificationCode: String(Math.floor(1000 + Math.random() * 9000)),
-          reservationIds: reserved.reservations.map((r) => r.reservationId),
+          reservationIds: held,
           ...(bannerDealLabel ? { bannerDeal: bannerDealLabel } : {}),
           ...(appliedCouponCode ? { couponCode: appliedCouponCode } : {}),
         },
+        }],{session});
+        await consumeReservations(held,created._id,session);
+        if (paymentIntent) await completeRazorpayIntent(paymentIntent,"ServiceOrder",created._id,session);
+        return created;
       });
     } catch (e) {
+      if (paymentIntent) {
+        const current=await findRazorpayIntent(paymentIntent.id,req.user!._id,"SERVICE");
+        if(current?.status==="COMPLETED" && current.resourceId){
+          const saved=await ServiceOrder.findById(current.resourceId).lean();
+          if(saved) return res.json(ok({order:serviceOrderDTO(saved)},"Order already placed"));
+        }
+        if (current?.status!=="VERIFIED" || (e as any)?.hasErrorLabel?.("UnknownTransactionCommitResult")) throw e;
+      }
       // The stock hold succeeded but the order it was for could not be
       // created — give the stock back now rather than leaving it stuck
       // until the expiry sweep catches it minutes from now.
@@ -1111,8 +1130,7 @@ customerRouter.post("/service-orders", requireAuth, async (req: AuthedRequest, r
       if (paymentIntent) await refundRazorpayPayment(paymentIntent);
       throw e;
     }
-    await consumeReservations(reserved.reservations.map((r) => r.reservationId), order._id);
-    if (paymentIntent) await completeRazorpayIntent(paymentIntent, "ServiceOrder", order._id);
+
 
     // First-N banner offers: if checkout carried a bannerId and the cart
     // includes an offered product, count this customer once toward the limit.

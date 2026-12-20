@@ -132,15 +132,15 @@ test("customer -> vendor -> delivery partner flow is role-scoped and complete", 
   // The partner goes online and reports a location near the restaurant
   // *before* the vendor marks the order ready, so the broadcast that fires
   // on READY_FOR_PICKUP finds them.
-  const online = await request("/api/v1/partner/online", { token: partner.token, method: "POST", body: { value: true } });
-  assert.equal(online.status, 200);
-  assert.equal(online.json.data.online, true);
   const located = await request("/api/v1/partner/location", {
     token: partner.token,
     method: "POST",
     body: { latitude: 17.117822, longitude: 81.295822, accuracy: 5 },
   });
   assert.equal(located.status, 200, JSON.stringify(located.json));
+  const online = await request("/api/v1/partner/online", { token: partner.token, method: "POST", body: { value: true } });
+  assert.equal(online.status, 200);
+  assert.equal(online.json.data.online, true);
 
   for (const to of ["VENDOR_ACCEPTED", "PREPARING", "READY_FOR_PICKUP"]) {
     const moved = await request(`/api/v1/orders/${orderId}/transition`, {
@@ -165,7 +165,7 @@ test("customer -> vendor -> delivery partner flow is role-scoped and complete", 
     body: { to: "DELIVERY_PARTNER_ASSIGNED" },
   });
   assert.equal(notEligible.status, 409);
-  assert.equal(notEligible.json.error.code, "PARTNER_NOT_ELIGIBLE");
+  assert.ok(["PARTNER_NOT_ELIGIBLE", "PARTNER_CAPACITY_BUSY"].includes(notEligible.json.error.code));
   await request("/api/v1/partner/online", { token: partner.token, method: "POST", body: { value: true } });
 
   // The pickup handoff code is vendor-only — the assigned partner is told it

@@ -92,6 +92,13 @@ test("legacy portal cannot let a partner claim a food order they were not offere
   });
   assert.equal(login.status, 200, JSON.stringify(login.json));
 
+  const location = await request("/api/v1/partner/location", {
+    token: login.json.data.token,
+    method: "POST",
+    body: { latitude: 17.117822, longitude: 81.295822, accuracy: 5 },
+  });
+  assert.equal(location.status, 200, JSON.stringify(location.json));
+
   const claim = await request("/api/goocart", {
     token: login.json.data.token,
     method: "POST",

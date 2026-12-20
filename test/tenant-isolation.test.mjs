@@ -37,7 +37,7 @@ test("franchise routes and tenant-aware queries isolate data using authenticated
 
   const scopedRestaurants = await runWithTenantScope(
     { tenantId: tenantA.tenantId, role: "FRANCHISE_ADMIN", branchIds: [] },
-    () => Restaurant.find().lean(),
+    () => Restaurant.find().lean().exec(),
   );
   assert.deepEqual(scopedRestaurants.map((row) => row.name), ["Alpha Vendor"]);
 

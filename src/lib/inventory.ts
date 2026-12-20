@@ -1,4 +1,5 @@
 import mongoose from "mongoose";
+import { logHold } from "./stockMovement.js";
 import { AuditLog, Product, Reservation } from "../models.js";
 import { connectDb, isDbReady, logDbSkip } from "./db.js";
 
@@ -29,6 +30,7 @@ export async function reserveLines(lines: ReserveLine[], customerId: unknown, tt
     await session.withTransaction(async () => {
       held.length = 0;
       for (const line of lines) {
+        if (!Number.isSafeInteger(line.quantity) || line.quantity<=0) throw new Error("INVALID_RESERVATION_QUANTITY");
         const product = await Product.findOneAndUpdate(
           { _id: line.productId, stock: { $gte: line.quantity } },
           { $inc: { stock: -line.quantity } },
@@ -40,9 +42,10 @@ export async function reserveLines(lines: ReserveLine[], customerId: unknown, tt
           throw err;
         }
         const [reservation] = await Reservation.create(
-          [{ productId: product._id, vendorId: product.vendorId, quantity: line.quantity, customerId, status: "RESERVED", expiresAt: new Date(Date.now() + Math.max(1_000, ttlMs)) }],
+          [{ tenantId:product.tenantId, branchId:product.branchId, productId: product._id, vendorId: product.vendorId, quantity: line.quantity, customerId, status: "RESERVED", expiresAt: new Date(Date.now() + Math.max(1_000, ttlMs)) }],
           { session },
         );
+        await logHold(session,reservation,product,"RESERVED");
         held.push({ productId: String(product._id), reservationId: String(reservation._id), quantity: line.quantity });
       }
     });
@@ -57,9 +60,16 @@ export async function reserveLines(lines: ReserveLine[], customerId: unknown, tt
 }
 
 /** Ties a hold to the order it was made for once that order is confirmed. */
-export async function consumeReservations(reservationIds: unknown[], orderId: unknown): Promise<void> {
+export async function consumeReservations(reservationIds: unknown[], orderId: unknown, session?: mongoose.ClientSession): Promise<void> {
   if (!reservationIds.length) return;
-  await Reservation.updateMany({ _id: { $in: reservationIds }, status: "RESERVED" }, { $set: { status: "CONSUMED", orderId } });
+  if (!session) return mongoose.connection.transaction(tx=>consumeReservations(reservationIds,orderId,tx));
+  for (const id of reservationIds) {
+    const reservation=await Reservation.findOneAndUpdate({ _id:id,status:"RESERVED",expiresAt:{$gt:new Date()} },
+      {$set:{status:"CONSUMED",orderId}},{session,new:true});
+    if(!reservation) throw new Error("RESERVATION_EXPIRED");
+    const product=await Product.findById(reservation.productId).session(session).lean();
+    await logHold(session,reservation,product,"SOLD");
+  }
 }
 
 /**
@@ -77,7 +87,8 @@ export async function releaseReservations(reservationIds: unknown[], toStatus: "
       released = 0;
       const reservations = await Reservation.find({ _id: { $in: reservationIds }, status: "RESERVED" }).session(session);
       for (const reservation of reservations) {
-        await Product.updateOne({ _id: reservation.productId }, { $inc: { stock: reservation.quantity } }, { session });
+        const product=await Product.findOneAndUpdate({ _id: reservation.productId }, { $inc: { stock: reservation.quantity } }, { session,new:true });
+        await logHold(session,reservation,product,toStatus);
         reservation.status = toStatus;
         await reservation.save({ session });
         released += 1;

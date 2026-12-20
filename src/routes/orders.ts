@@ -1,5 +1,5 @@
 import { Router } from "express";
-import { AuditLog, Banner, FoodItem, Order, Restaurant, User, nextSequence } from "../models.js";
+import { AuditLog, Banner, Branch, FoodItem, Order, Restaurant, SubscriptionPlan, Tenant, User, nextSequence } from "../models.js";
 import { calculateBill, calculateDistanceDeliveryFee, type CouponRule } from "../lib/pricing.js";
 import { assertCouponEligible, loadActiveCoupon, resolveFoodGiftLines, toCouponRule, CouponError } from "../lib/coupons.js";
 import { getPricingSnapshotForVendor } from "../lib/pricingSettings.js";
@@ -15,13 +15,71 @@ import { applyBannerDeal, isBannerOfferOpen, loadBannerForCheckout, recordBanner
 import { estimateDeliveryWindow, haversineKm, isValidCoordinate, ORDER_PREPARATION_MINUTES, parseCoordinate } from "../lib/geo.js";
 import { getPartnerRatingSummary } from "../lib/ratings.js";
 import { financialsForVendorOrders } from "../lib/vendorSettlement.js";
-import { completeRazorpayIntent, createRazorpayPaymentIntent, findRazorpayIntent, RazorpayError, verifyRazorpayPayment } from "../lib/razorpay.js";
+import { refundRazorpayPayment, completeRazorpayIntent, createRazorpayPaymentIntent, findRazorpayIntent, RazorpayError, verifyRazorpayPayment } from "../lib/razorpay.js";
 import { refreshPartnerBusy } from "../lib/partnerCapacity.js";
+import { OperationError } from "../lib/operations.js";
+import { holdReward, rewardAvailable } from "../lib/rewardPool.js";
+import { giftProgress } from "../lib/gifts.js";
+import { termExpired } from "../lib/subscription.js";
+import { isBranchOpen } from "../lib/branchSchedule.js";
+import { currentTenantScope } from "../lib/tenantContext.js";
+import { evaluateBranchCoverage, getMatchingZonePriority, isCoordinates, normalizeServiceKey } from "../lib/serviceability.js";
 
 export const ordersRouter = Router();
 const canTenantAdmin = (user: { role: string }) => user.role === "FRANCHISE_ADMIN" || user.role === "BRANCH_ADMIN";
 
 const VALID_PAYMENT = ["UPI", "GPAY", "PHONEPE", "PAYTM", "CARD", "NETBANKING", "WALLET", "COD"];
+
+type CheckoutBranchResolution = { tenantId: string | null; branchId: unknown | null; error?: { status: number; code: string; message: string } };
+
+async function resolveFoodCheckoutBranch(restaurant: any, deliveryAddress: unknown): Promise<CheckoutBranchResolution> {
+  const tenantId = String(restaurant.tenantId ?? "").trim().toLowerCase();
+  if (!tenantId) return { tenantId: null, branchId: null };
+
+  const error = (status: number, code: string, message: string): CheckoutBranchResolution => ({ tenantId, branchId: null, error: { status, code, message } });
+  const tenant: any = await Tenant.findOne({ tenantId, status: "ACTIVE" }).lean();
+  if (!tenant) return error(409, "FRANCHISE_UNAVAILABLE", "This franchise is not accepting orders right now.");
+  const service = "FOOD";
+  if (!(tenant.services ?? []).some((value: unknown) => normalizeServiceKey(value) === service)) return error(409, "SERVICE_UNAVAILABLE", "Food ordering is not enabled for this franchise.");
+  if (tenant.subscriptionStatus && !["ACTIVE", "TRIAL"].includes(tenant.subscriptionStatus)) return error(409, "SUBSCRIPTION_INACTIVE", "This franchise subscription is not active.");
+  if (termExpired(tenant)) return error(409, "SUBSCRIPTION_EXPIRED", "This franchise subscription has expired.");
+  if (tenant.planId) {
+    const plan: any = await SubscriptionPlan.findById(tenant.planId).lean();
+    if (!plan?.active || !(plan.services ?? []).some((value: unknown) => normalizeServiceKey(value) === service)) return error(409, "PLAN_SERVICE_UNAVAILABLE", "Food ordering is not included in this franchise plan.");
+  }
+
+  const address = deliveryAddress && typeof deliveryAddress === "object" ? deliveryAddress as Record<string, unknown> : {};
+  const rawPincode = address.pincode ?? address.postalCode ?? address.postal_code ?? address.zip;
+  const pincode = String(rawPincode ?? "").replace(/\s/g, "");
+  if (rawPincode !== undefined && pincode && !/^\d{6}$/.test(pincode)) return error(400, "INVALID_PINCODE", "Enter a valid six-digit delivery pincode.");
+  const rawLat = address.latitude;
+  const rawLng = address.longitude;
+  const hasAnyCoordinate = rawLat !== undefined && rawLat !== null && rawLat !== "" || rawLng !== undefined && rawLng !== null && rawLng !== "";
+  const hasCoordinates = rawLat !== undefined && rawLat !== null && rawLng !== undefined && rawLng !== null && rawLat !== "" && rawLng !== "";
+  if (hasAnyCoordinate && !hasCoordinates) return error(400, "INVALID_LOCATION", "Enter both delivery coordinates.");
+  const customerLocation = hasCoordinates ? { latitude: Number(rawLat), longitude: Number(rawLng) } : undefined;
+  if (hasCoordinates && !isCoordinates(customerLocation)) return error(400, "INVALID_LOCATION", "Enter valid delivery coordinates.");
+  if (!customerLocation && !pincode) return error(400, "DELIVERY_LOCATION_REQUIRED", "A delivery pincode or map location is required for this franchise.");
+
+  const branches: any[] = await Branch.find({
+    tenantId,
+    status: "ACTIVE",
+    ...(restaurant.branchId ? { _id: restaurant.branchId } : {}),
+  }, { tenantId: 1, name: 1, city: 1, location: 1, config: 1, schedule: 1 }).lean();
+  const allowed = currentTenantScope()?.branchIds ?? [];
+  const eligible = branches.filter(b => (!allowed.length || allowed.includes(String(b._id))) && isBranchOpen(b.schedule,service)).map((branch) => ({
+    branch,
+    coverage: evaluateBranchCoverage({ branchLocation: branch.location, serviceability: branch.config?.serviceability, service, ...(customerLocation ? { customerLocation } : {}), pincode }),
+  })).filter((candidate) => candidate.coverage.available).map((candidate) => ({
+    ...candidate,
+    priority: getMatchingZonePriority({ serviceability: candidate.branch.config?.serviceability, service, branchLocation: candidate.branch.location, ...(customerLocation ? { customerLocation } : {}), pincode }),
+  }));
+  eligible.sort((a, b) => b.priority - a.priority
+    || (a.coverage.distanceKm ?? Number.MAX_SAFE_INTEGER) - (b.coverage.distanceKm ?? Number.MAX_SAFE_INTEGER)
+    || String(a.branch._id).localeCompare(String(b.branch._id)));
+  if (!eligible.length) return error(409, "BRANCH_NOT_SERVICEABLE", "This restaurant is not available for the selected delivery area.");
+  return { tenantId, branchId: eligible[0].branch._id };
+}
 
 // A vendor is not left waiting forever on the customer's behalf: no response
 // within this window surfaces as an escalation to admin (spec section 43).
@@ -160,6 +218,40 @@ async function vendorRecipients(restaurantId: unknown): Promise<any[]> {
   return staff;
 }
 
+async function drinkReward(restaurantId:string,subtotal:number,customerId:unknown) {
+  const campaigns=await Banner.find({service:"FOOD",dealType:"FOOD_GIFT_TIERS",active:true}).sort({createdAt:1,_id:1}).lean();
+  const progress=giftProgress(campaigns.filter(isBannerOfferOpen),restaurantId,subtotal);
+  const gift=progress.applied;
+  if(!gift) return {...progress,line:null,available:false};
+  const campaign=campaigns.find(c=>String(c._id)===String(progress.campaignId));
+  if(!await rewardAvailable(campaign?.tenantId,progress.campaignId,gift.quantity,customerId)) return {...progress,applied:null,line:null,available:false};
+  const item:any=gift.foodItemId?await FoodItem.findOne({_id:gift.foodItemId,restaurantId,available:true}).lean():null;
+  const variant=gift.variantKey?item?.variants?.find((v:any)=>v.key===gift.variantKey):null;
+  if(gift.foodItemId && (!item || (gift.variantKey && !variant) || item.addonGroups?.some((g:any)=>g.required)))
+    return {...progress,applied:null,line:null,available:false};
+  const size=gift.bottleSizeMl%1000===0?gift.bottleSizeMl/1000+" L":gift.bottleSizeMl+" ml";
+  return {...progress,available:true,line:{
+    foodItemId:item?._id??null,name:item?.name??"Free "+size+" drink",imageUrl:item?.imageUrl??null,
+    veg:item?.veg??true,quantity:gift.quantity,unitPrice:0,lineTotal:0,
+    variant:variant?{key:variant.key,name:variant.name,price:0}:null,addons:[],isFreeGift:true,
+    campaignId:progress.campaignId
+  }};
+}
+
+ordersRouter.post("/reward-preview",requireAuth,async(req:AuthedRequest,res)=>{
+  try {
+    const restaurant=await Restaurant.findById(req.body?.restaurantId).select("_id").lean().catch(()=>null);
+    if(!restaurant) return res.status(404).json(fail("RESTAURANT_NOT_FOUND","Restaurant unavailable."));
+    if(!Array.isArray(req.body.items)||req.body.items.length>100) return res.status(400).json(fail("INVALID_CART","Check your items."));
+    const lines=await priceLines(String(restaurant._id),req.body.items);
+    const subtotal=lines.reduce((n,item)=>n+item.lineTotal,0);
+    return res.json(ok({subtotal,...await drinkReward(String(restaurant._id),subtotal,req.user!._id)}));
+  }catch(e){
+    if(e instanceof OrderError) return res.status(e.status).json(fail(e.code,e.message));
+    return res.status(503).json(fail("PREVIEW_UNAVAILABLE","Unable to preview rewards."));
+  }
+});
+
 ordersRouter.post("/", requireAuth, async (req: AuthedRequest, res) => {
   try {
     const proof = {
@@ -179,11 +271,11 @@ ordersRouter.post("/", requireAuth, async (req: AuthedRequest, res) => {
     // client retry after a dropped response must never create a second
     // order. If the caller sends the same key twice, the order already
     // created for it is returned as-is instead of creating another.
-    const idempotencyKey = body.idempotencyKey ? String(body.idempotencyKey).slice(0, 128) : null;
+    const idempotencyKey = body.idempotencyKey ? String(body.idempotencyKey).slice(0, 128) : paymentIntent?.idempotencyKey ?? null;
     if (idempotencyKey) {
       const existing = await Order.findOne({ customerId: req.user!._id, idempotencyKey }).lean();
       if (existing) {
-        if (paymentIntent && paymentIntent.status !== "COMPLETED") await completeRazorpayIntent(paymentIntent, "Order", existing._id);
+        if (paymentIntent && existing.razorpayOrderId !== paymentIntent.razorpayOrderId) return res.status(409).json(fail("PAYMENT_CONFLICT","Checkout reference belongs to an earlier order."));
         return res.json(ok({ order: toOrderDTO(existing, req.user!) }, "Order already placed"));
       }
     }
@@ -198,41 +290,13 @@ ordersRouter.post("/", requireAuth, async (req: AuthedRequest, res) => {
     const paymentMethod = String(body.paymentMethod ?? "");
     if (!VALID_PAYMENT.includes(paymentMethod)) return res.status(400).json(fail("INVALID_PAYMENT_METHOD", "Choose a valid payment method."));
     if (!body.deliveryAddress) return res.status(400).json(fail("ADDRESS_REQUIRED", "A delivery address is required."));
+    const checkoutBranch = await resolveFoodCheckoutBranch(restaurant, body.deliveryAddress);
+    if (checkoutBranch.error) return res.status(checkoutBranch.error.status).json(fail(checkoutBranch.error.code, checkoutBranch.error.message));
 
     const lines = await priceLines(String(restaurant._id), body.items);
     const foodSubtotal = lines.reduce((sum: number, line: any) => sum + Number(line.lineTotal || 0), 0);
-    const giftBanners: any[] = await Banner.find({ service: "FOOD", dealType: "FOOD_GIFT_TIERS", active: true }).sort({ createdAt: 1 }).lean();
-    const giftBanner = giftBanners.find((candidate) => isBannerOfferOpen(candidate));
-    if (giftBanner && foodSubtotal > 0) {
-      const tier = [...(giftBanner.giftTiers ?? [])].sort((a: any, b: any) => Number(a.minimumOrder) - Number(b.minimumOrder)).filter((candidate: any) => foodSubtotal >= Number(candidate.minimumOrder)).at(-1);
-      const configuredRestaurants = (giftBanner.giftRestaurantIds ?? []).map(String);
-      const legacyGift = tier?.gifts?.find((candidate: any) => String(candidate.restaurantId) === String(restaurant._id));
-      const restaurantEligible = configuredRestaurants.length
-        ? configuredRestaurants.includes(String(restaurant._id))
-        : Boolean(legacyGift);
-      if (restaurantEligible && legacyGift) {
-        const gift = legacyGift;
-        const item: any = await FoodItem.findOne({ _id: gift.foodItemId, restaurantId: restaurant._id, available: true }).lean();
-        const variant: any = gift.variantKey ? item?.variants?.find((option: any) => option.key === gift.variantKey) : null;
-        const hasRequiredAddons = (item?.addonGroups ?? []).some((group: any) => group.required);
-        if (item && (!gift.variantKey || variant) && !hasRequiredAddons) {
-          lines.push({ foodItemId: item._id, name: item.name, imageUrl: item.imageUrl, veg: item.veg, quantity: 1, unitPrice: 0, lineTotal: 0, variant: variant ? { key: variant.key, name: variant.name, price: 0 } : null, addons: [], isFreeGift: true } as any);
-        }
-      } else if (restaurantEligible && tier) {
-        lines.push({
-          foodItemId: null,
-          name: `Free ${Number(tier.bottleSizeMl) === 1000 ? "1 L" : `${Number(tier.bottleSizeMl)} ml`} drink`,
-          imageUrl: null,
-          veg: true,
-          quantity: 1,
-          unitPrice: 0,
-          lineTotal: 0,
-          variant: null,
-          addons: [],
-          isFreeGift: true,
-        } as any);
-      }
-    }
+    const reward = await drinkReward(String(restaurant._id),foodSubtotal,req.user!._id);
+    if (reward.line) lines.push(reward.line as any);
     const couponResult = await resolveCoupon(body.couponCode, String(restaurant._id), lines, String(req.user!._id));
     for (const gift of couponResult.giftLines) lines.push(gift);
     const coupon = couponResult.rule;
@@ -340,7 +404,8 @@ ordersRouter.post("/", requireAuth, async (req: AuthedRequest, res) => {
 
     let order;
     try {
-      [order] = await Order.create([
+      const createOrder = async (session?: import("mongoose").ClientSession) => {
+        const [created] = await Order.create([
         {
           orderNumber,
           configVersion: pricingSnapshot.configVersion,
@@ -348,6 +413,7 @@ ordersRouter.post("/", requireAuth, async (req: AuthedRequest, res) => {
           customerId: req.user!._id,
           customerName: req.user!.name,
           restaurantId: restaurant._id,
+          ...(checkoutBranch.tenantId ? { tenantId: checkoutBranch.tenantId, branchId: checkoutBranch.branchId } : {}),
           restaurantName: restaurant.name,
           restaurantArea: restaurant.area,
           restaurantLatitude: restaurant.latitude,
@@ -387,8 +453,14 @@ ordersRouter.post("/", requireAuth, async (req: AuthedRequest, res) => {
             ...events.filter((event: any) => event.event !== "ORDER_PLACED"),
           ],
         },
-      ]);
+        ], {session});
+        if (session && reward.line) await holdReward(created,session);
+        if (paymentIntent) await completeRazorpayIntent(paymentIntent, "Order", created._id,session);
+        return created;
+      };
+      order = (reward.line || paymentIntent) ? await Order.db.transaction(session=>createOrder(session)) : await createOrder();
     } catch (e: any) {
+      if(e instanceof OperationError && paymentIntent) await refundRazorpayPayment(paymentIntent);
       // Two requests carrying the same idempotency key raced past the
       // check above and both tried to insert — the unique index lets only
       // one through. The loser fetches and returns the winner's order
@@ -400,7 +472,6 @@ ordersRouter.post("/", requireAuth, async (req: AuthedRequest, res) => {
       throw e;
     }
 
-    if (paymentIntent) await completeRazorpayIntent(paymentIntent, "Order", order._id);
 
     await AuditLog.create({
       actorId: req.user!._id,
@@ -444,7 +515,7 @@ ordersRouter.post("/", requireAuth, async (req: AuthedRequest, res) => {
 
     res.json(ok({ order: dto }, "Order placed"));
   } catch (e) {
-    if (e instanceof OrderError) return res.status(e.status).json(fail(e.code, e.message));
+    if (e instanceof OrderError || e instanceof OperationError) return res.status(e.status).json(fail(e.code, e.message));
     if (e instanceof RazorpayError) return res.status(e.status).json(fail(e.code, e.message));
     res.status(500).json(fail("ORDER_FAILED", e instanceof Error ? e.message : "Could not place order"));
   }
@@ -811,7 +882,17 @@ async function transitionGroup(user: any, order: any): Promise<string | null> {
   if (String(user._id) === String(order.customerId)) return "customer";
   const ownsVendor = String(user.vendorId ?? "") === String(order.restaurantId) || (await Restaurant.exists({ _id: order.restaurantId, ownerUserId: user._id }));
   if (canVendor(user) && ownsVendor) return "vendor";
-  if (canPartner(user) && (!order.partnerId || String(order.partnerId) === String(user._id))) return "partner";
+  // A delivery partner may act only after the order has been offered to them,
+  // or while they own the accepted delivery. Keep offered partners in scope
+  // after another partner wins so claimDelivery() can return the expected
+  // ORDER_ALREADY_ASSIGNED conflict instead of a misleading 403.
+  const wasOfferedToPartner = (order.deliveryOfferedPartnerIds ?? []).some(
+    (id: unknown) => String(id) === String(user._id),
+  );
+  const assignedToPartner = String(order.partnerId ?? "") === String(user._id);
+  const offerIsOpen = order.deliveryOfferStatus === "OFFERING" && !order.partnerId;
+  const preOfferStateCheck = !order.partnerId && !offerIsOpen;
+  if (canPartner(user) && (assignedToPartner || wasOfferedToPartner || preOfferStateCheck)) return "partner";
   if (canAdmin(user) || canTenantAdmin(user)) return "admin";
   return null;
 }

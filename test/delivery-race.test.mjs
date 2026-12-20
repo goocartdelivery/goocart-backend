@@ -86,10 +86,10 @@ test("concurrent delivery acceptance is atomic: exactly one partner wins", async
     assert.equal(relog.status, 200);
     const token = relog.json.data.token;
 
-    const online = await request("/api/v1/partner/online", { token, method: "POST", body: { value: true } });
-    assert.equal(online.status, 200, JSON.stringify(online.json));
     const located = await request("/api/v1/partner/location", { token, method: "POST", body: { latitude: 17.117822 + i * 0.001, longitude: 81.295822, accuracy: 5 } });
     assert.equal(located.status, 200, JSON.stringify(located.json));
+    const online = await request("/api/v1/partner/online", { token, method: "POST", body: { value: true } });
+    assert.equal(online.status, 200, JSON.stringify(online.json));
 
     partners.push({ ...partner, token });
   }
@@ -112,16 +112,27 @@ test("concurrent delivery acceptance is atomic: exactly one partner wins", async
     assert.equal(moved.status, 200, `${to}: ${JSON.stringify(moved.json)}`);
   }
 
-  // Wait for the broadcast to actually reach OFFERING with all 3 offered.
+  // Wait for the broadcast to reach every online partner before racing.
   let order;
   for (let i = 0; i < 40; i += 1) {
-    const res = await request(`/api/v1/orders/${orderId}`, { token: partners[0].token });
-    order = res.json?.data?.order;
-    if (order?.deliveryOfferStatus === "OFFERING") break;
+    order = await Order.findById(orderId).lean();
+    const offeredIds = (order?.deliveryOfferedPartnerIds ?? []).map(String);
+    if (order?.deliveryOfferStatus === "OFFERING" && partners.every((p) => offeredIds.includes(p.user.id))) break;
     await new Promise((r) => setTimeout(r, 50));
   }
 
   assert.equal(order.deliveryOfferStatus, "OFFERING");
+  assert.ok(partners.every((p) => order.deliveryOfferedPartnerIds.map(String).includes(p.user.id)), "all race participants must be on the offer list");
+
+  // A different partner who was never offered the order cannot accept it by
+  // guessing an order ID.
+  const outsider = await signup("outsider@race.test", "Uninvited Partner");
+  const { User } = await import("../dist/models.js");
+  await User.updateOne({ _id: outsider.user.id }, { $set: { role: "DELIVERY_PARTNER" } });
+  const outsiderLogin = await request("/api/v1/auth/token", { method: "POST", body: { mode: "login", email: "outsider@race.test", password: "RacePass#2026" } });
+  assert.equal(outsiderLogin.status, 200);
+  const unauthorizedClaim = await request(`/api/v1/orders/${orderId}/transition`, { token: outsiderLogin.json.data.token, method: "POST", body: { to: "DELIVERY_PARTNER_ASSIGNED" } });
+  assert.equal(unauthorizedClaim.status, 403, JSON.stringify(unauthorizedClaim.json));
 
   // Fire all three "Accept" requests genuinely concurrently.
   const results = await Promise.all(
@@ -132,7 +143,7 @@ test("concurrent delivery acceptance is atomic: exactly one partner wins", async
   const conflicts = results.filter((r) => r.status === 409);
 
   assert.equal(successes.length, 1, `expected exactly 1 success, got ${successes.length}: ${JSON.stringify(results.map((r) => r.status))}`);
-  assert.equal(conflicts.length, 2, `expected exactly 2 conflicts, got ${conflicts.length}`);
+  assert.equal(conflicts.length, 2, `expected exactly 2 conflicts, got ${conflicts.length}: ${JSON.stringify(results.map((r) => ({ status: r.status, code: r.json?.error?.code, message: r.json?.error?.message })))}`);
   for (const c of conflicts) {
     assert.equal(c.json.error.code, "ORDER_ALREADY_ASSIGNED");
     assert.match(c.json.error.message, /already been accepted by another delivery partner/i);
@@ -148,7 +159,6 @@ test("concurrent delivery acceptance is atomic: exactly one partner wins", async
   assert.equal(finalOrder.deliveryOfferStatus, "ASSIGNED");
 
   // The two losing partners must not have been left "busy".
-  const { User } = await import("../dist/models.js");
   for (let i = 0; i < 3; i += 1) {
     if (i === winnerIndex) continue;
     const loser = await User.findById(partners[i].user.id).lean();

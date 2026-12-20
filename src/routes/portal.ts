@@ -75,7 +75,7 @@ function serviceOrderToLegacy(o: any, viewer: any) {
   const seesOtp = String(viewer._id) === String(o.customerId);
   const requiredCodeStep = canPartner(viewer)
     ? o.service === "Parcel"
-      ? o.status === "PARTNER_ASSIGNED" ? "PICKUP" : o.status === "IN_TRANSIT" ? "DELIVERY" : null
+      ? o.status === "PARTNER_ASSIGNED" ? "PICKUP" : o.status === "IN_TRANSIT" ? "DELIVERY" : o.status === "RETURNING" ? "RETURN" : null
       : o.service === "Bike Taxi"
         ? o.status === "ARRIVING" ? "START_RIDE" : o.status === "IN_PROGRESS" ? "END_RIDE" : null
         : null
@@ -84,6 +84,7 @@ function serviceOrderToLegacy(o: any, viewer: any) {
   if (!seesOtp) {
     delete details.verificationCode;
     delete details.pickupVerificationCode;
+    delete details.returnCode;
   }
   return {
     id: String(o._id),
@@ -595,7 +596,8 @@ portalRouter.post("/", requireAuth, async (req: AuthedRequest, res) => {
 
         let doc;
         try {
-          doc = await ServiceOrder.create({
+          doc = await mongoose.connection.transaction(async session=>{
+            const [created]=await ServiceOrder.create([{
             reference,
             service,
             vendorId: lines[0].product.vendorId,
@@ -618,12 +620,14 @@ portalRouter.post("/", requireAuth, async (req: AuthedRequest, res) => {
               verificationCode: String(Math.floor(1000 + Math.random() * 9000)),
               reservationIds: reserved.reservations.map((r) => r.reservationId),
             },
+            }],{session});
+            await consumeReservations(reserved.reservations.map((r) => r.reservationId),created._id,session);
+            return created;
           });
         } catch (e) {
           await releaseReservations(reserved.reservations.map((r) => r.reservationId));
           throw e;
         }
-        await consumeReservations(reserved.reservations.map((r) => r.reservationId), doc._id);
         await audit(user, "order.create", "order", String(doc._id), null, { reference, total });
         return res.json(ok(await buildSnapshot(user), "Order placed"));
       }

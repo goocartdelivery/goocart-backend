@@ -2026,6 +2026,7 @@ adminRouter.post("/finance/settlements", async (req: AuthedRequest, res) => {
           commission: rows.reduce((sum: number, row: any) => sum + row.commission, 0), payoutAmount: requestedAmount,
           paymentMethod, paymentReference, notes, paidAt: new Date(), recordedBy: req.user!._id,
         }], { session });
+        await recordSettlement("vendor",settlement,orders,req.user!,session);
       });
     } finally { await session.endSession(); }
     await audit(req, "vendor.settlement.record", "vendor_settlement", String(settlement._id), null, { vendorId, frequency, periodKey, amount: requestedAmount, paymentMethod, paymentReference, orderIds });
@@ -2189,6 +2190,7 @@ adminRouter.post("/finance/partner-settlements", async (req: AuthedRequest, res)
           periodStart: period.start, periodEnd: period.end, orderAllocations: allocations, payoutAmount: amount, paymentMethod,
           paymentReference: String(body.paymentReference ?? "").trim().slice(0, 120) || null, notes: String(body.notes ?? "").trim().slice(0, 500), recordedBy: req.user!._id,
         }], { session });
+        await recordSettlement("partner",settlement,[...food,...services],req.user!,session);
       });
     } finally { await session.endSession(); }
     await audit(req, "partner.settlement.record", "partner_settlement", String(settlement._id), null, { partnerId, frequency, amount, allocations });
@@ -2494,7 +2496,18 @@ adminRouter.post("/campaigns", async (req: AuthedRequest, res) => {
     const scheduledAt = body.scheduledAt ? new Date(String(body.scheduledAt)) : null;
     if (scheduledAt && (Number.isNaN(scheduledAt.getTime()) || scheduledAt.getTime() <= Date.now())) return res.status(400).json(fail("INVALID_SCHEDULE", "Scheduled time must be in the future."));
     if (body.sendNow && scheduledAt) return res.status(400).json(fail("INVALID_SEND_TIME", "Choose send now or schedule for later, not both."));
+    const appType=body.appType??"customer";
+    const tenantId=body.tenantId??null, branchId=body.branchId??null;
+    const cooldownHours=body.cooldownHours??0;
+    if ((appType!=="customer" || tenantId || branchId) && req.user!.role!=="SUPER_ADMIN") return res.status(403).json(fail("FORBIDDEN","Only Super Admin can choose the app or franchise."));
+    if (!["customer","vendor","partner"].includes(appType) || !Number.isInteger(cooldownHours)||cooldownHours<0||cooldownHours>8760 ||
+      (appType!=="customer" && !["ALL","NEW_30_DAYS"].includes(audience)) || (tenantId && audience==="NO_ORDERS") ||
+      (tenantId!=null && (typeof tenantId!=="string" || !tenantId.trim())) || (branchId!=null && (!tenantId || typeof branchId!=="string" || !/^[a-f0-9]{24}$/i.test(branchId))))
+      return res.status(400).json(fail("INVALID_TARGET","Check app, audience, location and cooldown."));
+    const {Tenant,Branch}=await import("../models.js");
+    if ((tenantId && !await Tenant.exists({tenantId,status:"ACTIVE"})) || (branchId && !await Branch.exists({_id:branchId,tenantId,status:"ACTIVE"}))) return res.status(400).json(fail("INVALID_LOCATION","Choose an active franchise and branch."));
     const campaign: any = await PushCampaign.create({
+      tenantId,branchId,appType,cooldownHours,
       title, body: message, audience, imageUrl: String(body.imageUrl ?? "").trim() || null,
       offerTitle: String(body.offerTitle ?? "").trim(), offerDescription: String(body.offerDescription ?? "").trim(),
       offerCode: String(body.offerCode ?? "").trim(), deepLink: String(body.deepLink ?? "").trim(),
@@ -2521,6 +2534,7 @@ adminRouter.patch("/campaigns/:id", async (req: AuthedRequest, res) => {
     const set: Record<string, unknown> = {};
     for (const key of ["title", "body", "imageUrl", "offerTitle", "offerDescription", "offerCode", "deepLink"]) if (body[key] !== undefined) set[key] = body[key];
     if (body.audience !== undefined) {
+      if ((prior.tenantId && body.audience==="NO_ORDERS") || (prior.appType && prior.appType!=="customer" && !["ALL","NEW_30_DAYS"].includes(body.audience))) return res.status(400).json(fail("INVALID_AUDIENCE","Select a compatible audience."));
       if (!PUSH_CAMPAIGN_AUDIENCES.includes(String(body.audience) as any)) return res.status(400).json(fail("INVALID_AUDIENCE", "Choose a supported customer audience."));
       set.audience = body.audience;
     }
@@ -3228,6 +3242,9 @@ adminRouter.delete("/product-categories/:id", async (req: AuthedRequest, res) =>
 });
 
 const productDTO = (p: any) => ({
+  sku:p.sku??null, brand:p.brand??null, barcode:p.barcode??null, lowStock:p.lowStock??null,
+  listingState:p.listingState??"APPROVED",startsAt:p.startsAt??null,endsAt:p.endsAt??null,
+  branchId:p.branchId?String(p.branchId):null,tenantId:p.tenantId??null,
   id: String(p._id),
   service: p.service,
   vendorId: p.vendorId ? String(p.vendorId) : null,
@@ -3261,6 +3278,9 @@ adminRouter.get("/products", async (req, res) => {
       // Empty string = uncategorized / miscellaneous products for that service.
       filter.category = String(req.query.category);
     }
+    if (req.query.sku) filter.sku=String(req.query.sku).trim().toUpperCase();
+    if (req.query.listingState) filter.listingState=String(req.query.listingState);
+    if (req.query.branchId) filter.branchId=String(req.query.branchId);
     const products = await Product.find(filter).sort({ name: 1 }).lean();
     res.json(ok({ products: products.map(productDTO) }));
   } catch (e) {
@@ -3461,7 +3481,7 @@ const bannerDTO = (b: any) => {
     giftRestaurantIds: (b.giftRestaurantIds?.length ? b.giftRestaurantIds : (b.giftTiers ?? []).flatMap((tier: any) => (tier.gifts ?? []).map((gift: any) => gift.restaurantId))).map(String),
     giftTiers: (b.giftTiers ?? []).map((tier: any) => ({
       minimumOrder: Number(tier.minimumOrder),
-      bottleSizeMl: Number(tier.bottleSizeMl),
+      bottleSizeMl: Number(tier.bottleSizeMl), quantity: tier.quantity ?? 1,
       gifts: (tier.gifts ?? []).map((gift: any) => ({ restaurantId: String(gift.restaurantId), foodItemId: String(gift.foodItemId), variantKey: gift.variantKey ?? null })),
     })),
     ...deal,
@@ -3507,13 +3527,14 @@ function parseBannerOfferItems(raw: unknown, productIds: string[], requireAll: b
   return { items };
 }
 
+import { validateGiftTiers } from "../lib/gifts.js";
+import { recordSettlement } from "./financeOperations.js";
 async function parseFoodGiftTiers(raw: unknown, rawRestaurantIds: unknown, requireRestaurants = false) {
-  if (!Array.isArray(raw) || raw.length !== 3) throw new Error("Configure all three drink sizes: 250 ml, 500 ml and 1 L.");
-  const expectedSizes = [250, 500, 1000];
-  const tiers = raw.map((value: any, index) => {
+  if (!Array.isArray(raw)) throw new Error("Configure a reward tier.");
+  validateGiftTiers(raw);
+  const tiers = raw.map((value: any) => {
     const minimumOrder = Number(value?.minimumOrder);
     const bottleSizeMl = Number(value?.bottleSizeMl);
-    if (bottleSizeMl !== expectedSizes[index]) throw new Error("Drink tiers must be ordered as 250 ml, 500 ml and 1 L.");
     if (!Number.isFinite(minimumOrder) || minimumOrder < 1) throw new Error("Each drink tier needs a valid minimum order amount.");
     const gifts = Array.isArray(value?.gifts) ? value.gifts.map((gift: any) => ({
       restaurantId: String(gift?.restaurantId ?? "").trim(),
@@ -3522,9 +3543,8 @@ async function parseFoodGiftTiers(raw: unknown, rawRestaurantIds: unknown, requi
     })) : [];
     if (gifts.some((gift: any) => !/^[a-f\d]{24}$/i.test(gift.restaurantId) || !/^[a-f\d]{24}$/i.test(gift.foodItemId))) throw new Error("Choose a valid menu item for each restaurant and drink size.");
     if (new Set(gifts.map((gift: any) => gift.restaurantId)).size !== gifts.length) throw new Error("A restaurant can have only one gift item per drink size.");
-    return { minimumOrder: Math.round(minimumOrder), bottleSizeMl, gifts };
+    return { minimumOrder, bottleSizeMl, quantity:value.quantity??1, gifts };
   });
-  if (!(tiers[0].minimumOrder < tiers[1].minimumOrder && tiers[1].minimumOrder < tiers[2].minimumOrder)) throw new Error("Minimum order amounts must increase with drink size.");
   const explicitIds = Array.isArray(rawRestaurantIds) ? rawRestaurantIds.map((id) => String(id ?? "").trim()).filter(Boolean) : [];
   const restaurantIds = [...new Set(explicitIds.length ? explicitIds : tiers.flatMap((tier: any) => tier.gifts.map((gift: any) => gift.restaurantId)))];
   if (restaurantIds.some((id) => !/^[a-f\d]{24}$/i.test(id))) throw new Error("Choose valid restaurants for this offer.");
