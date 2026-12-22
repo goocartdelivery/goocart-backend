@@ -234,7 +234,11 @@ catalogRouter.get("/restaurants", async (req, res) => {
     ]));
       let restaurants = rows
         .map((row: any) => toRestaurantDTO(row, customerLocation))
-        .filter((row: any) => { const radius = validServiceRadiusKm(row.serviceRadiusKm); return radius !== null && row.distanceKm !== null && row.distanceKm <= radius; })
+        .filter((row: any) => {
+          const configuredRadius = validServiceRadiusKm(row.serviceRadiusKm);
+          const radius = configuredRadius ?? 10;
+          return row.distanceKm !== null && row.distanceKm <= radius;
+        })
         .filter((row: any) => !req.query.minRating || row.rating >= Number(req.query.minRating))
         .filter((row: any) => !req.query.maxDeliveryMinutes || row.deliveryTimeMax <= Number(req.query.maxDeliveryMinutes));
       restaurants = restaurants.sort((a: any, b: any) => (a.distanceKm ?? Number.POSITIVE_INFINITY) - (b.distanceKm ?? Number.POSITIVE_INFINITY));
