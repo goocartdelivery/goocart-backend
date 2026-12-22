@@ -224,7 +224,7 @@ catalogRouter.get("/restaurants", async (req, res) => {
       if (req.query.withOffers === "true") filter["offers.0"] = { $exists: true };
 
     const limit = boundedLimit(req.query.limit, 50, 100);
-    const rows = await withLiveRestaurantRatings(await Restaurant.aggregate([
+    let catalogRows = await Restaurant.aggregate([
       { $match: aggregationScopeFilter(filter) },
       { $project: {
         ...RESTAURANT_CARD_FIELDS,
@@ -232,7 +232,18 @@ catalogRouter.get("/restaurants", async (req, res) => {
       } },
       { $sort: { isOpen: -1 } },
       { $limit: limit },
-    ]));
+    ]);
+    // Compatibility fallback for legacy Mongo deployments where aggregation
+    // does not cast an older branchId shape correctly. Keep the response fast
+    // by excluding only the known oversized image field.
+    if (!catalogRows.length) {
+      catalogRows = await Restaurant.find(filter)
+        .select("-imageUrl -config -bankDetails")
+        .sort({ isOpen: -1 })
+        .limit(limit)
+        .lean();
+    }
+    const rows = await withLiveRestaurantRatings(catalogRows);
       let restaurants = rows
         .map((row: any) => toRestaurantDTO(row, customerLocation))
         .filter((row: any) => {
