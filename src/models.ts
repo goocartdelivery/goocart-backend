@@ -1052,6 +1052,7 @@ const restaurantSchema = new Schema(
 );
 // Backs the catalog search endpoint.
 restaurantSchema.index({ name: "text", cuisines: "text" });
+restaurantSchema.index({ tenantId: 1, branchId: 1, status: 1, isOpen: -1 });
 
 const variantSchema = new Schema({ key: { type: String, required: true }, name: String, price: Number, sortOrder: { type: Number, default: 0 } }, { _id: false });
 const addonSchema = new Schema({ key: { type: String, required: true }, name: String, price: Number }, { _id: false });
@@ -1090,6 +1091,7 @@ const foodItemSchema = new Schema(
   opts,
 );
 foodItemSchema.index({ name: "text" });
+foodItemSchema.index({ tenantId: 1, branchId: 1, restaurantId: 1, available: 1, bestseller: -1 });
 
 const COUPON_SERVICES = ["Food", "Grocery", "Vegetables", "Mart", "Medicine", "Meat", "Bike Taxi", "Parcel"] as const;
 const COUPON_TYPES = ["PERCENT", "FLAT", "FREE_DELIVERY", "FREE_ITEM", "FIXED_FARE"] as const;
@@ -1462,6 +1464,7 @@ const productSchema = new Schema(
   opts,
 );
 productSchema.index({ service: 1, category: 1 });
+productSchema.index({ tenantId: 1, branchId: 1, service: 1, available: 1 });
 productSchema.index({tenantId:1,branchId:1,vendorId:1,sku:1},{unique:true,partialFilterExpression:{sku:{$type:"string"}}});
 
 // Admin-managed product subcategories, including empty shelves and artwork.

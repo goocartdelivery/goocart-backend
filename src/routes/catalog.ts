@@ -9,6 +9,67 @@ import { CustomerLocationError, customerBranchScopeFilter, withCustomerLocationS
 import { validServiceRadiusKm } from "../lib/serviceability.js";
 
 export const catalogRouter = Router();
+
+type CatalogCacheEntry = { expiresAt: number; body: unknown };
+const restaurantListCache = new Map<string, CatalogCacheEntry>();
+const RESTAURANT_CACHE_TTL_MS = 30_000;
+const RESTAURANT_CACHE_MAX_ENTRIES = 100;
+
+function restaurantCacheKey(req: any): string {
+  return [
+    req.originalUrl,
+    req.get?.("x-goocart-branch") ?? "",
+    req.get?.("x-goocart-service") ?? "",
+    req.user?.tenantId ?? "public",
+    (req.user?.assignedBranchIds ?? []).join(","),
+  ].join("|");
+}
+
+function cacheRestaurantList(key: string, body: unknown): void {
+  if (restaurantListCache.size >= RESTAURANT_CACHE_MAX_ENTRIES) {
+    const oldest = restaurantListCache.keys().next().value;
+    if (oldest) restaurantListCache.delete(oldest);
+  }
+  restaurantListCache.set(key, { expiresAt: Date.now() + RESTAURANT_CACHE_TTL_MS, body });
+}
+
+// Catalog cards only need these fields.  Legacy records occasionally contain
+// base64/blob data in imageUrl; returning that value makes a small restaurant
+// list take ~20 seconds.  The aggregation projection below drops anything
+// that is not a normal-sized URL while preserving valid S3/HTTP URLs.
+const RESTAURANT_CARD_FIELDS = {
+  _id: 1, name: 1, rating: 1, ratingCount: 1, foodRating: 1,
+  foodRatingCount: 1, cuisines: 1, deliveryTimeMin: 1, deliveryTimeMax: 1,
+  priceForOne: 1, priceForTwo: 1, vegOnly: 1, isOpen: 1, area: 1,
+  address: 1, latitude: 1, longitude: 1, locationSource: 1,
+  locationCapturedAt: 1, manualOrderAcceptance: 1, autoAcceptanceMode: 1,
+  temporaryBusyMode: 1, maxSimultaneousOrders: 1, maximumQueue: 1, serviceRadiusKm: 1, status: 1,
+  imageUrl: {
+    $cond: [
+      { $eq: [{ $type: "$imageUrl" }, "string"] },
+      { $cond: [{ $lte: [{ $strLenBytes: "$imageUrl" }, 2048] }, "$imageUrl", null] },
+      null,
+    ],
+  },
+};
+
+const FOOD_CARD_FIELDS = {
+  _id: 1, restaurantId: 1, categoryKey: 1, name: 1, description: 1,
+  price: 1, discountPercent: 1, veg: 1, rating: 1, ratingCount: 1,
+  bestseller: 1, available: 1, variants: 1, addonGroups: 1,
+  imageUrl: {
+    $cond: [
+      { $eq: [{ $type: "$imageUrl" }, "string"] },
+      { $cond: [{ $lte: [{ $strLenBytes: "$imageUrl" }, 2048] }, "$imageUrl", null] },
+      null,
+    ],
+  },
+};
+
+function boundedLimit(value: unknown, fallback: number, maximum: number): number {
+  const parsed = Number(value);
+  return Number.isFinite(parsed) && parsed > 0 ? Math.min(Math.floor(parsed), maximum) : fallback;
+}
 const allowAdminCatalogWithoutLocation = (req: any) => ["SUPER_ADMIN", "FRANCHISE_ADMIN", "BRANCH_ADMIN"].includes(String(req.user?.role ?? ""));
 
 function storedImageUrl(value: any): string | null {
@@ -127,6 +188,13 @@ function toFoodItemDTO(f: any) {
 
 catalogRouter.get("/restaurants", async (req, res) => {
   try {
+    const cacheKey = restaurantCacheKey(req);
+    const cached = restaurantListCache.get(cacheKey);
+    if (cached && cached.expiresAt > Date.now()) {
+      res.set("Cache-Control", "public, max-age=30, stale-while-revalidate=30");
+      return res.json(cached.body);
+    }
+    if (cached) restaurantListCache.delete(cacheKey);
     const customerLocation = customerLocationFromQuery(req.query as Record<string, unknown>);
     return await withCustomerLocationScope("FOOD", customerLocation, async () => {
       const q = String(req.query.q ?? "").trim();
@@ -137,14 +205,26 @@ catalogRouter.get("/restaurants", async (req, res) => {
       if (req.query.cuisine) filter.cuisines = { $regex: escapeRegex(String(req.query.cuisine)), $options: "i" };
       if (req.query.withOffers === "true") filter["offers.0"] = { $exists: true };
 
-      const rows = await withLiveRestaurantRatings(await Restaurant.find(filter).sort({ isOpen: -1 }).lean());
+    const limit = boundedLimit(req.query.limit, 50, 100);
+    const rows = await withLiveRestaurantRatings(await Restaurant.aggregate([
+      { $match: filter },
+      { $project: {
+        ...RESTAURANT_CARD_FIELDS,
+        ...(req.query.withOffers === "true" ? { offers: 1 } : {}),
+      } },
+      { $sort: { isOpen: -1 } },
+      { $limit: limit },
+    ]));
       let restaurants = rows
         .map((row: any) => toRestaurantDTO(row, customerLocation))
         .filter((row: any) => { const radius = validServiceRadiusKm(row.serviceRadiusKm); return radius !== null && row.distanceKm !== null && row.distanceKm <= radius; })
         .filter((row: any) => !req.query.minRating || row.rating >= Number(req.query.minRating))
         .filter((row: any) => !req.query.maxDeliveryMinutes || row.deliveryTimeMax <= Number(req.query.maxDeliveryMinutes));
       restaurants = restaurants.sort((a: any, b: any) => (a.distanceKm ?? Number.POSITIVE_INFINITY) - (b.distanceKm ?? Number.POSITIVE_INFINITY));
-      res.json(ok({ restaurants }));
+    const body = ok({ restaurants });
+    cacheRestaurantList(cacheKey, body);
+    res.set("Cache-Control", "public, max-age=30, stale-while-revalidate=30");
+    res.json(body);
     }, allowAdminCatalogWithoutLocation(req));
   } catch (e) {
     if (e instanceof CustomerLocationError) return res.status(e.code === "LOCATION_REQUIRED" ? 400 : 409).json(fail(e.code, e.message));
@@ -155,22 +235,41 @@ catalogRouter.get("/restaurants", async (req, res) => {
 
 catalogRouter.get("/restaurants/:id", async (req, res) => {
   try {
+    const cacheKey = `detail|${restaurantCacheKey(req)}`;
+    const cached = restaurantListCache.get(cacheKey);
+    if (cached && cached.expiresAt > Date.now()) {
+      res.set("Cache-Control", "public, max-age=30, stale-while-revalidate=30");
+      return res.json(cached.body);
+    }
+    if (cached) restaurantListCache.delete(cacheKey);
     const customerLocation = customerLocationFromQuery(req.query as Record<string, unknown>);
     return await withCustomerLocationScope("FOOD", customerLocation, async () => {
-      const foundRestaurant = await Restaurant.findOne({ ...customerBranchScopeFilter(), _id: req.params.id, status: "ACTIVE" }).lean().catch(() => null);
+      const [foundRestaurant] = await Restaurant.aggregate([
+        { $match: { ...customerBranchScopeFilter(), _id: req.params.id, status: "ACTIVE" } },
+        { $project: { ...RESTAURANT_CARD_FIELDS, categories: 1, offers: 1, serviceRadiusKm: 1 } },
+        { $limit: 1 },
+      ]).catch(() => [] as any[]);
       if (!foundRestaurant) return res.status(404).json(fail("RESTAURANT_NOT_FOUND", "Restaurant not found"));
       const [restaurant] = await withLiveRestaurantRatings([foundRestaurant]);
       const dto = toRestaurantDTO(restaurant, customerLocation);
       const radius = validServiceRadiusKm((restaurant as any).serviceRadiusKm);
       if (radius === null || dto.distanceKm === null || dto.distanceKm > radius) return res.status(404).json(fail("RESTAURANT_UNAVAILABLE", "This restaurant does not deliver to your location."));
 
-      const items = await FoodItem.find({ ...customerBranchScopeFilter(), restaurantId: restaurant._id, available: true }).sort({ bestseller: -1, name: 1 }).lean();
+      const items = await FoodItem.aggregate([
+        { $match: { ...customerBranchScopeFilter(), restaurantId: restaurant._id, available: true } },
+        { $project: FOOD_CARD_FIELDS },
+        { $sort: { bestseller: -1, name: 1 } },
+        { $limit: 100 },
+      ]);
       const categories = (restaurant.categories ?? [])
       .slice()
       .sort((a: any, b: any) => a.sortOrder - b.sortOrder)
       .map((c: any) => ({ id: c.key, name: c.name }));
 
-      res.json(ok({ restaurant: dto, categories, items: items.map(toFoodItemDTO) }));
+      const body = ok({ restaurant: dto, categories, items: items.map(toFoodItemDTO) });
+      cacheRestaurantList(cacheKey, body);
+      res.set("Cache-Control", "public, max-age=30, stale-while-revalidate=30");
+      res.json(body);
     }, allowAdminCatalogWithoutLocation(req));
   } catch (e) {
     if (e instanceof CustomerLocationError) return res.status(e.code === "LOCATION_REQUIRED" ? 400 : 409).json(fail(e.code, e.message));
@@ -190,11 +289,14 @@ catalogRouter.get("/search", async (req, res) => {
     // hanging until the mobile client aborts with a TIMEOUT redbox.
     const scope = customerBranchScopeFilter();
     const [restaurants, items] = await Promise.all([
-      Restaurant.find({ ...scope, status: "ACTIVE", $or: [{ name: { $regex: escapeRegex(q), $options: "i" } }, { cuisines: { $regex: escapeRegex(q), $options: "i" } }] })
-        .limit(24)
-        .maxTimeMS(8000)
-        .lean(),
-      FoodItem.find({ ...scope, name: { $regex: escapeRegex(q), $options: "i" } }).sort({ bestseller: -1 }).limit(40).maxTimeMS(8000).lean(),
+      Restaurant.aggregate([
+        { $match: { ...scope, status: "ACTIVE", $or: [{ name: { $regex: escapeRegex(q), $options: "i" } }, { cuisines: { $regex: escapeRegex(q), $options: "i" } }] } },
+        { $project: RESTAURANT_CARD_FIELDS },
+        { $limit: 24 },
+      ]).option({ maxTimeMS: 8000 }),
+      FoodItem.find({ ...scope, name: { $regex: escapeRegex(q), $options: "i" } })
+        .select("_id restaurantId categoryKey name description price discountPercent veg rating ratingCount bestseller available variants addonGroups imageUrl")
+        .sort({ bestseller: -1 }).limit(40).maxTimeMS(8000).lean(),
     ]);
 
     // One lookup for the restaurant names the matched dishes belong to.
@@ -253,8 +355,14 @@ catalogRouter.get("/dishes", async (req, res) => {
 
     const scope = customerBranchScopeFilter();
     const [restaurants, items] = await Promise.all([
-      Restaurant.find({ ...scope, status: "ACTIVE", $or: [{ name: regex }, { cuisines: regex }] }).lean(),
-      FoodItem.find({ ...scope, $or: [{ name: regex }, { description: regex }], available: true }).sort({ bestseller: -1, rating: -1 }).limit(80).lean(),
+      Restaurant.aggregate([
+        { $match: { ...scope, status: "ACTIVE", $or: [{ name: regex }, { cuisines: regex }] } },
+        { $project: RESTAURANT_CARD_FIELDS },
+        { $limit: 24 },
+      ]).option({ maxTimeMS: 8000 }),
+      FoodItem.find({ ...scope, $or: [{ name: regex }, { description: regex }], available: true })
+        .select("_id restaurantId categoryKey name description price discountPercent veg rating ratingCount bestseller available variants addonGroups imageUrl")
+        .sort({ bestseller: -1, rating: -1 }).limit(80).lean(),
     ]);
 
     const liveRestaurants = await withLiveRestaurantRatings(restaurants as any[]);
