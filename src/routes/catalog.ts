@@ -1,4 +1,5 @@
 import { Router } from "express";
+import { Types } from "mongoose";
 import { Banner, Coupon, FoodItem, Product, Restaurant } from "../models.js";
 import { ok, fail, escapeRegex } from "../lib/http.js";
 import { getPricingSettings } from "../lib/pricingSettings.js";
@@ -69,6 +70,22 @@ const FOOD_CARD_FIELDS = {
 function boundedLimit(value: unknown, fallback: number, maximum: number): number {
   const parsed = Number(value);
   return Number.isFinite(parsed) && parsed > 0 ? Math.min(Math.floor(parsed), maximum) : fallback;
+}
+
+// Mongoose casts branchId strings for find(), but aggregation pipelines do
+// not. Convert the scoped branch IDs before using a $match pipeline.
+function aggregationScopeFilter(filter: Record<string, any>): Record<string, any> {
+  const branchIds = filter.branchId?.$in;
+  if (!Array.isArray(branchIds)) return filter;
+  return {
+    ...filter,
+    branchId: {
+      ...filter.branchId,
+      $in: branchIds
+        .filter((value: unknown) => Types.ObjectId.isValid(String(value)))
+        .map((value: unknown) => new Types.ObjectId(String(value))),
+    },
+  };
 }
 const allowAdminCatalogWithoutLocation = (req: any) => ["SUPER_ADMIN", "FRANCHISE_ADMIN", "BRANCH_ADMIN"].includes(String(req.user?.role ?? ""));
 
@@ -207,7 +224,7 @@ catalogRouter.get("/restaurants", async (req, res) => {
 
     const limit = boundedLimit(req.query.limit, 50, 100);
     const rows = await withLiveRestaurantRatings(await Restaurant.aggregate([
-      { $match: filter },
+      { $match: aggregationScopeFilter(filter) },
       { $project: {
         ...RESTAURANT_CARD_FIELDS,
         ...(req.query.withOffers === "true" ? { offers: 1 } : {}),
@@ -245,7 +262,7 @@ catalogRouter.get("/restaurants/:id", async (req, res) => {
     const customerLocation = customerLocationFromQuery(req.query as Record<string, unknown>);
     return await withCustomerLocationScope("FOOD", customerLocation, async () => {
       const [foundRestaurant] = await Restaurant.aggregate([
-        { $match: { ...customerBranchScopeFilter(), _id: req.params.id, status: "ACTIVE" } },
+        { $match: { ...aggregationScopeFilter(customerBranchScopeFilter()), _id: new Types.ObjectId(req.params.id), status: "ACTIVE" } },
         { $project: { ...RESTAURANT_CARD_FIELDS, categories: 1, offers: 1, serviceRadiusKm: 1 } },
         { $limit: 1 },
       ]).catch(() => [] as any[]);
@@ -256,7 +273,7 @@ catalogRouter.get("/restaurants/:id", async (req, res) => {
       if (radius === null || dto.distanceKm === null || dto.distanceKm > radius) return res.status(404).json(fail("RESTAURANT_UNAVAILABLE", "This restaurant does not deliver to your location."));
 
       const items = await FoodItem.aggregate([
-        { $match: { ...customerBranchScopeFilter(), restaurantId: restaurant._id, available: true } },
+        { $match: { ...aggregationScopeFilter(customerBranchScopeFilter()), restaurantId: restaurant._id, available: true } },
         { $project: FOOD_CARD_FIELDS },
         { $sort: { bestseller: -1, name: 1 } },
         { $limit: 100 },
@@ -290,7 +307,7 @@ catalogRouter.get("/search", async (req, res) => {
     const scope = customerBranchScopeFilter();
     const [restaurants, items] = await Promise.all([
       Restaurant.aggregate([
-        { $match: { ...scope, status: "ACTIVE", $or: [{ name: { $regex: escapeRegex(q), $options: "i" } }, { cuisines: { $regex: escapeRegex(q), $options: "i" } }] } },
+        { $match: { ...aggregationScopeFilter(scope), status: "ACTIVE", $or: [{ name: { $regex: escapeRegex(q), $options: "i" } }, { cuisines: { $regex: escapeRegex(q), $options: "i" } }] } },
         { $project: RESTAURANT_CARD_FIELDS },
         { $limit: 24 },
       ]).option({ maxTimeMS: 8000 }),
@@ -356,7 +373,7 @@ catalogRouter.get("/dishes", async (req, res) => {
     const scope = customerBranchScopeFilter();
     const [restaurants, items] = await Promise.all([
       Restaurant.aggregate([
-        { $match: { ...scope, status: "ACTIVE", $or: [{ name: regex }, { cuisines: regex }] } },
+        { $match: { ...aggregationScopeFilter(scope), status: "ACTIVE", $or: [{ name: regex }, { cuisines: regex }] } },
         { $project: RESTAURANT_CARD_FIELDS },
         { $limit: 24 },
       ]).option({ maxTimeMS: 8000 }),
