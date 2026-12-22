@@ -6,7 +6,7 @@ import { MongoMemoryServer } from "mongodb-memory-server";
 // way only a redeploy could change — admin edits must take effect on the
 // very next order priced.
 test("admin controls platform pricing, restaurant offers, and coupons end to end", async (t) => {
-  const mongo = await MongoMemoryServer.create();
+  const mongo = await MongoMemoryServer.create({ instance: { launchTimeout: 30_000 } });
   process.env.MONGODB_URI = mongo.getUri();
   process.env.MONGODB_DB = "goocart-pricing-test";
   process.env.AWS_LAMBDA_FUNCTION_NAME = "test";
@@ -139,6 +139,22 @@ test("admin controls platform pricing, restaurant offers, and coupons end to end
   assert.deepEqual(mealOffer.targetRestaurantNames, ["Pricing Kitchen"]);
   assert.deepEqual(mealOffer.targetFoodItemNames, ["Pricing Meal"]);
   assert.equal(mealOffer.showOnHome, true);
+
+  const futureStart = await request("/api/v1/admin/coupons", {
+    token: admin.token,
+    method: "POST",
+    body: { code: "FUTURE10", type: "FLAT", value: 10, startsAt: new Date(Date.now() + 60_000).toISOString() },
+  });
+  assert.equal(futureStart.status, 200, JSON.stringify(futureStart.json));
+  const pastEnd = await request("/api/v1/admin/coupons", {
+    token: admin.token,
+    method: "POST",
+    body: { code: "PAST10", type: "FLAT", value: 10, endsAt: new Date(Date.now() - 60_000).toISOString() },
+  });
+  assert.equal(pastEnd.status, 200, JSON.stringify(pastEnd.json));
+  const scheduledOffers = await request("/api/v1/catalog/coupons");
+  assert.equal(scheduledOffers.json.data.coupons.some((coupon) => coupon.code === "FUTURE10"), false, "future coupons should not be listed yet");
+  assert.equal(scheduledOffers.json.data.coupons.some((coupon) => coupon.code === "PAST10"), false, "expired coupons should not be listed");
 
   const otherRestaurant = await Restaurant.create({
     slug: "other-kitchen", name: "Other Kitchen", area: "Test Area", isOpen: true,

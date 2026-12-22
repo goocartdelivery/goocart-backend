@@ -7,7 +7,7 @@ import { MongoMemoryServer } from "mongodb-memory-server";
 // backend; and a vendor-user's own CAN_ACCEPT_ORDER permission separately
 // controls WHO on that vendor's team may press Accept.
 test("manual vs auto vendor acceptance, and per-user accept permission", async (t) => {
-  const mongo = await MongoMemoryServer.create();
+  const mongo = await MongoMemoryServer.create({ instance: { launchTimeout: 30_000 } });
   process.env.MONGODB_URI = mongo.getUri();
   process.env.MONGODB_DB = "goocart-acceptance-test";
   process.env.AWS_LAMBDA_FUNCTION_NAME = "test";

@@ -9,6 +9,7 @@ import { runWithTenantScope } from "./tenantContext.js";
 import { getCurrentBusinessConfig } from "./pricingSettings.js";
 import { getPartnerRatingSummaries } from "./ratings.js";
 import { getPartnerWorkload, hasPartnerCapacity, refreshPartnerBusy, withPartnerCapacityLock } from "./partnerCapacity.js";
+import { partnerCanAccessServiceJob } from "./partnerEligibility.js";
 
 // Configurable via env so ops can tune without a redeploy of business logic.
 export const OFFER_TIMEOUT_SECONDS = Number(process.env.DELIVERY_OFFER_TIMEOUT_SECONDS) || 30;
@@ -58,7 +59,7 @@ type ScoredPartner = {
   scoreBreakdown: Record<string, number>;
 };
 
-async function eligiblePartnersNear(latitude: number, longitude: number, radiusKm: number, excludeIds: string[] = [], settings?: AutomationSettings): Promise<ScoredPartner[]> {
+async function eligiblePartnersNear(latitude: number, longitude: number, radiusKm: number, excludeIds: string[] = [], settings?: AutomationSettings, scope?: { tenantId?: string | null; branchId?: unknown; service?: string }): Promise<ScoredPartner[]> {
   if (!isValidCoordinate(latitude, longitude)) return [];
   const automation = settings ?? (await getAutomationSettings());
   const maxDistanceMeters = radiusKm * 1000;
@@ -98,6 +99,10 @@ async function eligiblePartnersNear(latitude: number, longitude: number, radiusK
         partnerOnline: 1,
         partnerBusy: 1,
         partnerLastAssignedAt: 1,
+        partnerAllowedServices: 1,
+        tenantId: 1,
+        branchId: 1,
+        assignedBranchIds: 1,
       },
     },
   ]);
@@ -106,8 +111,9 @@ async function eligiblePartnersNear(latitude: number, longitude: number, radiusK
     getPartnerRatingSummaries(raw.map((partner: any) => partner._id)),
     Promise.all(raw.map((partner: any) => getPartnerWorkload(partner._id))),
   ]);
+  const workType = scope?.service === "Parcel" ? "PARCEL" : scope?.service === "Bike Taxi" ? "RIDE" : "FOOD";
   return raw
-    .filter((_partner: any, index: number) => hasPartnerCapacity(workloads[index], "FOOD", automation.dispatch.maxConcurrentFoodOrders))
+    .filter((partner: any, index: number) => Boolean(scope?.branchId) && partnerCanAccessServiceJob(partner, { service: scope?.service ?? "Food", tenantId: scope?.tenantId, branchId: scope?.branchId }) && hasPartnerCapacity(workloads[index], workType, automation.dispatch.maxConcurrentFoodOrders))
     .map((partner: any) => {
       const distanceKm = Math.round((partner.distanceMeters / 1000) * 100) / 100;
       const rating = ratingSummaries.get(String(partner._id))?.rating ?? 0;
@@ -184,7 +190,7 @@ export async function broadcastDeliveryOffer(orderId: unknown, attempt = 1, radi
   const settings: AutomationSettings = { ...baseSettings, dispatch: { ...baseSettings.dispatch, ...dispatchOverride } };
   if (attempt === 1) radiusKm = settings.dispatch.initialRadiusKm;
   const nearby = await runWithTenantScope(scope,
-    () => eligiblePartnersNear(order.restaurantLatitude, order.restaurantLongitude, radiusKm, [], settings));
+    () => eligiblePartnersNear(order.restaurantLatitude, order.restaurantLongitude, radiusKm, [], settings, { tenantId: order.tenantId ?? null, branchId: order.branchId ?? null }));
 
   if (!nearby.length) {
     if (attempt >= settings.dispatch.maxOfferAttempts) {
@@ -251,12 +257,13 @@ export async function broadcastDeliveryOffer(orderId: unknown, attempt = 1, radi
 /** Heads-up notification while the restaurant prepares; actionable offers still start at READY_FOR_PICKUP. */
 export async function notifyNearbyPartnersOrderAccepted(order: {
   _id: unknown; orderNumber: string; restaurantName?: string | null; restaurantLatitude: number; restaurantLongitude: number;
+  tenantId?: string | null; branchId?: unknown;
   predictedReadyAt?: Date | null;
 }): Promise<void> {
   const automation = await getAutomationSettings();
   const nearby = await eligiblePartnersNear(
     Number(order.restaurantLatitude), Number(order.restaurantLongitude),
-    automation.dispatch.initialRadiusKm, [], automation,
+    automation.dispatch.initialRadiusKm, [], automation, { tenantId: order.tenantId ?? null, branchId: order.branchId ?? null, service: "Food" },
   );
   const readyInMinutes = order.predictedReadyAt
     ? Math.max(0, Math.ceil((new Date(order.predictedReadyAt).getTime() - Date.now()) / 60_000))
@@ -287,6 +294,7 @@ export async function notifyNearbyPartnersOrderAccepted(order: {
 /** Notify nearby online partners about immediately claimable ride, parcel, or store jobs. */
 export async function notifyNearbyPartnersServiceJob(job: {
   _id: unknown; reference: string; service: string; total: number;
+  tenantId?: string | null; branchId?: unknown;
   details?: Record<string, any>;
 }): Promise<void> {
   const details = job.details ?? {};
@@ -297,7 +305,8 @@ export async function notifyNearbyPartnersServiceJob(job: {
     return;
   }
   const automation = await getAutomationSettings();
-  const nearby = await eligiblePartnersNear(latitude, longitude, automation.dispatch.initialRadiusKm, [], automation);
+  const scope = { tenantId: job.tenantId ?? null, branchId: job.branchId ?? null, service: job.service };
+  const nearby = await eligiblePartnersNear(latitude, longitude, automation.dispatch.initialRadiusKm, [], automation, scope);
   for (const { partner, distanceKm, etaToStoreMinutes } of nearby) {
     const data = {
       type: "SERVICE_JOB_AVAILABLE",
@@ -377,6 +386,9 @@ export type ClaimResult =
  */
 async function claimDeliveryForPartner(orderId: string, partner: { _id: unknown; name: string; status: string; partnerApprovalStatus?: string; partnerOnline?: boolean; partnerBusy?: boolean; currentLatitude?: number | null; currentLongitude?: number | null; locationUpdatedAt?: Date | string | null }): Promise<ClaimResult> {
   if (!isPartnerEligible(partner as any)) return { ok: false, code: "PARTNER_NOT_ELIGIBLE" };
+  const orderScope: any = await Order.findById(orderId, { tenantId: 1, branchId: 1 }).lean();
+  if (!orderScope) return { ok: false, code: "ORDER_NOT_FOUND" };
+  if (!partnerCanAccessServiceJob(partner, { ...orderScope, service: "Food" })) return { ok: false, code: "PARTNER_NOT_ELIGIBLE" };
   const locationAge = partner.locationUpdatedAt ? Date.now() - new Date(partner.locationUpdatedAt).getTime() : Infinity;
   if (!isValidCoordinate(partner.currentLatitude, partner.currentLongitude) || !Number.isFinite(locationAge) || locationAge < -10_000 || locationAge > PARTNER_LOCATION_MAX_AGE_MS) {
     return { ok: false, code: "PARTNER_LOCATION_STALE" };
@@ -438,7 +450,7 @@ async function claimDeliveryForPartner(orderId: string, partner: { _id: unknown;
 
 export async function claimDelivery(orderId: string, partner: Parameters<typeof claimDeliveryForPartner>[1]): Promise<ClaimResult> {
   const reservation = await withPartnerCapacityLock(partner._id, async (latestPartner) =>
-    claimDeliveryForPartner(orderId, { ...partner, name: latestPartner.name, status: latestPartner.status, partnerApprovalStatus: latestPartner.partnerApprovalStatus, partnerOnline: latestPartner.partnerOnline }),
+    claimDeliveryForPartner(orderId, { ...partner, ...latestPartner, name: latestPartner.name, status: latestPartner.status, partnerApprovalStatus: latestPartner.partnerApprovalStatus, partnerOnline: latestPartner.partnerOnline }),
   );
   if (!reservation.acquired) return { ok: false, code: "PARTNER_CAPACITY_BUSY" };
   return reservation.value;
@@ -477,6 +489,8 @@ async function adminAssignPartnerForPartner(
   actorId: unknown,
 ): Promise<ClaimResult> {
   if (!isPartnerEligible(partner as any)) return { ok: false, code: "PARTNER_NOT_ELIGIBLE" };
+  const scopeOrder: any = await Order.findById(orderId, { tenantId: 1, branchId: 1 }).lean();
+  if (!scopeOrder || !partnerCanAccessServiceJob(partner, { ...scopeOrder, service: "Food" })) return { ok: false, code: "PARTNER_NOT_ELIGIBLE" };
 
   const [workload, automation] = await Promise.all([getPartnerWorkload(partner._id), getAutomationSettings()]);
   if (!hasPartnerCapacity(workload, "FOOD", automation.dispatch.maxConcurrentFoodOrders)) return { ok: false, code: "PARTNER_CAPACITY_REACHED" };
@@ -558,8 +572,17 @@ export async function adminAssignPartner(
 }
 
 export async function restaurantEligiblePartnersCount(restaurantId: unknown): Promise<number> {
-  const restaurant: any = await Restaurant.findById(restaurantId, { latitude: 1, longitude: 1, serviceRadiusKm: 1 }).lean();
+  const restaurant: any = await Restaurant.findById(restaurantId, { latitude: 1, longitude: 1, serviceRadiusKm: 1, tenantId: 1, branchId: 1 }).lean();
   if (!restaurant) return 0;
-  const nearby = await eligiblePartnersNear(restaurant.latitude, restaurant.longitude, restaurant.serviceRadiusKm ?? INITIAL_RADIUS_KM);
+  const radiusKm = Number(restaurant.serviceRadiusKm);
+  if (!Number.isFinite(radiusKm) || radiusKm <= 0) return 0;
+  const nearby = await eligiblePartnersNear(
+    restaurant.latitude,
+    restaurant.longitude,
+    radiusKm,
+    [],
+    undefined,
+    { tenantId: restaurant.tenantId ?? null, branchId: restaurant.branchId, service: "Food" },
+  );
   return nearby.length;
 }

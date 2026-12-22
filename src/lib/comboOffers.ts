@@ -1,5 +1,6 @@
 import mongoose from "mongoose";
 import { ComboOffer, Product } from "../models.js";
+import { currentTenantScope } from "./tenantContext.js";
 
 export type ComboOfferItemInput = {
   productId: string;
@@ -11,10 +12,18 @@ export type ComboOfferItemInput = {
 
 export function isComboOfferOpen(offer: {
   active?: boolean;
+  startsAt?: Date | string | null;
   endsAt?: Date | string | null;
-}): boolean {
+}, now = new Date()): boolean {
   if (!offer.active) return false;
-  if (offer.endsAt && new Date(offer.endsAt).getTime() <= Date.now()) return false;
+  if (offer.startsAt) {
+    const startsAt = new Date(offer.startsAt).getTime();
+    if (!Number.isFinite(startsAt) || startsAt > now.getTime()) return false;
+  }
+  if (offer.endsAt) {
+    const endsAt = new Date(offer.endsAt).getTime();
+    if (!Number.isFinite(endsAt) || endsAt <= now.getTime()) return false;
+  }
   return true;
 }
 
@@ -74,17 +83,37 @@ export function parseComboPrice(raw: unknown): number | { error: string } {
   return Math.round(comboPrice);
 }
 
-export async function assertVegetableProducts(productIds: string[]): Promise<string | null> {
-  const ids = productIds.map(toObjectId).filter(Boolean) as mongoose.Types.ObjectId[];
-  if (ids.length !== productIds.length) return "One or more product ids are invalid.";
-  const found = await Product.find({ _id: { $in: ids }, service: "Vegetables" }, { _id: 1 }).lean();
-  if (found.length !== ids.length) {
-    return "Every combo item must be an existing Vegetables product.";
+function ownershipId(value: unknown): string {
+  if (value == null) return "";
+  if (typeof value === "object" && "_id" in value && (value as { _id: unknown })._id !== value) return ownershipId((value as { _id: unknown })._id);
+  return String(value);
+}
+
+export function comboProductOwnershipError(products: { vendorId?: unknown; tenantId?: unknown; branchId?: unknown }[]): string | null {
+  const vendorIds = new Set(products.map((product) => ownershipId(product.vendorId)));
+  if (vendorIds.has("") || vendorIds.size !== 1) return "All combo vegetables must belong to the same store.";
+  if (new Set(products.map((product) => ownershipId(product.tenantId))).size !== 1 ||
+      new Set(products.map((product) => ownershipId(product.branchId))).size !== 1) {
+    return "All combo vegetables must belong to the same franchise and branch.";
   }
   return null;
 }
 
+export async function assertVegetableProducts(productIds: string[]): Promise<string | null> {
+  const ids = productIds.map(toObjectId).filter(Boolean) as mongoose.Types.ObjectId[];
+  if (ids.length !== productIds.length) return "One or more product ids are invalid.";
+  const found = await Product.find({ _id: { $in: ids }, service: "Vegetables" }, { _id: 1, vendorId: 1, tenantId: 1, branchId: 1 }).lean();
+  if (found.length !== ids.length) {
+    return "Every combo item must be an existing Vegetables product.";
+  }
+  // Checkout creates one order for one real vendor and branch. Reject an
+  // incompatible pool while the admin is editing it, not after a customer
+  // has selected the combo and reached payment.
+  return comboProductOwnershipError(found);
+}
+
 export function comboOfferDTO(offer: any, productsById?: Map<string, any>) {
+  const startsAt = offer.startsAt ? new Date(offer.startsAt).toISOString() : null;
   const endsAt = offer.endsAt ? new Date(offer.endsAt).toISOString() : null;
   const open = isComboOfferOpen(offer);
   return {
@@ -125,6 +154,7 @@ export function comboOfferDTO(offer: any, productsById?: Map<string, any>) {
     }),
     active: Boolean(offer.active),
     sortOrder: Number(offer.sortOrder ?? 0),
+    startsAt,
     endsAt,
     offerOpen: open,
   };
@@ -133,7 +163,9 @@ export function comboOfferDTO(offer: any, productsById?: Map<string, any>) {
 export async function loadProductsForComboItems(items: { productId: unknown }[]) {
   const ids = items.map((item) => toObjectId(item.productId)).filter(Boolean) as mongoose.Types.ObjectId[];
   if (!ids.length) return new Map<string, any>();
-  const rows = await Product.find({ _id: { $in: ids } }).lean();
+  const scope = currentTenantScope();
+  const ownership = scope?.tenantId && scope.branchIds.length ? { tenantId: scope.tenantId, branchId: scope.branchIds[0] } : {};
+  const rows = await Product.find({ _id: { $in: ids }, ...ownership }).lean();
   return new Map(rows.map((p: any) => [String(p._id), p]));
 }
 

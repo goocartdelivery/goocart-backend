@@ -5,7 +5,7 @@ import { MongoMemoryServer } from "mongodb-memory-server";
 // Spec section 48: tapping "Place Order" twice (or a client retry after a
 // dropped response) must create exactly ONE order, not two.
 test("placing an order twice with the same idempotency key creates only one order", async (t) => {
-  const mongo = await MongoMemoryServer.create();
+  const mongo = await MongoMemoryServer.create({ instance: { launchTimeout: 30_000 } });
   process.env.MONGODB_URI = mongo.getUri();
   process.env.MONGODB_DB = "goocart-idempotency-test";
   process.env.AWS_LAMBDA_FUNCTION_NAME = "test";

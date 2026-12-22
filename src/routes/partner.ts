@@ -10,6 +10,7 @@ import { ACTIVE_DELIVERY_STATUSES } from "../lib/orderState.js";
 import { getPartnerRatingSummary } from "../lib/ratings.js";
 import { getAutomationSettings } from "../lib/automationSettings.js";
 import { getPartnerWorkload, hasPartnerCapacity, refreshPartnerBusy, withPartnerCapacityLock } from "../lib/partnerCapacity.js";
+import { partnerCanAccessServiceJob } from "../lib/partnerEligibility.js";
 
 export const partnerRouter = Router();
 partnerRouter.use(requireRole(canPartner, "Delivery partner access required"));
@@ -27,6 +28,9 @@ const publicProfile = (u: any, rating: { rating: number; ratingCount: number }) 
   rcNumber: u.rcNumber,
   photoUrl: u.photoUrl,
   partnerApprovalStatus: u.partnerApprovalStatus,
+  allowedServices: Array.isArray(u.partnerAllowedServices) ? u.partnerAllowedServices : ["FOOD", "GROCERY", "VEGETABLES", "MEAT", "BIKE_TAXI", "PARCEL"],
+  tenantId: u.tenantId ?? null,
+  branchId: u.branchId ? String(u.branchId) : null,
   partnerOnline: u.partnerOnline,
   partnerBusy: u.partnerBusy,
   partnerRating: rating.rating,
@@ -44,6 +48,7 @@ partnerRouter.get("/status", async (req: AuthedRequest, res) => {
     const [busy, workload, automation] = await Promise.all([refreshPartnerBusy(req.user!._id), getPartnerWorkload(req.user!._id), getAutomationSettings()]);
     res.json(ok({
       online: Boolean(req.user!.partnerOnline), busy, approvalStatus: req.user!.partnerApprovalStatus, locationUpdatedAt, gpsReady,
+      allowedServices: Array.isArray((req.user as any).partnerAllowedServices) ? (req.user as any).partnerAllowedServices : ["FOOD", "GROCERY", "VEGETABLES", "MEAT", "BIKE_TAXI", "PARCEL"],
       capacity: { foodOrders: workload.foodOrders, maxFoodOrders: automation.dispatch.maxConcurrentFoodOrders, parcels: workload.parcels, rides: workload.rides, canAcceptFood: hasPartnerCapacity(workload, "FOOD", automation.dispatch.maxConcurrentFoodOrders), canAcceptParcel: hasPartnerCapacity(workload, "PARCEL", automation.dispatch.maxConcurrentFoodOrders), canAcceptRide: hasPartnerCapacity(workload, "RIDE", automation.dispatch.maxConcurrentFoodOrders) },
     }));
   } catch (e) {
@@ -184,9 +189,10 @@ partnerRouter.get("/earnings", async (req: AuthedRequest, res) => {
       ServiceOrder.find({ partnerId: req.user!._id, status: { $in: ["DELIVERED", "COMPLETED"] } }, { details: 1, updatedAt: 1, reference: 1 }).sort({ updatedAt: -1 }).lean(),
       PartnerSettlement.find({ partnerId: req.user!._id }).sort({ paidAt: -1 }).limit(500).lean(),
     ]);
+    const currentPercent = Number((req.user as any).deliveryPayoutPercent ?? 90);
     const history = [
-      ...completed.map((o: any) => { const amount = Number(o.bill?.deliveryPartnerPayout ?? 0); const paid = Math.min(amount, Number(o.bill?.partnerSettlementPaid ?? 0)); return { orderNumber: o.orderNumber, amount, paid, pending: amount - paid, deliveryFee: Number(o.bill?.deliveryFee ?? 0), payoutPercent: Number(o.bill?.partnerPayoutPercent ?? 90), at: o.updatedAt }; }),
-      ...serviceCompleted.map((o: any) => { const amount = Number(o.details?.partnerPayout ?? 0); const paid = Math.min(amount, Number(o.details?.partnerSettlementPaid ?? 0)); return { orderNumber: o.reference, amount, paid, pending: amount - paid, deliveryFee: Number(o.details?.deliveryFee ?? o.details?.fare ?? 0), payoutPercent: Number(o.details?.partnerPayoutPercent ?? 0), at: o.updatedAt }; }),
+      ...completed.map((o: any) => { const deliveryFee = Math.max(0, Number(o.bill?.deliveryFee ?? 0)); const payoutPercent = Number(o.bill?.partnerPayoutPercent ?? currentPercent); const saved = o.bill?.deliveryPartnerPayout; const estimated = saved === undefined || saved === null || (Number(saved) <= 0 && deliveryFee > 0 && payoutPercent > 0); const amount = estimated ? Math.round(deliveryFee * payoutPercent / 100) : Math.max(0, Number(saved)); const paid = Math.min(amount, Number(o.bill?.partnerSettlementPaid ?? 0)); return { orderNumber: o.orderNumber, amount, paid, pending: amount - paid, deliveryFee, payoutPercent, estimated, at: o.updatedAt }; }),
+      ...serviceCompleted.map((o: any) => { const deliveryFee = Math.max(0, Number(o.details?.deliveryFee ?? o.details?.fare ?? 0)); const payoutPercent = Number(o.details?.partnerPayoutPercent ?? currentPercent); const saved = o.details?.partnerPayout; const estimated = saved === undefined || saved === null || (Number(saved) <= 0 && deliveryFee > 0 && payoutPercent > 0); const amount = estimated ? Math.round(deliveryFee * payoutPercent / 100) : Math.max(0, Number(saved)); const paid = Math.min(amount, Number(o.details?.partnerSettlementPaid ?? 0)); return { orderNumber: o.reference, amount, paid, pending: amount - paid, deliveryFee, payoutPercent, estimated, at: o.updatedAt }; }),
     ].sort((a, b) => new Date(b.at).getTime() - new Date(a.at).getTime());
     const dateKey = (value: Date | string) => new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Kolkata", year: "numeric", month: "2-digit", day: "2-digit" }).format(new Date(value));
     const todayKey = dateKey(new Date());
@@ -203,7 +209,7 @@ partnerRouter.get("/earnings", async (req: AuthedRequest, res) => {
         totalEarnings: history.reduce((sum, row) => sum + row.amount, 0),
         totalPaid: history.reduce((sum, row) => sum + row.paid, 0),
         totalPending: history.reduce((sum, row) => sum + row.pending, 0),
-        deliveryPayoutPercent: Number((req.user as any).deliveryPayoutPercent ?? 90),
+        deliveryPayoutPercent: currentPercent,
         settlementFrequency: (req.user as any).settlementFrequency ?? "WEEKLY",
         dailyEarnings,
         weeklyEarnings,
@@ -246,12 +252,15 @@ partnerRouter.get("/service-jobs", async (req: AuthedRequest, res) => {
       Boolean(partner.partnerOnline) &&
       isValidCoordinate(partner.currentLatitude, partner.currentLongitude) &&
       Number.isFinite(locationAge) && locationAge >= -10_000 && locationAge <= PARTNER_LOCATION_MAX_AGE_MS;
+    let maxOfferRadiusKm = 100;
     const assignedJobs = await ServiceOrder.find({ partnerId: partner._id }).sort({ createdAt: -1 }).limit(200).lean();
     let availableJobs: any[] = [];
     if (canReceiveOffers) {
       const [workload, settings] = await Promise.all([getPartnerWorkload(partner._id), getAutomationSettings()]);
+      maxOfferRadiusKm = Number(settings.dispatch.maxRadiusKm ?? 100);
       const offers = await ServiceOrder.find({ partnerId: null, status: "READY_FOR_PICKUP" }).sort({ createdAt: -1 }).limit(200).lean();
       availableJobs = offers.filter((job: any) => {
+        if (!job.branchId || !partnerCanAccessServiceJob(partner, job)) return false;
         const type = job.service === "Parcel" ? "PARCEL" : job.service === "Bike Taxi" ? "RIDE" : "FOOD";
         return hasPartnerCapacity(workload, type, settings.dispatch.maxConcurrentFoodOrders);
       });
@@ -269,17 +278,23 @@ partnerRouter.get("/service-jobs", async (req: AuthedRequest, res) => {
       return { job, pickupDistanceKm };
     });
 
+    // Unclaimed jobs outside the configured dispatch radius are not exposed.
+    // Assigned work remains visible so a partner can finish an existing job.
+    const inRange = withDistance.filter(({ job, pickupDistanceKm }) =>
+      Boolean(job.partnerId) || (pickupDistanceKm !== null && pickupDistanceKm <= maxOfferRadiusKm),
+    );
+
     // Unclaimed jobs surface nearest-pickup-first for this partner so they
     // aren't picking blind from an arbitrary, creation-time-ordered pool —
     // jobs already assigned to them keep their original order.
-    withDistance.sort((a, b) => {
+    inRange.sort((a, b) => {
       const aPool = a.job.partnerId === null;
       const bPool = b.job.partnerId === null;
       if (aPool && bPool && a.pickupDistanceKm !== null && b.pickupDistanceKm !== null) return a.pickupDistanceKm - b.pickupDistanceKm;
       return 0;
     });
 
-    res.json(ok({ jobs: withDistance.map(({ job, pickupDistanceKm }) => serviceJobDTO(job, pickupDistanceKm)) }));
+    res.json(ok({ jobs: inRange.map(({ job, pickupDistanceKm }) => serviceJobDTO(job, pickupDistanceKm)) }));
   } catch (e) {
     res.status(500).json(fail("SERVICE_JOBS_UNAVAILABLE", e instanceof Error ? e.message : "Unable to load service jobs"));
   }
@@ -300,6 +315,8 @@ partnerRouter.post("/service-jobs/:id/claim", async (req: AuthedRequest, res) =>
     const reservation = await withPartnerCapacityLock(partner._id, async (lockedPartner) => {
       const jobDetailsForPayout: any = await ServiceOrder.findById(req.params.id, { service: 1, details: 1 }).lean();
       if (!jobDetailsForPayout) return { kind: "missing" as const };
+      const jobScope: any = await ServiceOrder.findById(req.params.id, { service: 1, tenantId: 1, branchId: 1, partnerId: 1, status: 1 }).lean();
+      if (!jobScope || !jobScope.branchId || !partnerCanAccessServiceJob(lockedPartner, jobScope)) return { kind: "ineligible" as const };
       const workload = await getPartnerWorkload(partner._id);
       const type = jobDetailsForPayout.service === "Parcel" ? "PARCEL" : jobDetailsForPayout.service === "Bike Taxi" ? "RIDE" : "FOOD";
       if (!hasPartnerCapacity(workload, type, settings.dispatch.maxConcurrentFoodOrders)) return { kind: "capacity" as const };
@@ -324,6 +341,7 @@ partnerRouter.post("/service-jobs/:id/claim", async (req: AuthedRequest, res) =>
     if (!reservation.acquired) return res.status(409).json(fail("PARTNER_CAPACITY_BUSY", "Another assignment is being processed. Refresh and try again."));
     if (reservation.value.kind === "capacity") return res.status(409).json(fail("PARTNER_CAPACITY_REACHED", "You already have an active job in this category."));
     if (reservation.value.kind === "missing") return res.status(404).json(fail("JOB_NOT_FOUND", "This job is no longer available."));
+    if (reservation.value.kind === "ineligible") return res.status(403).json(fail("SERVICE_NOT_AUTHORIZED", "Your account is not assigned to this service or branch. Contact Admin."));
     if (reservation.value.kind === "claimed") return res.status(409).json(fail("JOB_ALREADY_ASSIGNED", "This job was already accepted by another partner."));
     res.json(ok({ job: serviceJobDTO(reservation.value.job.toObject()) }, "Job accepted"));
   } catch (e) {

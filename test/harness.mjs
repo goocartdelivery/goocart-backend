@@ -15,6 +15,7 @@ let baseUrl;
 let externalTestDatabaseName;
 
 export async function startTestServer() {
+  process.env.JWT_SECRET ||= "local-test-only-serviceability-signing-key";
   const configuredTestUri = process.env.TEST_MONGODB_URI?.trim();
   if (configuredTestUri) {
     // Integration tests require a local replica set because order and stock
@@ -30,7 +31,13 @@ export async function startTestServer() {
     externalTestDatabaseName = `goocart_test_${process.pid}_${Date.now()}`;
     process.env.MONGODB_DB = externalTestDatabaseName;
   } else {
-    replSet = await MongoMemoryReplSet.create({ replSet: { count: 1, storageEngine: "wiredTiger" } });
+    // Each test file owns one replica set. The package test script runs files
+    // serially, and a longer launch timeout avoids false failures on Windows
+    // when mongod startup is slower under local development-server load.
+    replSet = await MongoMemoryReplSet.create({
+      replSet: { count: 1, storageEngine: "wiredTiger" },
+      instanceOpts: [{ launchTimeout: 60_000 }],
+    });
     await replSet.waitUntilRunning();
     process.env.MONGODB_URI = replSet.getUri();
     process.env.MONGODB_DB = "goocart_test";
@@ -94,8 +101,8 @@ export async function apiPost(path, body, token) {
   return json(res);
 }
 
-export async function apiGet(path, token) {
-  const res = await fetch(`${baseUrl}${path}`, { headers: token ? { authorization: `Bearer ${token}` } : {} });
+export async function apiGet(path, token, headers = {}) {
+  const res = await fetch(`${baseUrl}${path}`, { headers: { ...(token ? { authorization: `Bearer ${token}` } : {}), ...headers } });
   return json(res);
 }
 

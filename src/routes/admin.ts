@@ -59,7 +59,7 @@ function isTenantAdminAllowed(role: string, method: string, path: string): boole
   // only. All other approved routes operate on tenant-keyed collections and
   // are constrained by the model query guards in the request context.
   if (["/store-location", "/pricing-settings", "/recommendations-settings", "/automation/settings", "/service-pricing"].some((p) => path === p || path.startsWith(`${p}/`))) return false;
-  if (/^\/(customers(?:\/[^/]+(?:\/status)?)?|restaurants(?:\/[^/]+(?:\/(?:status|manual-acceptance|automation|owner|users(?:\/[^/]+(?:\/reset-access)?)?|menu(?:\/[^/]+)?|offers(?:\/[^/]+)?)?)?)?|vendors|partners(?:\/[^/]+(?:\/(?:approval|status))?)?|orders\/live|orders\/[^/]+\/detail|orders\/[^/]+\/(?:assign-partner|reassign-partner)|service-orders\/[^/]+\/(?:assign-partner|reassign-partner)|audit-logs|support-tickets(?:\/[^/]+\/status)?|finance(?:\/partner-settlements(?:\/[^/]+)?)?|coupons(?:\/[^/]+)?|catalog-categories(?:\/[^/]+)?|product-categories(?:\/[^/]+)?|products(?:\/[^/]+)?|food-items|banners(?:\/[^/]+)?|combo-offers(?:\/[^/]+)?|uploads\/(?:banner|catalog-image))$/.test(path)) {
+  if (/^\/(customers(?:\/[^/]+(?:\/status)?)?|restaurants(?:\/[^/]+(?:\/(?:status|manual-acceptance|automation|owner|users(?:\/[^/]+(?:\/reset-access)?)?|menu(?:\/[^/]+)?|offers(?:\/[^/]+)?)?)?)?|vendors|partners(?:\/eligibility-report|\/[^/]+(?:\/(?:approval|status))?)?|orders\/live|orders\/[^/]+\/detail|orders\/[^/]+\/(?:assign-partner|reassign-partner)|service-orders\/[^/]+\/(?:assign-partner|reassign-partner)|audit-logs|support-tickets(?:\/[^/]+\/status)?|finance(?:\/partner-settlements(?:\/[^/]+)?)?|coupons(?:\/[^/]+)?|catalog-categories(?:\/[^/]+)?|product-categories(?:\/[^/]+)?|products(?:\/[^/]+)?|food-items|banners(?:\/[^/]+)?|combo-offers(?:\/[^/]+)?|uploads\/(?:banner|catalog-image))$/.test(path)) {
     if (path === "/customers" || /^\/customers\/[^/]+$/.test(path)) { if (m !== "GET") return false; }
     if (/^\/customers\/[^/]+\/status$/.test(path)) return false;
     if (role === "BRANCH_ADMIN" && ["POST", "DELETE"].includes(m) && (/^\/(?:restaurants|partners|coupons|catalog-categories|product-categories|banners|combo-offers)(?:\/|$)/.test(path))) return false;
@@ -285,6 +285,8 @@ adminRouter.get("/restaurants", async (req, res) => {
             openingTime: r.openingTime ?? null,
             closingTime: r.closingTime ?? null,
             serviceRadiusKm: r.serviceRadiusKm ?? 8,
+            missingLocation: !isValidCoordinate(Number(r.latitude), Number(r.longitude)),
+            missingBranch: !r.tenantId || !r.branchId,
             effectiveCommissionPercent: commissionPercent,
             totalOrders: stat?.orders ?? 0,
             totalOrderValue: Math.round(stat?.value ?? 0),
@@ -824,9 +826,44 @@ adminRouter.get("/partners", async (req, res) => {
   }
 });
 
+// Read-only report for partner records created before explicit service grants
+// were available. This endpoint intentionally does not rewrite legacy accounts.
+adminRouter.get("/partners/eligibility-report", async (_req, res) => {
+  try {
+    const partners = await User.find({ role: "DELIVERY_PARTNER" }, { name: 1, email: 1, tenantId: 1, branchId: 1, assignedBranchIds: 1, partnerAllowedServices: 1, vehicleType: 1, status: 1, partnerApprovalStatus: 1, currentLatitude: 1, currentLongitude: 1 }).limit(2000).lean();
+    const tenantIds = [...new Set(partners.map((p: any) => p.tenantId).filter(Boolean))];
+    const tenants = await Tenant.find({ tenantId: { $in: tenantIds } }, { tenantId: 1, services: 1 }).lean();
+    const servicesByTenant = new Map(tenants.map((t: any) => [String(t.tenantId), Array.isArray(t.services) ? t.services.map((s: string) => s.toUpperCase()) : []]));
+    const entries = partners.map((p: any) => {
+      const explicit = Array.isArray(p.partnerAllowedServices);
+      const grants = explicit ? p.partnerAllowedServices.map((s: string) => String(s).toUpperCase()) : null;
+      const tenantServices = servicesByTenant.get(String(p.tenantId)) ?? [];
+      return {
+        partnerId: String(p._id), name: p.name, email: p.email, tenantId: p.tenantId ?? null,
+        branchId: p.branchId ? String(p.branchId) : null,
+        assignedBranchIds: Array.isArray(p.assignedBranchIds) ? p.assignedBranchIds.map(String) : [],
+        grantMode: explicit ? "EXPLICIT" : "LEGACY_DEFAULT",
+        partnerAllowedServices: grants,
+        unavailableTenantServices: grants ? grants.filter((service: string) => tenantServices.length > 0 && !tenantServices.includes(service)) : [],
+        missingBranch: !p.tenantId || !p.branchId,
+        missingLocation: !isValidCoordinate(Number(p.currentLatitude), Number(p.currentLongitude)),
+        missingVehicle: !p.vehicleType,
+        accountStatus: p.status,
+        approvalStatus: p.partnerApprovalStatus,
+      };
+    });
+    res.json(ok({ total: entries.length, explicit: entries.filter((p) => p.grantMode === "EXPLICIT").length, legacy: entries.filter((p) => p.grantMode === "LEGACY_DEFAULT").length, needsReview: entries.filter((p) => p.missingBranch || p.missingLocation || p.missingVehicle || p.unavailableTenantServices.length > 0).length, partners: entries }));
+  } catch (e) {
+    res.status(500).json(fail("PARTNER_ELIGIBILITY_UNAVAILABLE", e instanceof Error ? e.message : "Unable to inspect partner eligibility"));
+  }
+});
+
 function partnerDTO(u: any, rating?: { rating: number; ratingCount: number }, workload?: { foodOrders: number; parcels: number; rides: number }, maxFoodOrders = 3) {
   return {
     id: String(u._id),
+    tenantId: u.tenantId ?? null,
+    branchId: u.branchId ? String(u.branchId) : null,
+    assignedBranchIds: Array.isArray(u.assignedBranchIds) ? u.assignedBranchIds.map(String) : [],
     name: u.name,
     email: u.email,
     phone: u.phone ?? null,
@@ -840,6 +877,7 @@ function partnerDTO(u: any, rating?: { rating: number; ratingCount: number }, wo
     bankDetails: u.bankDetails ?? null,
     status: u.status,
     partnerApprovalStatus: u.partnerApprovalStatus,
+    partnerAllowedServices: Array.isArray(u.partnerAllowedServices) ? u.partnerAllowedServices : null,
     partnerOnline: u.partnerOnline,
     partnerBusy: workload ? workload.foodOrders + workload.parcels + workload.rides > 0 : Boolean(u.partnerBusy),
     workload: workload ?? null,
@@ -858,6 +896,8 @@ function partnerDTO(u: any, rating?: { rating: number; ratingCount: number }, wo
     currentLatitude: u.currentLatitude,
     currentLongitude: u.currentLongitude,
     locationUpdatedAt: u.locationUpdatedAt,
+    missingLocation: !isValidCoordinate(Number(u.currentLatitude), Number(u.currentLongitude)),
+    missingBranch: !u.tenantId || !u.branchId,
     createdAt: u.createdAt,
   };
 }
@@ -869,6 +909,12 @@ async function partnerDTOWithLiveRating(u: any) {
 
 const AADHAAR_RE = /^[0-9]{12}$/;
 const PAN_RE = /^[A-Z]{5}[0-9]{4}[A-Z]$/;
+const PARTNER_SERVICES = ["FOOD", "GROCERY", "VEGETABLES", "MEAT", "BIKE_TAXI", "PARCEL"] as const;
+function validPartnerServices(value: unknown): string[] | null {
+  if (!Array.isArray(value) || value.length === 0) return null;
+  const services = [...new Set(value.map((item) => String(item).trim().toUpperCase()))];
+  return services.every((item) => (PARTNER_SERVICES as readonly string[]).includes(item)) ? services : null;
+}
 
 adminRouter.post("/partners", async (req: AuthedRequest, res) => {
   try {
@@ -896,6 +942,8 @@ adminRouter.post("/partners", async (req: AuthedRequest, res) => {
     if (name.length < 2) return res.status(400).json(fail("INVALID_NAME", "Enter a full name."));
     const deliveryPayoutPercent = body.deliveryPayoutPercent === undefined || body.deliveryPayoutPercent === null ? 90 : Number(body.deliveryPayoutPercent);
     const settlementFrequency = String(body.settlementFrequency ?? "WEEKLY");
+    const partnerAllowedServices = body.partnerAllowedServices === undefined ? [...PARTNER_SERVICES] : validPartnerServices(body.partnerAllowedServices);
+    if (!partnerAllowedServices) return res.status(400).json(fail("INVALID_PARTNER_SERVICES", "Select at least one supported partner service."));
     if (!Number.isFinite(deliveryPayoutPercent) || deliveryPayoutPercent < 0 || deliveryPayoutPercent > 100) return res.status(400).json(fail("INVALID_PAYOUT_PERCENT", "Partner delivery share must be between 0 and 100 percent."));
     if (!["PER_ORDER", "DAILY", "WEEKLY"].includes(settlementFrequency)) return res.status(400).json(fail("INVALID_SETTLEMENT_FREQUENCY", "Choose per-order, daily, or weekly settlement."));
     if (initialPassword.length < 8) return res.status(400).json(fail("WEAK_PASSWORD", "The initial password must be at least 8 characters."));
@@ -923,6 +971,7 @@ adminRouter.post("/partners", async (req: AuthedRequest, res) => {
       // Admin may complete verification during creation, or leave the
       // account pending for a separate document-check step.
       partnerApprovalStatus: body.approveNow === true ? "APPROVED" : "PENDING",
+      partnerAllowedServices,
       deliveryPayoutPercent,
       settlementFrequency,
     });
@@ -953,7 +1002,7 @@ adminRouter.post("/partners", async (req: AuthedRequest, res) => {
   }
 });
 
-const EDITABLE_PARTNER_FIELDS = ["name", "phone", "vehicleType", "vehicleNumber", "licenceNumber", "rcNumber", "aadhaarNumber", "panNumber", "bankDetails", "photoUrl", "deliveryPayoutPercent", "settlementFrequency"];
+const EDITABLE_PARTNER_FIELDS = ["name", "phone", "vehicleType", "vehicleNumber", "licenceNumber", "rcNumber", "aadhaarNumber", "panNumber", "bankDetails", "photoUrl", "deliveryPayoutPercent", "settlementFrequency", "partnerAllowedServices"];
 
 adminRouter.patch("/partners/:id", async (req: AuthedRequest, res) => {
   try {
@@ -989,6 +1038,11 @@ adminRouter.patch("/partners/:id", async (req: AuthedRequest, res) => {
     }
     if (req.body?.settlementFrequency !== undefined && !["PER_ORDER", "DAILY", "WEEKLY"].includes(String(req.body.settlementFrequency))) {
       return res.status(400).json(fail("INVALID_SETTLEMENT_FREQUENCY", "Choose per-order, daily, or weekly settlement."));
+    }
+    if (req.body?.partnerAllowedServices !== undefined) {
+      const services = validPartnerServices(req.body.partnerAllowedServices);
+      if (!services) return res.status(400).json(fail("INVALID_PARTNER_SERVICES", "Select at least one supported partner service."));
+      req.body.partnerAllowedServices = services;
     }
 
     const before = partner.toObject();
@@ -2044,7 +2098,7 @@ function partnerEarningsRows(foodOrders: any[], serviceOrders: any[], payoutPerc
     const bill = order.bill ?? {};
     const deliveryFee = Math.max(0, Number(bill.deliveryFee ?? 0));
     const savedPercent = bill.partnerPayoutPercent;
-    const estimated = bill.deliveryPartnerPayout === undefined || bill.deliveryPartnerPayout === null || savedPercent === undefined || savedPercent === null;
+    const estimated = bill.deliveryPartnerPayout === undefined || bill.deliveryPartnerPayout === null || savedPercent === undefined || savedPercent === null || (Number(bill.deliveryPartnerPayout) <= 0 && deliveryFee > 0);
     const payoutPercent = estimated
       ? payoutPercentByPartner.get(String(order.partnerId)) ?? 90
       : Number(savedPercent);
@@ -2059,7 +2113,7 @@ function partnerEarningsRows(foodOrders: any[], serviceOrders: any[], payoutPerc
     const deliveredAt = new Date(order.updatedAt ?? order.createdAt);
     const deliveryFee = Math.max(0, Number(details.deliveryFee ?? details.fare ?? 0));
     const savedPercent = details.partnerPayoutPercent;
-    const estimated = details.partnerPayout === undefined || details.partnerPayout === null || savedPercent === undefined || savedPercent === null;
+    const estimated = details.partnerPayout === undefined || details.partnerPayout === null || savedPercent === undefined || savedPercent === null || (Number(details.partnerPayout) <= 0 && deliveryFee > 0);
     const payoutPercent = estimated
       ? payoutPercentByPartner.get(String(order.partnerId)) ?? 90
       : Number(savedPercent);
@@ -3578,6 +3632,12 @@ function parseEndsAt(raw: unknown): Date | null {
   return Number.isNaN(d.getTime()) ? null : d;
 }
 
+function parseComboOfferWindowDate(raw: unknown): Date | null | { error: string } {
+  if (raw === null || raw === undefined || raw === "") return null;
+  const date = new Date(String(raw));
+  return Number.isNaN(date.getTime()) ? { error: "Enter a valid offer start or end time." } : date;
+}
+
 const bannerUpload = multer({
   storage: multer.memoryStorage(),
   limits: { fileSize: 5 * 1024 * 1024 },
@@ -3881,6 +3941,11 @@ adminRouter.post("/combo-offers", async (req: AuthedRequest, res) => {
     if (imageUrl && !isHttpImageUrl(imageUrl)) {
       return res.status(400).json(fail("INVALID_IMAGE", "Combo image must be an http(s) URL (upload to S3 first)."));
     }
+    const startsAt = parseComboOfferWindowDate(body.startsAt);
+    const endsAt = parseComboOfferWindowDate(body.endsAt);
+    if (startsAt && "error" in startsAt) return res.status(400).json(fail("INVALID_OFFER_WINDOW", startsAt.error));
+    if (endsAt && "error" in endsAt) return res.status(400).json(fail("INVALID_OFFER_WINDOW", endsAt.error));
+    if (startsAt && endsAt && startsAt >= endsAt) return res.status(400).json(fail("INVALID_OFFER_WINDOW", "Offer end time must be after its start time."));
 
     const offer = await ComboOffer.create({
       service: "Vegetables",
@@ -3892,7 +3957,8 @@ adminRouter.post("/combo-offers", async (req: AuthedRequest, res) => {
       items,
       active: body.active !== false,
       sortOrder: Number.isFinite(Number(body.sortOrder)) ? Number(body.sortOrder) : 0,
-      endsAt: parseEndsAt(body.endsAt),
+      startsAt,
+      endsAt,
     });
 
     await audit(req, "combo_offer.create", "combo_offer", String(offer._id), null, { title, maxItems, comboPrice, itemCount: items.length });
@@ -3921,7 +3987,13 @@ adminRouter.patch("/combo-offers/:id", async (req: AuthedRequest, res) => {
     }
     if (body.active !== undefined) offer.active = Boolean(body.active);
     if (body.sortOrder !== undefined && Number.isFinite(Number(body.sortOrder))) offer.sortOrder = Number(body.sortOrder);
-    if (body.endsAt !== undefined) offer.endsAt = parseEndsAt(body.endsAt) as any;
+    const startsAt = body.startsAt === undefined ? offer.startsAt : parseComboOfferWindowDate(body.startsAt);
+    const endsAt = body.endsAt === undefined ? offer.endsAt : parseComboOfferWindowDate(body.endsAt);
+    if (startsAt && "error" in startsAt) return res.status(400).json(fail("INVALID_OFFER_WINDOW", startsAt.error));
+    if (endsAt && "error" in endsAt) return res.status(400).json(fail("INVALID_OFFER_WINDOW", endsAt.error));
+    if (startsAt && endsAt && startsAt >= endsAt) return res.status(400).json(fail("INVALID_OFFER_WINDOW", "Offer end time must be after its start time."));
+    if (body.startsAt !== undefined) offer.startsAt = startsAt as Date | null;
+    if (body.endsAt !== undefined) offer.endsAt = endsAt as Date | null;
 
     let nextItems = (offer.items ?? []).map((item: any) => ({
       productId: String(item.productId),
@@ -3949,6 +4021,10 @@ adminRouter.patch("/combo-offers/:id", async (req: AuthedRequest, res) => {
     const maxItems = parseComboMaxItems(maxItemsRaw, nextItems.length);
     if (typeof maxItems === "object") return res.status(400).json(fail("INVALID_MAX_ITEMS", maxItems.error));
     offer.maxItems = maxItems;
+    if (offer.active && body.items === undefined) {
+      const productError = await assertVegetableProducts(nextItems.map((item) => item.productId));
+      if (productError) return res.status(400).json(fail("INVALID_COMBO_ITEMS", productError));
+    }
 
     if (body.comboPrice !== undefined) {
       const comboPrice = parseComboPrice(body.comboPrice);

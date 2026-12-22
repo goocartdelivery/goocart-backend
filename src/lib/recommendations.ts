@@ -6,6 +6,7 @@ import {
   UserBehaviorEvent,
   UserSearchHistory,
 } from "../models.js";
+import { currentTenantScope } from "./tenantContext.js";
 
 // --- Personalization engine ------------------------------------------------
 // Deterministic, data-driven "Recommended for You" scoring across Food,
@@ -251,6 +252,7 @@ export type RecommendationItem = {
   restaurantName?: string;
   // Store only
   service?: string;
+  vendorId?: string;
   vendorName?: string;
   eta?: string;
   reason: string;
@@ -280,7 +282,13 @@ async function recommendProducts(userId: unknown, category: Exclude<RecCategory,
   const pref = await buildPreference(userId, category, settings.weights.recencyHalfLifeDays);
   const personalized = settings.minSignal === 0 || pref.totalSignal >= settings.minSignal;
 
-  const products: any[] = await Product.find({ service, stock: { $gt: 0 } }).lean();
+  const scope = currentTenantScope();
+  const productFilter: Record<string, unknown> = { service, stock: { $gt: 0 }, listingState: { $in: [null, "APPROVED"] } };
+  if (scope?.tenantId && scope.branchIds.length) {
+    productFilter.tenantId = scope.tenantId;
+    productFilter.branchId = scope.branchIds[0];
+  }
+  const products: any[] = await Product.find(productFilter).lean();
 
   const scored = products.map((p) => {
     const key = `product:${p._id}`;
@@ -312,6 +320,7 @@ async function recommendProducts(userId: unknown, category: Exclude<RecCategory,
     discountPercent: 0,
     rating: p.rating ?? null,
     service: p.service,
+    vendorId: String(p.vendorId),
     vendorName: p.vendorName ?? "",
     eta: p.eta ?? null,
     reason: reasonFor(pref.refs, directRef ?? null, usedSearch),
@@ -328,10 +337,15 @@ async function recommendFood(userId: unknown, settings: RecSettingsShape): Promi
   const pref = await buildPreference(userId, "food", settings.weights.recencyHalfLifeDays);
   const personalized = settings.minSignal === 0 || pref.totalSignal >= settings.minSignal;
 
-  const [items, restaurants] = await Promise.all([
-    FoodItem.find({ available: true }).lean(),
-    Restaurant.find({ status: "ACTIVE" }).lean(),
-  ]);
+  const scope = currentTenantScope();
+  const restaurantFilter: Record<string, unknown> = { status: "ACTIVE" };
+  if (scope?.tenantId && scope.branchIds.length) {
+    restaurantFilter.tenantId = scope.tenantId;
+    restaurantFilter.branchId = scope.branchIds[0];
+  }
+  const restaurants = await Restaurant.find(restaurantFilter).lean();
+  const restaurantIds = restaurants.map((r: any) => r._id);
+  const items = restaurantIds.length ? await FoodItem.find({ available: true, restaurantId: { $in: restaurantIds } }).lean() : [];
   const restaurantById = new Map(restaurants.map((r: any) => [String(r._id), r]));
 
   const scored = items

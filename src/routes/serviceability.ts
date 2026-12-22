@@ -4,6 +4,7 @@ import { fail, ok } from "../lib/http.js";
 import { termExpired } from "../lib/subscription.js";
 import { isBranchOpen } from "../lib/branchSchedule.js";
 import { evaluateBranchCoverage, getMatchingZonePriority, isCoordinates, normalizeServiceKey } from "../lib/serviceability.js";
+import { mintServiceabilityProof } from "../lib/serviceabilityProof.js";
 
 export const serviceabilityRouter = Router();
 
@@ -48,7 +49,9 @@ serviceabilityRouter.post("/resolve", async (req, res) => {
     }
     candidates.sort((a, b) => b.priority - a.priority || (a.distanceKm ?? Number.MAX_SAFE_INTEGER) - (b.distanceKm ?? Number.MAX_SAFE_INTEGER) || a.branchId.localeCompare(b.branchId));
     const selected = candidates[0] ?? null;
-    return res.json(ok({ available: Boolean(selected), service, branch: selected, alternatives: candidates.slice(1, 10) }));
+    return res.json(ok({ available: Boolean(selected), service, branch: selected, alternatives: candidates.slice(1, 10),
+      message: selected ? null : "This service is not available at your delivery location.",
+      serviceabilityToken: selected ? mintServiceabilityProof(selected.branchId, selected.tenantId, service) : null }));
   } catch {
     return res.status(503).json(fail("SERVICEABILITY_UNAVAILABLE", "Unable to check service coverage right now."));
   }

@@ -7,7 +7,7 @@ import { MongoMemoryServer } from "mongodb-memory-server";
 // ORDER_ALREADY_ASSIGNED response, never a generic error — and the database
 // must end up with exactly one partnerId, never zero, never more than one.
 test("concurrent delivery acceptance is atomic: exactly one partner wins", async (t) => {
-  const mongo = await MongoMemoryServer.create();
+  const mongo = await MongoMemoryServer.create({ instance: { launchTimeout: 30_000 } });
   process.env.MONGODB_URI = mongo.getUri();
   process.env.MONGODB_DB = "goocart-race-test";
   process.env.AWS_LAMBDA_FUNCTION_NAME = "test";

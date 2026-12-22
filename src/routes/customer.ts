@@ -1,4 +1,5 @@
 import { Router } from "express";
+import crypto from "node:crypto";
 import { AuditLog, Banner, CatalogCategory, ComboOffer, Order, OrderRating, PricingRule, Product, Restaurant, Reservation, ServiceConfig, ServiceOrder, Setting, SupportTicket, User, nextSequence } from "../models.js";
 import { requireAuth, type AuthedRequest } from "../lib/auth.js";
 import { ok, fail } from "../lib/http.js";
@@ -28,6 +29,11 @@ import {
   loadProductsForComboItems,
 } from "../lib/comboOffers.js";
 import { getPartnerRatingSummaries } from "../lib/ratings.js";
+import { CustomerLocationError, customerBranchScopeFilter, withCustomerLocationScope } from "../lib/customerLocationScope.js";
+import { validServiceRadiusKm } from "../lib/serviceability.js";
+import { customerLocationFromQuery } from "./catalog.js";
+import { currentTenantScope, runWithTenantScope, type TenantRequestScope } from "../lib/tenantContext.js";
+import { resolveNearestCustomerBranch } from "../lib/customerLocationScope.js";
 import { notifyNearbyPartnersServiceJob } from "../lib/delivery.js";
 import { completeRazorpayIntent, createRazorpayPaymentIntent, findCompletedRazorpayIntent, findRazorpayIntent, findRazorpayIntentByKey, paymentIdempotencyKey, PAYMENT_RESERVATION_TTL_MS, RazorpayError, refundRazorpayPayment, verifyRazorpayPayment } from "../lib/razorpay.js";
 
@@ -36,11 +42,17 @@ export const customerRouter = Router();
 const SUPPORT_REASONS = new Set(["Order delayed", "Missing item", "Wrong item", "Food quality issue", "Payment issue", "Delivery partner issue", "Refund issue", "Other"]);
 
 async function activeBannerProductIdsForService(service: string): Promise<unknown[]> {
+  const scope = customerBranchScopeFilter();
   const offers = await Banner.find(
-    { service: service.toUpperCase(), active: true, linkType: "PRODUCTS" },
+    { ...scope, service: service.toUpperCase(), active: true, linkType: "PRODUCTS" },
     { active: 1, productIds: 1, maxCustomers: 1, claimsCount: 1, endsAt: 1 },
   ).lean();
   return offers.filter((banner: any) => isBannerOfferOpen(banner)).flatMap((banner: any) => banner.productIds ?? []);
+}
+
+async function activeScopedVendorIds(scope: { tenantId: string; branchId: { $in: string[] } }): Promise<unknown[]> {
+  const rows = await User.find({ ...scope, status: "ACTIVE", role: { $in: ["VENDOR_OWNER", "VENDOR_MANAGER", "VENDOR_STAFF"] } }, { _id: 1 }).lean();
+  return rows.map((row: any) => row._id);
 }
 
 // Addresses are looked up fresh from the user document (never trusted from
@@ -518,16 +530,34 @@ customerRouter.get("/services/:key/products", async (req, res) => {
   try {
     const service = SERVICE_NAMES[String(req.params.key).toUpperCase()];
     if (!["Grocery", "Vegetables", "Mart", "Medicine", "Meat"].includes(service)) return res.status(400).json(fail("INVALID_SERVICE", "This service does not have a product catalog."));
-    const config: any = await ServiceConfig.findById(service).lean();
-    if (!await isServiceEnabled(service, config?.enabled !== false)) return res.status(409).json(fail("SERVICE_UNAVAILABLE", `${service} is temporarily unavailable.`));
-    const category = String(req.query.category ?? "").trim();
-    const filter: Record<string, unknown> = { service, stock: { $gt: 0 } };
-    if (category) filter.category = category;
-    const offeredProductIds = await activeBannerProductIdsForService(service);
-    if (offeredProductIds.length) filter._id = { $nin: offeredProductIds };
-    const products = await Product.find(filter).sort({ vendorName: 1, name: 1 }).lean();
-    res.json(ok({ products: (products as any[]).map((p) => ({ id: String(p._id), service: p.service, vendorId: String(p.vendorId), vendorName: p.vendorName, name: p.name, description: p.description, imageUrl: p.imageUrl ?? null, price: p.price, comboPrice: p.price, basePrice: p.price, mrp: p.mrp ?? null, unit: p.unit ?? null, quantity: p.unit ?? null, variants: (p.variants ?? []).map((v: any) => ({ key: v.key, name: v.name, unit: v.unit ?? "", price: Number(v.price) })), category: p.category ?? "", prescriptionRequired: Boolean(p.prescriptionRequired ?? false), stock: p.stock, rating: p.rating, eta: p.eta })) }));
+    const customerLocation = customerLocationFromQuery(req.query as Record<string, unknown>);
+    return await withCustomerLocationScope(service.toUpperCase(), customerLocation, async () => {
+      const config: any = await ServiceConfig.findById(service).lean();
+      if (!await isServiceEnabled(service, config?.enabled !== false)) return res.status(409).json(fail("SERVICE_UNAVAILABLE", `${service} is temporarily unavailable.`));
+      const category = String(req.query.category ?? "").trim();
+      const exactScope = customerBranchScopeFilter();
+      const scopedVendorIds = await activeScopedVendorIds(exactScope);
+      const filter: Record<string, unknown> = { ...exactScope, service, stock: { $gt: 0 }, vendorId: { $in: scopedVendorIds }, listingState: { $in: [null, "APPROVED"] } };
+      if (category) filter.category = category;
+      const offeredProductIds = await activeBannerProductIdsForService(service);
+      if (offeredProductIds.length) filter._id = { $nin: offeredProductIds };
+      const products = await Product.find(filter).sort({ vendorName: 1, name: 1 }).lean();
+      const vendorIds = [...new Set((products as any[]).map((p) => String(p.vendorId)))];
+      const vendors: any[] = vendorIds.length ? await User.find({ _id: { $in: vendorIds }, role: { $in: ["VENDOR_OWNER", "VENDOR_MANAGER", "VENDOR_STAFF"] }, status: "ACTIVE" }, { _id: 1, vendorId: 1 }).lean() : [];
+      const restaurantIds = vendors.map((v) => v.vendorId).filter(Boolean);
+      const restaurants: any[] = restaurantIds.length ? await Restaurant.find({ _id: { $in: restaurantIds }, status: "ACTIVE" }, { latitude: 1, longitude: 1, serviceRadiusKm: 1 }).lean() : [];
+      const restaurantByOwner = new Map(restaurants.map((r) => [String(r._id), r]));
+      const eligibleVendorIds = new Set(vendors.filter((v) => {
+        const restaurant = v.vendorId ? restaurantByOwner.get(String(v.vendorId)) : null;
+        if (!restaurant) return true; // non-food vendors are branch-scoped below
+        if (!isValidCoordinate(Number(restaurant.latitude), Number(restaurant.longitude))) return false;
+        const radius = validServiceRadiusKm(restaurant.serviceRadiusKm);
+        return radius !== null && haversineKm(customerLocation!, { latitude: Number(restaurant.latitude), longitude: Number(restaurant.longitude) }) <= radius;
+      }).map((v) => String(v._id)));
+      res.json(ok({ products: (products as any[]).filter((p) => eligibleVendorIds.has(String(p.vendorId))).map((p) => ({ id: String(p._id), service: p.service, vendorId: String(p.vendorId), vendorName: p.vendorName, name: p.name, description: p.description, imageUrl: p.imageUrl ?? null, price: p.price, comboPrice: p.price, basePrice: p.price, mrp: p.mrp ?? null, unit: p.unit ?? null, quantity: p.unit ?? null, variants: (p.variants ?? []).map((v: any) => ({ key: v.key, name: v.name, unit: v.unit ?? "", price: Number(v.price) })), category: p.category ?? "", prescriptionRequired: Boolean(p.prescriptionRequired ?? false), stock: p.stock, rating: p.rating, eta: p.eta })) }));
+    });
   } catch (e) {
+    if (e instanceof CustomerLocationError) return res.status(e.code === "LOCATION_REQUIRED" ? 400 : 409).json(fail(e.code, e.message));
     res.status(500).json(fail("PRODUCTS_UNAVAILABLE", e instanceof Error ? e.message : "Unable to load products"));
   }
 });
@@ -541,8 +571,12 @@ customerRouter.get("/services/:key/categories", async (req, res) => {
     if (!["Food", "Grocery", "Vegetables", "Mart", "Medicine", "Meat"].includes(service)) {
       return res.status(400).json(fail("INVALID_SERVICE", "This service does not have a product catalog."));
     }
-    const [saved, offeredProductIds, restaurants] = await Promise.all([CatalogCategory.find({ service }).sort({ sortOrder: 1, label: 1 }).lean(), service === "Food" ? Promise.resolve([]) : activeBannerProductIdsForService(service), service === "Food" ? Restaurant.find({ cuisines: { $exists: true, $ne: [] } }, { cuisines: 1, imageUrl: 1 }).lean() : Promise.resolve([])]);
-    const productMatch: Record<string, unknown> = { service, category: { $type: "string", $ne: "" } };
+    const customerLocation = customerLocationFromQuery(req.query as Record<string, unknown>);
+    return await withCustomerLocationScope(service.toUpperCase(), customerLocation, async () => {
+    const exactScope = customerBranchScopeFilter();
+    const vendorIds = await activeScopedVendorIds(exactScope);
+    const [saved, offeredProductIds, restaurants] = await Promise.all([CatalogCategory.find({ ...exactScope, service }).sort({ sortOrder: 1, label: 1 }).lean(), service === "Food" ? Promise.resolve([]) : activeBannerProductIdsForService(service), service === "Food" ? Restaurant.find({ ...exactScope, status: "ACTIVE", cuisines: { $exists: true, $ne: [] } }, { cuisines: 1, imageUrl: 1 }).lean() : Promise.resolve([])]);
+    const productMatch: Record<string, unknown> = { ...exactScope, service, vendorId: { $in: vendorIds }, category: { $type: "string", $ne: "" } };
     if (offeredProductIds.length) productMatch._id = { $nin: offeredProductIds };
     const productRows = await Product.aggregate([
       { $match: productMatch },
@@ -566,7 +600,9 @@ customerRouter.get("/services/:key/categories", async (req, res) => {
       }
     }
     res.json(ok({ categories: [...categories.values()] }));
+    });
   } catch (e) {
+    if (e instanceof CustomerLocationError) return res.status(e.code === "LOCATION_REQUIRED" ? 400 : 409).json(fail(e.code, e.message));
     res.status(500).json(fail("CATEGORIES_UNAVAILABLE", e instanceof Error ? e.message : "Unable to load categories"));
   }
 });
@@ -575,7 +611,10 @@ customerRouter.get("/services/:key/categories", async (req, res) => {
 customerRouter.get("/combo-offers", async (req, res) => {
   try {
     const service = String(req.query.service ?? "Vegetables").trim() || "Vegetables";
-    const offers = await ComboOffer.find({ service, active: true }).sort({ sortOrder: 1, createdAt: -1 }).lean();
+    const customerLocation = customerLocationFromQuery(req.query as Record<string, unknown>);
+    return await withCustomerLocationScope(service.toUpperCase(), customerLocation, async () => {
+    const ownership = customerBranchScopeFilter();
+    const offers = await ComboOffer.find({ ...ownership, service, active: true }).sort({ sortOrder: 1, createdAt: -1 }).lean();
     const open = offers.filter((offer: any) => isComboOfferOpen(offer));
     const productsById = await loadProductsForComboItems(open.flatMap((o: any) => o.items ?? []));
     const hydrated = open.map((offer) => {
@@ -585,14 +624,20 @@ customerRouter.get("/combo-offers", async (req, res) => {
       return dto;
     }).filter((offer) => offer.items.length >= offer.maxItems);
     res.json(ok({ offers: hydrated }));
+    });
   } catch (e) {
+    if (e instanceof CustomerLocationError) return res.status(e.code === "LOCATION_REQUIRED" ? 400 : 409).json(fail(e.code, e.message));
     res.status(500).json(fail("COMBO_OFFERS_UNAVAILABLE", e instanceof Error ? e.message : "Unable to load combo offers"));
   }
 });
 
 customerRouter.get("/combo-offers/:id", async (req, res) => {
   try {
-    const offer: any = await ComboOffer.findById(req.params.id).lean();
+    const service = String(req.query.service ?? "Vegetables").trim() || "Vegetables";
+    const customerLocation = customerLocationFromQuery(req.query as Record<string, unknown>);
+    return await withCustomerLocationScope(service.toUpperCase(), customerLocation, async () => {
+    const ownership = customerBranchScopeFilter();
+    const offer: any = await ComboOffer.findOne({ _id: req.params.id, ...ownership }).lean();
     if (!offer || !isComboOfferOpen(offer)) {
       return res.status(404).json(fail("COMBO_OFFER_NOT_FOUND", "This combo offer is unavailable."));
     }
@@ -603,7 +648,9 @@ customerRouter.get("/combo-offers/:id", async (req, res) => {
       return res.status(409).json(fail("COMBO_OFFER_SOLD_OUT", "Not enough items are in stock for this combo right now."));
     }
     res.json(ok({ offer: dto }));
+    });
   } catch (e) {
+    if (e instanceof CustomerLocationError) return res.status(e.code === "LOCATION_REQUIRED" ? 400 : 409).json(fail(e.code, e.message));
     res.status(500).json(fail("COMBO_OFFER_UNAVAILABLE", e instanceof Error ? e.message : "Unable to load this combo offer"));
   }
 });
@@ -667,6 +714,30 @@ customerRouter.post("/service-orders", requireAuth, async (req: AuthedRequest, r
     const config: any = await ServiceConfig.findById(service).lean();
     if (!await isServiceEnabled(service, config?.enabled !== false)) return res.status(409).json(fail("SERVICE_UNAVAILABLE", `${service} is temporarily unavailable.`));
 
+    const storeService = ["Grocery", "Vegetables", "Mart", "Medicine", "Meat"].includes(service);
+    let checkoutScope: TenantRequestScope | undefined = currentTenantScope();
+    if (storeService) {
+      const address = body.address ?? {};
+      if (!isValidCoordinate(Number(address.latitude), Number(address.longitude))) {
+        return res.status(400).json(fail("INVALID_LOCATION", "A valid delivery latitude and longitude are required at checkout."));
+      }
+      const resolved = await resolveNearestCustomerBranch(service, { latitude: Number(address.latitude), longitude: Number(address.longitude) }, String(address.pincode ?? ""));
+      if (!resolved) return res.status(409).json(fail("SERVICE_UNAVAILABLE", "No active branch covers this delivery location."));
+      if (checkoutScope?.branchIds?.length && String(resolved.branch._id) !== String(checkoutScope.branchIds[0])) {
+        return res.status(409).json(fail("LOCATION_CHANGED", "Your delivery location no longer belongs to the selected branch. Refresh service coverage."));
+      }
+      checkoutScope = {
+        tenantId: resolved.tenant.tenantId,
+        role: checkoutScope?.role ?? "CUSTOMER",
+        branchIds: [String(resolved.branch._id)],
+        ...(checkoutScope?.userId ? { userId: checkoutScope.userId } : { userId: String(req.user!._id) }),
+      };
+    }
+
+    if (!checkoutScope?.tenantId || !checkoutScope.branchIds?.length) {
+      return res.status(409).json(fail("SERVICE_UNAVAILABLE", "Choose a delivery location so we can select an active branch before booking."));
+    }
+
     if (["Bike Taxi", "Parcel"].includes(service)) {
       const pickup = String(body.pickup ?? "").trim();
       const drop = String(body.drop ?? "").trim();
@@ -726,6 +797,7 @@ customerRouter.post("/service-orders", requireAuth, async (req: AuthedRequest, r
       const pricingContext = await getPricingSnapshot();
       const orderPayload = {
         reference, service, vendorName: service === "Bike Taxi" ? "Goocart Bike" : "Goocart Parcel", customerId: req.user!._id, customerName: req.user!.name,
+        tenantId: checkoutScope.tenantId, branchId: checkoutScope.branchIds[0],
         status: "READY_FOR_PICKUP", total, details,
         configVersion: pricingContext.configVersion,
         pricingSnapshot: { ...pricingContext, serviceRule: rule, capturedAt: new Date() },
@@ -757,17 +829,24 @@ customerRouter.post("/service-orders", requireAuth, async (req: AuthedRequest, r
     // vendor — preserving the existing per-service and single-vendor rules.
     const STORE_SERVICES = new Set(["Grocery", "Vegetables", "Mart", "Medicine", "Meat"]);
     const isStoreOrder = STORE_SERVICES.has(service);
+    const clientIdempotencyKey = isStoreOrder && String(body.paymentMethod ?? "COD") === "COD" ? String(body.idempotencyKey ?? "").trim() : "";
+    if (clientIdempotencyKey.length > 128) return res.status(400).json(fail("INVALID_IDEMPOTENCY_KEY", "Start checkout again and retry this order."));
+    const clientPayloadHash = clientIdempotencyKey ? crypto.createHash("sha256").update(JSON.stringify(body)).digest("hex") : null;
+    if (clientIdempotencyKey) {
+      const previous: any = await ServiceOrder.findOne({ customerId: req.user!._id, clientIdempotencyKey }).lean();
+      if (previous) {
+        if (previous.clientPayloadHash !== clientPayloadHash) return res.status(409).json(fail("IDEMPOTENCY_CONFLICT", "This checkout attempt was already used for a different cart. Start checkout again."));
+        return res.json(ok({ order: serviceOrderDTO(previous) }, "Order already placed"));
+      }
+    }
     const storeLocationRow: any = isStoreOrder ? await Setting.findById("store_location").lean() : null;
     const storeLocation = storeLocationRow?.value;
-    if (isStoreOrder && !isValidCoordinate(storeLocation?.latitude, storeLocation?.longitude)) {
-      return res.status(409).json(fail("STORE_LOCATION_NOT_CONFIGURED", "Goocart's store pickup location is not set yet. Please contact support."));
-    }
 
     const comboOfferId = String(body.comboOfferId ?? "").trim();
     const comboProductIds: string[] = Array.isArray(body.comboProductIds)
       ? [...new Set((body.comboProductIds as unknown[]).map((id) => String(id)))]
       : [];
-    const comboOfferDoc = comboOfferId ? await loadComboOfferForCheckout(comboOfferId) : null;
+    const comboOfferDoc = comboOfferId ? await (checkoutScope ? runWithTenantScope(checkoutScope, () => loadComboOfferForCheckout(comboOfferId)) : loadComboOfferForCheckout(comboOfferId)) : null;
     if (comboOfferId && !comboOfferDoc) {
       return res.status(409).json(fail("COMBO_OFFER_UNAVAILABLE", "This combo offer is no longer available."));
     }
@@ -794,7 +873,7 @@ customerRouter.post("/service-orders", requireAuth, async (req: AuthedRequest, r
     }
 
     const storeBannerId = String(body.bannerId ?? "").trim();
-    const bannerDoc = storeBannerId && !comboOfferDoc ? await loadBannerForCheckout(storeBannerId) : null;
+    const bannerDoc = storeBannerId && !comboOfferDoc ? await (checkoutScope ? runWithTenantScope(checkoutScope, () => loadBannerForCheckout(storeBannerId)) : loadBannerForCheckout(storeBannerId)) : null;
     const bannerOfferItemByProductId = new Map<string, { price: number; quantity: number; unit: string }>(
       (bannerDoc?.offerItems ?? []).map((item: any) => [String(item.productId), {
         price: Number(item.price),
@@ -806,7 +885,7 @@ customerRouter.post("/service-orders", requireAuth, async (req: AuthedRequest, r
     const lines: any[] = [];
     for (const entry of requested) {
       let quantity = Math.floor(Number(entry.quantity));
-      const product: any = await Product.findById(entry.productId).lean().catch(() => null);
+      const product: any = await (checkoutScope ? runWithTenantScope(checkoutScope, () => Product.findById(entry.productId).lean().catch(() => null)) : Product.findById(entry.productId).lean().catch(() => null));
       const serviceOk = isStoreOrder ? Boolean(product && STORE_SERVICES.has(product.service)) : product?.service === service;
       if (!product || !serviceOk) return res.status(409).json(fail("PRODUCT_UNAVAILABLE", "A selected product is no longer available."));
       const productId = String(product._id);
@@ -829,7 +908,16 @@ customerRouter.post("/service-orders", requireAuth, async (req: AuthedRequest, r
         bannerOfferUnit: bannerOfferCfg ? `${bannerOfferCfg.quantity} ${bannerOfferCfg.unit}`.trim() : "",
       });
     }
-    if (lines.some((line) => String(line.product.vendorId) !== String(lines[0].product.vendorId))) return res.status(409).json(fail("MULTI_VENDOR_CART", "Place separate orders for different stores."));
+    const firstVendorId = String(lines[0].product.vendorId);
+    const incompatibleLines = lines.filter((line) => String(line.product.vendorId) !== firstVendorId);
+    if (incompatibleLines.length) {
+      const comboVendorIds = new Set(lines.filter((line) => line.isComboLine).map((line) => String(line.product.vendorId)));
+      const names = incompatibleLines.slice(0, 3).map((line) => line.product.name).join(", ");
+      if (comboVendorIds.size > 1) {
+        return res.status(409).json(fail("COMBO_STORE_MISMATCH", `This vegetable combo contains products from different stores, including ${names}. Choose vegetables from one store or contact support to correct this offer.`));
+      }
+      return res.status(409).json(fail("MULTI_VENDOR_CART", `These products are from another store: ${names}. Remove them from this cart or place a separate order.`));
+    }
 
     // Prescription medicines are served only against a valid prescription.
     // The client must explicitly attest it holds one (prescriptionProvided);
@@ -847,8 +935,18 @@ customerRouter.post("/service-orders", requireAuth, async (req: AuthedRequest, r
     const pricing = pricingContext.pricing;
     const rawTip = Math.max(0, Math.round(Number(body.tip ?? 0)) || 0);
     const subtotal = Math.round(lines.reduce((sum, line) => sum + line.unitPrice * line.quantity, 0));
+    const vendorUser: any = checkoutScope
+      ? await runWithTenantScope(checkoutScope, () => User.findById(lines[0].product.vendorId, { vendorId: 1 }).lean())
+      : await User.findById(lines[0].product.vendorId, { vendorId: 1 }).lean();
+    const vendorRestaurant: any = vendorUser?.vendorId ? await Restaurant.findById(vendorUser.vendorId, { name: 1, address: 1, latitude: 1, longitude: 1 }).lean() : null;
+    const deliveryPickup = vendorRestaurant && isValidCoordinate(Number(vendorRestaurant.latitude), Number(vendorRestaurant.longitude))
+      ? { address: vendorRestaurant.address || vendorRestaurant.name || "Vendor", latitude: Number(vendorRestaurant.latitude), longitude: Number(vendorRestaurant.longitude) }
+      : storeLocation;
+    if (isStoreOrder && !isValidCoordinate(deliveryPickup?.latitude, deliveryPickup?.longitude)) {
+      return res.status(409).json(fail("VENDOR_LOCATION_REQUIRED", "This vendor has no valid pickup coordinates. Admin must correct the vendor location before accepting orders."));
+    }
     const deliveryDistanceKm = isStoreOrder && isValidCoordinate(body.address?.latitude, body.address?.longitude)
-      ? haversineKm({ latitude: Number(storeLocation.latitude), longitude: Number(storeLocation.longitude) }, { latitude: Number(body.address.latitude), longitude: Number(body.address.longitude) })
+      ? haversineKm({ latitude: Number(deliveryPickup.latitude), longitude: Number(deliveryPickup.longitude) }, { latitude: Number(body.address.latitude), longitude: Number(body.address.longitude) })
       : null;
     let deliveryFee = isStoreOrder ? calculateDistanceDeliveryFee(deliveryDistanceKm, pricing) : pricing.deliveryFee;
     let bannerDiscount = 0;
@@ -989,7 +1087,9 @@ customerRouter.post("/service-orders", requireAuth, async (req: AuthedRequest, r
           if (!prepared.completed) return res.json(ok({ paymentRequired: true, payment: prepared.payment }, "Continue to secure payment"));
         }
 
-        const held = await reserveLines(reservePayload, req.user!._id, PAYMENT_RESERVATION_TTL_MS);
+        const held = checkoutScope
+          ? await runWithTenantScope(checkoutScope, () => reserveLines(reservePayload, req.user!._id, PAYMENT_RESERVATION_TTL_MS))
+          : await reserveLines(reservePayload, req.user!._id, PAYMENT_RESERVATION_TTL_MS);
         if (!held.ok) {
           const failedLine = lines.find((line) => String(line.product._id) === held.productId);
           return res.status(409).json(fail("OUT_OF_STOCK", `${failedLine?.product.name ?? "An item"} just sold out.`));
@@ -1029,7 +1129,9 @@ customerRouter.post("/service-orders", requireAuth, async (req: AuthedRequest, r
     // transaction): either the whole cart's stock is held, or none of it is
     // — a cart that fails on its third item can no longer leave the first
     // two silently decremented with nothing to show for it.
-    if (!reserved) reserved = await reserveLines(reservePayload, req.user!._id);
+    if (!reserved) reserved = checkoutScope
+      ? await runWithTenantScope(checkoutScope, () => reserveLines(reservePayload, req.user!._id))
+      : await reserveLines(reservePayload, req.user!._id);
     if (!reserved.ok) {
       const failedLine = lines.find((line) => String(line.product._id) === reserved.productId);
       return res.status(409).json(fail("OUT_OF_STOCK", `${failedLine?.product.name ?? "An item"} just sold out.`));
@@ -1042,11 +1144,12 @@ customerRouter.post("/service-orders", requireAuth, async (req: AuthedRequest, r
     let order;
     const held=reserved.reservations.map(r=>r.reservationId);
     try {
-      order = await ServiceOrder.db.transaction(async session=>{
+      const createOrderTransaction = async () => ServiceOrder.db.transaction(async session=>{
         const [created]=await ServiceOrder.create([{
         configVersion: pricingContext.configVersion,
         pricingSnapshot: { ...pricingContext, capturedAt: new Date() },
         reference, service, vendorId: lines[0].product.vendorId, vendorName: lines[0].product.vendorName, customerId: req.user!._id, customerName: req.user!.name,
+        ...(clientIdempotencyKey ? { clientIdempotencyKey, clientPayloadHash } : {}),
         paymentMethod,
         paymentStatus: paymentMethod === "COD" ? "NOT_APPLICABLE" : "PAID",
         paymentProvider: paymentMethod === "COD" ? null : "RAZORPAY",
@@ -1068,14 +1171,14 @@ customerRouter.post("/service-orders", requireAuth, async (req: AuthedRequest, r
             })),
             ...giftItemRows,
           ],
-          services: distinctServices, serviceGroup: "GoCart Store",
+          services: distinctServices, serviceGroup: "GooCart Store",
           prescriptionRequired: rxLines.length > 0, prescriptionProvided: rxLines.length ? body.prescriptionProvided === true : undefined,
           address: body.address ?? null,
           ...(comboOfferId ? { comboOfferId, comboProductIds: [...comboSelectedSet] } : {}),
           ...(isStoreOrder ? {
-            pickup: storeLocation.address || "Goocart Store",
-            pickupLatitude: storeLocation.latitude,
-            pickupLongitude: storeLocation.longitude,
+            pickup: deliveryPickup.address || "Vendor",
+            pickupLatitude: deliveryPickup.latitude,
+            pickupLongitude: deliveryPickup.longitude,
             drop: [body.address?.house, body.address?.street, body.address?.area, body.address?.city, body.address?.pincode].filter(Boolean).join(", "),
             dropLatitude: body.address?.latitude,
             dropLongitude: body.address?.longitude,
@@ -1114,6 +1217,7 @@ customerRouter.post("/service-orders", requireAuth, async (req: AuthedRequest, r
         if (paymentIntent) await completeRazorpayIntent(paymentIntent,"ServiceOrder",created._id,session);
         return created;
       });
+      order = checkoutScope ? await runWithTenantScope(checkoutScope, createOrderTransaction) : await createOrderTransaction();
     } catch (e) {
       if (paymentIntent) {
         const current=await findRazorpayIntent(paymentIntent.id,req.user!._id,"SERVICE");
@@ -1127,6 +1231,10 @@ customerRouter.post("/service-orders", requireAuth, async (req: AuthedRequest, r
       // created — give the stock back now rather than leaving it stuck
       // until the expiry sweep catches it minutes from now.
       await releaseReservations(reserved.reservations.map((r) => r.reservationId));
+      if (clientIdempotencyKey && (e as any)?.code === 11000) {
+        const previous: any = await ServiceOrder.findOne({ customerId: req.user!._id, clientIdempotencyKey }).lean();
+        if (previous?.clientPayloadHash === clientPayloadHash) return res.json(ok({ order: serviceOrderDTO(previous) }, "Order already placed"));
+      }
       if (paymentIntent) await refundRazorpayPayment(paymentIntent);
       throw e;
     }

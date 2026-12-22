@@ -7,13 +7,13 @@ import { MongoMemoryServer } from "mongodb-memory-server";
 // item photo + discount, percentage offers via coupons scoped to a vendor,
 // and delivery-partner KYC (Aadhaar/PAN/bank details).
 test("admin can onboard a vendor and a delivery partner with the new fields, and stats/offers work end to end", async (t) => {
-  const mongo = await MongoMemoryServer.create();
+  const mongo = await MongoMemoryServer.create({ instance: { launchTimeout: 30_000 } });
   process.env.MONGODB_URI = mongo.getUri();
   process.env.MONGODB_DB = "goocart-onboarding-test";
   process.env.AWS_LAMBDA_FUNCTION_NAME = "test";
   process.env.ADMIN_USER_EMAILS = "admin@onboarding.test";
 
-  const [{ default: app }, { connectDb, disconnectDb }, { Order }] = await Promise.all([
+  const [{ default: app }, { connectDb, disconnectDb }, { Order, User }] = await Promise.all([
     import(`../dist/index.js?test=${Date.now()}`),
     import("../dist/lib/db.js"),
     import("../dist/models.js"),
@@ -218,6 +218,13 @@ test("admin can onboard a vendor and a delivery partner with the new fields, and
   assert.ok(listedPartner);
   assert.equal(listedPartner.bankDetails.ifsc, "HDFC0001234");
   assert.equal(listedPartner.photoUrl, TINY_PNG);
+  const legacyPartner = await User.create({ email: "legacy.partner@partner.test", name: "Legacy Partner", role: "DELIVERY_PARTNER", status: "ACTIVE" });
+  const eligibilityReport = await request("/api/v1/admin/partners/eligibility-report", { token: admin.token });
+  assert.equal(eligibilityReport.status, 200, JSON.stringify(eligibilityReport.json));
+  const legacyRow = eligibilityReport.json.data.partners.find((p) => p.partnerId === String(legacyPartner._id));
+  assert.equal(legacyRow.grantMode, "LEGACY_DEFAULT");
+  assert.equal(legacyRow.missingBranch, true);
+  assert.ok(eligibilityReport.json.data.legacy >= 1);
 
   // Editing KYC fields writes a before/after audit snapshot of the full
   // document — this is where Aadhaar/PAN/bank details/photo must be

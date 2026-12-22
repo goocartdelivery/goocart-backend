@@ -5,8 +5,11 @@ import { getPricingSettings } from "../lib/pricingSettings.js";
 import { bannerDealLabel, isBannerOfferOpen, loadBannerOfferItems, remainingClaims } from "../lib/bannerOffers.js";
 import { estimateDeliveryWindow, haversineKm, isValidCoordinate, ORDER_PREPARATION_MINUTES, parseCoordinate } from "../lib/geo.js";
 import { getRestaurantRatingSummaries } from "../lib/ratings.js";
+import { CustomerLocationError, customerBranchScopeFilter, withCustomerLocationScope } from "../lib/customerLocationScope.js";
+import { validServiceRadiusKm } from "../lib/serviceability.js";
 
 export const catalogRouter = Router();
+const allowAdminCatalogWithoutLocation = (req: any) => ["SUPER_ADMIN", "FRANCHISE_ADMIN", "BRANCH_ADMIN"].includes(String(req.user?.role ?? ""));
 
 function storedImageUrl(value: any): string | null {
   if (typeof value === "string") return value.trim() || null;
@@ -83,6 +86,7 @@ function toRestaurantDTO(r: any, customerLocation?: CustomerLocation) {
     longitude: r.longitude,
     locationSource: r.locationSource ?? "UNKNOWN",
     locationCapturedAt: r.locationCapturedAt ?? null,
+    serviceRadiusKm: validServiceRadiusKm(r.serviceRadiusKm),
     offers: (r.offers ?? []).map((o: any) => ({ id: String(o._id), title: o.title, description: o.description ?? null })),
     manualOrderAcceptance: r.manualOrderAcceptance !== false,
     autoAcceptanceMode: r.autoAcceptanceMode ?? (r.manualOrderAcceptance === false ? "AUTOMATIC" : "MANUAL"),
@@ -124,23 +128,26 @@ function toFoodItemDTO(f: any) {
 catalogRouter.get("/restaurants", async (req, res) => {
   try {
     const customerLocation = customerLocationFromQuery(req.query as Record<string, unknown>);
-    const q = String(req.query.q ?? "").trim();
-    const filter: Record<string, unknown> = {};
+    return await withCustomerLocationScope("FOOD", customerLocation, async () => {
+      const q = String(req.query.q ?? "").trim();
+      const filter: Record<string, unknown> = { ...customerBranchScopeFilter(), status: "ACTIVE", isOpen: { $in: [true, false] } };
 
-    if (q) filter.$or = [{ name: { $regex: escapeRegex(q), $options: "i" } }, { cuisines: { $regex: escapeRegex(q), $options: "i" } }];
-    if (req.query.vegOnly === "true") filter.vegOnly = true;
-    if (req.query.cuisine) filter.cuisines = { $regex: escapeRegex(String(req.query.cuisine)), $options: "i" };
-    if (req.query.withOffers === "true") filter["offers.0"] = { $exists: true };
+      if (q) filter.$or = [{ name: { $regex: escapeRegex(q), $options: "i" } }, { cuisines: { $regex: escapeRegex(q), $options: "i" } }];
+      if (req.query.vegOnly === "true") filter.vegOnly = true;
+      if (req.query.cuisine) filter.cuisines = { $regex: escapeRegex(String(req.query.cuisine)), $options: "i" };
+      if (req.query.withOffers === "true") filter["offers.0"] = { $exists: true };
 
-    const rows = await withLiveRestaurantRatings(await Restaurant.find(filter).sort({ isOpen: -1 }).lean());
-    let restaurants = rows
-      .map((row: any) => toRestaurantDTO(row, customerLocation))
-      .filter((row: any) => !req.query.minRating || row.rating >= Number(req.query.minRating))
-      .filter((row: any) => !req.query.maxDeliveryMinutes || row.deliveryTimeMax <= Number(req.query.maxDeliveryMinutes));
-    if (!customerLocation) restaurants = restaurants.sort((a: any, b: any) => b.rating - a.rating);
-    if (customerLocation) restaurants = restaurants.sort((a: any, b: any) => (a.distanceKm ?? Number.POSITIVE_INFINITY) - (b.distanceKm ?? Number.POSITIVE_INFINITY));
-    res.json(ok({ restaurants }));
+      const rows = await withLiveRestaurantRatings(await Restaurant.find(filter).sort({ isOpen: -1 }).lean());
+      let restaurants = rows
+        .map((row: any) => toRestaurantDTO(row, customerLocation))
+        .filter((row: any) => { const radius = validServiceRadiusKm(row.serviceRadiusKm); return radius !== null && row.distanceKm !== null && row.distanceKm <= radius; })
+        .filter((row: any) => !req.query.minRating || row.rating >= Number(req.query.minRating))
+        .filter((row: any) => !req.query.maxDeliveryMinutes || row.deliveryTimeMax <= Number(req.query.maxDeliveryMinutes));
+      restaurants = restaurants.sort((a: any, b: any) => (a.distanceKm ?? Number.POSITIVE_INFINITY) - (b.distanceKm ?? Number.POSITIVE_INFINITY));
+      res.json(ok({ restaurants }));
+    }, allowAdminCatalogWithoutLocation(req));
   } catch (e) {
+    if (e instanceof CustomerLocationError) return res.status(e.code === "LOCATION_REQUIRED" ? 400 : 409).json(fail(e.code, e.message));
     if (e instanceof Error && e.message === "INVALID_CUSTOMER_LOCATION") return res.status(400).json(fail("INVALID_LOCATION", "Provide valid customer latitude and longitude."));
     res.status(500).json(fail("CATALOG_UNAVAILABLE", e instanceof Error ? e.message : "Unable to load restaurants"));
   }
@@ -149,18 +156,24 @@ catalogRouter.get("/restaurants", async (req, res) => {
 catalogRouter.get("/restaurants/:id", async (req, res) => {
   try {
     const customerLocation = customerLocationFromQuery(req.query as Record<string, unknown>);
-    const foundRestaurant = await Restaurant.findById(req.params.id).lean().catch(() => null);
-    if (!foundRestaurant) return res.status(404).json(fail("RESTAURANT_NOT_FOUND", "Restaurant not found"));
-    const [restaurant] = await withLiveRestaurantRatings([foundRestaurant]);
+    return await withCustomerLocationScope("FOOD", customerLocation, async () => {
+      const foundRestaurant = await Restaurant.findOne({ ...customerBranchScopeFilter(), _id: req.params.id, status: "ACTIVE" }).lean().catch(() => null);
+      if (!foundRestaurant) return res.status(404).json(fail("RESTAURANT_NOT_FOUND", "Restaurant not found"));
+      const [restaurant] = await withLiveRestaurantRatings([foundRestaurant]);
+      const dto = toRestaurantDTO(restaurant, customerLocation);
+      const radius = validServiceRadiusKm((restaurant as any).serviceRadiusKm);
+      if (radius === null || dto.distanceKm === null || dto.distanceKm > radius) return res.status(404).json(fail("RESTAURANT_UNAVAILABLE", "This restaurant does not deliver to your location."));
 
-    const items = await FoodItem.find({ restaurantId: restaurant._id }).sort({ bestseller: -1, name: 1 }).lean();
-    const categories = (restaurant.categories ?? [])
+      const items = await FoodItem.find({ ...customerBranchScopeFilter(), restaurantId: restaurant._id, available: true }).sort({ bestseller: -1, name: 1 }).lean();
+      const categories = (restaurant.categories ?? [])
       .slice()
       .sort((a: any, b: any) => a.sortOrder - b.sortOrder)
       .map((c: any) => ({ id: c.key, name: c.name }));
 
-    res.json(ok({ restaurant: toRestaurantDTO(restaurant, customerLocation), categories, items: items.map(toFoodItemDTO) }));
+      res.json(ok({ restaurant: dto, categories, items: items.map(toFoodItemDTO) }));
+    }, allowAdminCatalogWithoutLocation(req));
   } catch (e) {
+    if (e instanceof CustomerLocationError) return res.status(e.code === "LOCATION_REQUIRED" ? 400 : 409).json(fail(e.code, e.message));
     if (e instanceof Error && e.message === "INVALID_CUSTOMER_LOCATION") return res.status(400).json(fail("INVALID_LOCATION", "Provide valid customer latitude and longitude."));
     res.status(500).json(fail("CATALOG_UNAVAILABLE", e instanceof Error ? e.message : "Unable to load restaurant"));
   }
@@ -171,33 +184,41 @@ catalogRouter.get("/search", async (req, res) => {
     const customerLocation = customerLocationFromQuery(req.query as Record<string, unknown>);
     const q = String(req.query.q ?? "").trim();
     if (!q) return res.json(ok({ restaurants: [], items: [] }));
+    return await withCustomerLocationScope("FOOD", customerLocation, async () => {
 
     // Cap query time so a slow/unreachable MongoDB fails fast instead of
     // hanging until the mobile client aborts with a TIMEOUT redbox.
+    const scope = customerBranchScopeFilter();
     const [restaurants, items] = await Promise.all([
-      Restaurant.find({ $or: [{ name: { $regex: escapeRegex(q), $options: "i" } }, { cuisines: { $regex: escapeRegex(q), $options: "i" } }] })
+      Restaurant.find({ ...scope, status: "ACTIVE", $or: [{ name: { $regex: escapeRegex(q), $options: "i" } }, { cuisines: { $regex: escapeRegex(q), $options: "i" } }] })
         .limit(24)
         .maxTimeMS(8000)
         .lean(),
-      FoodItem.find({ name: { $regex: escapeRegex(q), $options: "i" } }).sort({ bestseller: -1 }).limit(40).maxTimeMS(8000).lean(),
+      FoodItem.find({ ...scope, name: { $regex: escapeRegex(q), $options: "i" } }).sort({ bestseller: -1 }).limit(40).maxTimeMS(8000).lean(),
     ]);
 
     // One lookup for the restaurant names the matched dishes belong to.
     const names = new Map<string, string>();
     if (items.length) {
-      const owners = await Restaurant.find({ _id: { $in: items.map((i: any) => i.restaurantId) } }, { name: 1 }).lean();
+      const owners = await Restaurant.find({ ...scope, _id: { $in: items.map((i: any) => i.restaurantId) } }, { name: 1 }).lean();
       owners.forEach((o: any) => names.set(String(o._id), o.name));
     }
 
     const liveRestaurants = await withLiveRestaurantRatings(restaurants as any[]);
+    const scopedRestaurants = liveRestaurants.filter((row: any) => {
+      const dto = toRestaurantDTO(row, customerLocation);
+      const radius = validServiceRadiusKm(row.serviceRadiusKm);
+      return radius !== null && dto.distanceKm !== null && dto.distanceKm <= radius;
+    }, allowAdminCatalogWithoutLocation(req));
+    const allowedRestaurantIds = new Set(scopedRestaurants.map((row: any) => String(row._id)));
     res.json(
       ok({
-        restaurants: liveRestaurants
+        restaurants: scopedRestaurants
           .map((row: any) => toRestaurantDTO(row, customerLocation))
           .sort((a: any, b: any) => customerLocation
             ? (a.distanceKm ?? Number.POSITIVE_INFINITY) - (b.distanceKm ?? Number.POSITIVE_INFINITY)
             : b.rating - a.rating),
-        items: items.map((i: any) => ({
+        items: items.filter((i: any) => allowedRestaurantIds.has(String(i.restaurantId))).map((i: any) => ({
           id: String(i._id),
           restaurantId: String(i.restaurantId),
           restaurantName: names.get(String(i.restaurantId)) ?? "",
@@ -208,7 +229,9 @@ catalogRouter.get("/search", async (req, res) => {
         })),
       }),
     );
+    });
   } catch (e) {
+    if (e instanceof CustomerLocationError) return res.status(e.code === "LOCATION_REQUIRED" ? 400 : 409).json(fail(e.code, e.message));
     if (e instanceof Error && e.message === "INVALID_CUSTOMER_LOCATION") return res.status(400).json(fail("INVALID_LOCATION", "Provide valid customer latitude and longitude."));
     res.status(500).json(fail("SEARCH_UNAVAILABLE", e instanceof Error ? e.message : "Search failed"));
   }
@@ -225,10 +248,13 @@ catalogRouter.get("/dishes", async (req, res) => {
     if (!raw) return res.json(ok({ items: [] }));
     const terms = raw.split(/\s+/).filter(Boolean);
     const regex = new RegExp(terms.map(escapeRegex).join("|"), "i");
+    const customerLocation = customerLocationFromQuery(req.query as Record<string, unknown>);
+    return await withCustomerLocationScope("FOOD", customerLocation, async () => {
 
+    const scope = customerBranchScopeFilter();
     const [restaurants, items] = await Promise.all([
-      Restaurant.find({ $or: [{ name: regex }, { cuisines: regex }] }).lean(),
-      FoodItem.find({ $or: [{ name: regex }, { description: regex }], available: true }).sort({ bestseller: -1, rating: -1 }).limit(80).lean(),
+      Restaurant.find({ ...scope, status: "ACTIVE", $or: [{ name: regex }, { cuisines: regex }] }).lean(),
+      FoodItem.find({ ...scope, $or: [{ name: regex }, { description: regex }], available: true }).sort({ bestseller: -1, rating: -1 }).limit(80).lean(),
     ]);
 
     const liveRestaurants = await withLiveRestaurantRatings(restaurants as any[]);
@@ -239,7 +265,11 @@ catalogRouter.get("/dishes", async (req, res) => {
       owners.forEach((o: any) => names.set(String(o._id), o.name));
     }
 
-    const matchingRestaurantIds = new Set(liveRestaurants.map((r: any) => String(r._id)));
+    const matchingRestaurantIds = new Set(liveRestaurants.filter((r: any) => {
+      const dto = toRestaurantDTO(r, customerLocation);
+      const radius = validServiceRadiusKm(r.serviceRadiusKm);
+      return radius !== null && dto.distanceKm !== null && dto.distanceKm <= radius;
+    }).map((r: any) => String(r._id)));
     const dishes = items
       .filter((i: any) => matchingRestaurantIds.has(String(i.restaurantId)) || regex.test(i.name))
       .slice(0, 48)
@@ -259,7 +289,9 @@ catalogRouter.get("/dishes", async (req, res) => {
       }));
 
     res.json(ok({ items: dishes }));
+    }, allowAdminCatalogWithoutLocation(req));
   } catch (e) {
+    if (e instanceof CustomerLocationError) return res.status(e.code === "LOCATION_REQUIRED" ? 400 : 409).json(fail(e.code, e.message));
     res.status(500).json(fail("DISHES_UNAVAILABLE", e instanceof Error ? e.message : "Unable to load dishes"));
   }
 });
@@ -267,17 +299,23 @@ catalogRouter.get("/dishes", async (req, res) => {
 catalogRouter.get("/coupons", async (req, res) => {
   try {
     const serviceFilter = String(req.query.service ?? "").trim();
-    const filter: Record<string, unknown> = { active: true };
+    const scope = customerBranchScopeFilter();
+    const filter: Record<string, unknown> = { ...scope, active: true };
     if (serviceFilter) filter.service = serviceFilter;
+    const now = new Date();
+    filter.$and = [
+      { $or: [{ startsAt: null }, { startsAt: { $exists: false } }, { startsAt: { $lte: now } }] },
+      { $or: [{ endsAt: null }, { endsAt: { $exists: false } }, { endsAt: { $gt: now } }] },
+    ];
     const rows = await Coupon.find(filter).lean();
     const restaurantIds = [...new Set(rows.flatMap((c: any) => (c.targetRestaurantIds ?? []).map(String)))];
     const foodItemIds = [...new Set(rows.flatMap((c: any) => [...(c.targetFoodItemIds ?? []), ...(c.giftFoodItemIds ?? [])].map(String)))];
     const productIds = [...new Set(rows.flatMap((c: any) => [...(c.targetProductIds ?? []), ...(c.giftProductIds ?? [])].map(String)))];
-    const foodItems = foodItemIds.length ? await FoodItem.find({ _id: { $in: foodItemIds } }, { restaurantId: 1, name: 1, price: 1, veg: 1, imageUrl: 1 }).lean() : [];
-    const products = productIds.length ? await Product.find({ _id: { $in: productIds } }, { name: 1, service: 1, price: 1, imageUrl: 1 }).lean() : [];
+    const foodItems = foodItemIds.length ? await FoodItem.find({ ...scope, _id: { $in: foodItemIds } }, { restaurantId: 1, name: 1, price: 1, veg: 1, imageUrl: 1 }).lean() : [];
+    const products = productIds.length ? await Product.find({ ...scope, _id: { $in: productIds } }, { name: 1, service: 1, price: 1, imageUrl: 1 }).lean() : [];
     const foodRestaurantIds = foodItems.map((f: any) => String(f.restaurantId));
     const restaurants = [...new Set([...restaurantIds, ...foodRestaurantIds])].length
-      ? await Restaurant.find({ _id: { $in: [...new Set([...restaurantIds, ...foodRestaurantIds])] } }, { name: 1 }).lean()
+      ? await Restaurant.find({ ...scope, _id: { $in: [...new Set([...restaurantIds, ...foodRestaurantIds])] } }, { name: 1 }).lean()
       : [];
     const restaurantNames = new Map(restaurants.map((r: any) => [String(r._id), r.name]));
     const foodItemNames = new Map(foodItems.map((f: any) => [String(f._id), f.name]));
@@ -293,6 +331,8 @@ catalogRouter.get("/coupons", async (req, res) => {
           type: c.type,
           value: c.value,
           minOrder: c.minOrder,
+          startsAt: c.startsAt ?? null,
+          endsAt: c.endsAt ?? null,
           maxDiscount: c.maxDiscount ?? null,
           firstOrderOnly: Boolean(c.firstOrderOnly),
           maxDistanceKm: c.maxDistanceKm ?? null,
@@ -325,6 +365,7 @@ catalogRouter.get("/coupons", async (req, res) => {
       }),
     );
   } catch (e) {
+    if (e instanceof CustomerLocationError) return res.status(e.code === "LOCATION_REQUIRED" ? 400 : 409).json(fail(e.code, e.message));
     res.status(500).json(fail("COUPONS_UNAVAILABLE", e instanceof Error ? e.message : "Unable to load coupons"));
   }
 });
@@ -340,7 +381,7 @@ catalogRouter.get("/banners", async (req, res) => {
     if (!BANNER_SERVICES.includes(service as (typeof BANNER_SERVICES)[number])) {
       return res.status(400).json(fail("INVALID_SERVICE", "Pass a valid service query (e.g. ?service=FOOD)."));
     }
-    const rows = await Banner.find({ active: true, service }).sort({ sortOrder: 1, createdAt: 1 }).lean();
+    const rows = await Banner.find({ ...customerBranchScopeFilter(), active: true, service }).sort({ sortOrder: 1, createdAt: 1 }).lean();
     const banners = rows
       .filter((b: any) => (b.linkType === "PRODUCTS" || b.dealType === "FOOD_GIFT_TIERS" ? isBannerOfferOpen(b) : true))
       .map((b: any) => {
@@ -372,6 +413,7 @@ catalogRouter.get("/banners", async (req, res) => {
       });
     res.json(ok({ banners }));
   } catch (e) {
+    if (e instanceof CustomerLocationError) return res.status(e.code === "LOCATION_REQUIRED" ? 400 : 409).json(fail(e.code, e.message));
     res.status(500).json(fail("BANNERS_UNAVAILABLE", e instanceof Error ? e.message : "Unable to load banners"));
   }
 });
@@ -380,7 +422,7 @@ catalogRouter.get("/banners", async (req, res) => {
 // first-N customer limit (or end date) has been reached.
 catalogRouter.get("/banners/:id", async (req, res) => {
   try {
-    const banner: any = await Banner.findById(req.params.id).lean();
+    const banner: any = await Banner.findOne({ ...customerBranchScopeFilter(), _id: req.params.id }).lean();
     if (!banner || !banner.active) {
       return res.status(404).json(fail("BANNER_NOT_FOUND", "This offer is no longer available."));
     }
@@ -418,6 +460,7 @@ catalogRouter.get("/banners/:id", async (req, res) => {
       }),
     );
   } catch (e) {
+    if (e instanceof CustomerLocationError) return res.status(e.code === "LOCATION_REQUIRED" ? 400 : 409).json(fail(e.code, e.message));
     res.status(500).json(fail("BANNER_UNAVAILABLE", e instanceof Error ? e.message : "Unable to load this offer"));
   }
 });

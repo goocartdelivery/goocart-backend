@@ -10,6 +10,10 @@ import {
   trackSearch,
   type RecCategory,
 } from "../lib/recommendations.js";
+import { currentTenantScope } from "../lib/tenantContext.js";
+import { CustomerLocationError, withCustomerLocationScope } from "../lib/customerLocationScope.js";
+import { isValidCoordinate } from "../lib/geo.js";
+import { User } from "../models.js";
 
 export const recommendationsRouter = Router();
 
@@ -72,10 +76,26 @@ recommendationsRouter.get("/recommendations", async (req: AuthedRequest, res) =>
     const categoryRaw = String(req.query.category ?? "food").toLowerCase();
     if (!isRecCategory(categoryRaw)) return res.status(400).json(fail("INVALID_CATEGORY", "category must be food, grocery, vegetables, mart or meat."));
     const category: RecCategory = categoryRaw;
-    const result = await getRecommendations(req.user?._id ?? null, category);
-    const limit = Math.min(50, Math.max(1, Number(req.query.limit) || result.items.length));
-    res.json(ok({ category, personalized: result.personalized, basedOn: result.basedOn, items: result.items.slice(0, limit) }));
+    const service = category === "food" ? "FOOD" : category.toUpperCase();
+    const latitude = Number(req.query.latitude ?? req.query.lat);
+    const longitude = Number(req.query.longitude ?? req.query.lng);
+    let location = isValidCoordinate(latitude, longitude) ? { latitude, longitude } : undefined;
+    if (!location && req.user?._id) {
+      const customer: any = await User.findById(req.user._id, { addresses: 1 }).lean();
+      const address = (customer?.addresses ?? []).find((item: any) => item.isDefault) ?? customer?.addresses?.[0];
+      if (isValidCoordinate(Number(address?.latitude), Number(address?.longitude))) {
+        location = { latitude: Number(address.latitude), longitude: Number(address.longitude) };
+      }
+    }
+    const load = async () => {
+      const result = await getRecommendations(req.user?._id ?? null, category);
+      const limit = Math.min(50, Math.max(1, Number(req.query.limit) || result.items.length));
+      res.json(ok({ category, personalized: result.personalized, basedOn: result.basedOn, items: result.items.slice(0, limit) }));
+    };
+    if (currentTenantScope()?.branchIds?.length) return await load();
+    return await withCustomerLocationScope(service, location, load);
   } catch (e) {
+    if (e instanceof CustomerLocationError) return res.status(e.code === "LOCATION_REQUIRED" ? 400 : 409).json(fail(e.code, e.message));
     res.status(500).json(fail("RECOMMENDATIONS_UNAVAILABLE", e instanceof Error ? e.message : "Could not load recommendations"));
   }
 });

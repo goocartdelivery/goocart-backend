@@ -40,6 +40,8 @@ import { homepage } from "./routes/homepage.js";
 import { reconcileRewards } from "./lib/rewardPool.js";
 import { processTerms } from "./routes/franchise.js";
 import { serviceabilityRouter } from "./routes/serviceability.js";
+import { verifyServiceabilityProof } from "./lib/serviceabilityProof.js";
+import { isBranchOpen } from "./lib/branchSchedule.js";
 
 dotenv.config();
 // Local secrets can be split from the Atlas connection file. Both files are
@@ -135,6 +137,11 @@ app.use(async (req: any, res, next) => {
   let requestedBranch = (!user || user?.role === "CUSTOMER")
     ? String(req.get("x-goocart-branch") ?? req.query?.branchId ?? req.body?.branchId ?? "").trim()
     : "";
+  const clientSelectedBranch = Boolean(requestedBranch);
+  if (clientSelectedBranch && [req.query?.branchId, req.body?.branchId]
+    .some((value) => value !== undefined && String(value).trim() !== requestedBranch)) {
+    return res.status(403).json(fail("BRANCH_CONTEXT_MISMATCH", "The selected branch does not match this request."));
+  }
   const ownedOrderId = req.params?.id ?? req.body?.orderId ?? req.query?.orderId;
   if (!requestedBranch && user?.role === "CUSTOMER" && ownedOrderId) {
     const [foodOrder, serviceOrder]: any[] = await Promise.all([
@@ -145,11 +152,28 @@ app.use(async (req: any, res, next) => {
     if (ownedOrder?.branchId) requestedBranch = String(ownedOrder.branchId);
   }
   if (requestedBranch) {
+    if (clientSelectedBranch) {
+      const proof = verifyServiceabilityProof(String(req.get("x-goocart-serviceability") ?? ""));
+      const requestedService = String(req.get("x-goocart-service") ?? "").trim().toUpperCase();
+      if (!proof || proof.branchId !== requestedBranch || proof.service !== requestedService) {
+        return res.status(403).json(fail("SERVICEABILITY_PROOF_REQUIRED", "Check service coverage for this location again."));
+      }
+    }
     try {
       const branch: any = await Branch.findById(requestedBranch).lean();
       const tenant: any = branch ? await Tenant.findOne({ tenantId: branch.tenantId }).lean() : null;
       const plan: any = tenant?.planId ? await SubscriptionPlan.findById(tenant.planId, { active: 1, services: 1 }).lean() : null;
       if (!branch || branch.status !== "ACTIVE" || tenant?.status !== "ACTIVE" || (tenant.subscriptionStatus && !["ACTIVE", "TRIAL"].includes(tenant.subscriptionStatus)) || termExpired(tenant) || (tenant.planId && !plan?.active)) return res.status(404).json(fail("BRANCH_UNAVAILABLE", "The selected branch is unavailable."));
+      if (clientSelectedBranch) {
+        const proof = verifyServiceabilityProof(String(req.get("x-goocart-serviceability") ?? ""));
+        if (!proof || proof.tenantId !== branch.tenantId || !tenant.services?.some((value: unknown) => String(value).trim().toUpperCase() === proof.service) ||
+          (tenant.planId && !plan?.services?.some((value: unknown) => String(value).trim().toUpperCase() === proof.service))) {
+          return res.status(403).json(fail("SERVICEABILITY_CONTEXT_INVALID", "The selected branch does not serve this service."));
+        }
+        if (!isBranchOpen(branch.schedule, proof.service)) {
+          return res.status(409).json(fail("BRANCH_CLOSED", "This branch is closed for the selected service. Check coverage again."));
+        }
+      }
       return runWithTenantScope({ tenantId: branch.tenantId, role: user?.role ?? "PUBLIC", branchIds: [String(branch._id)], ...(user ? { userId: String(user._id) } : {}) }, next);
     } catch {
       return res.status(400).json(fail("INVALID_BRANCH", "The selected branch is invalid."));

@@ -119,6 +119,16 @@ export function distanceKm(from: Coordinates, to: Coordinates): number {
 }
 
 /**
+ * Return the effective vendor radius without allowing malformed legacy values
+ * to accidentally make a vendor global. Missing/invalid radii are therefore
+ * treated as unavailable until an administrator corrects the record.
+ */
+export function validServiceRadiusKm(value: unknown): number | null {
+  const radius = Number(value);
+  return Number.isFinite(radius) && radius > 0 && radius <= 500 ? radius : null;
+}
+
+/**
  * Evaluate an explicitly configured branch service zone. Missing coverage is
  * unavailable by design; no default radius or city-name inference is used.
  */

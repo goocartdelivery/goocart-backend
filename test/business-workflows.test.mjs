@@ -94,7 +94,9 @@ test("reward thresholds support a configurable 2 L tier and recalculate on cart 
 
 test("homepage requires approval, rejects invalid references and restores earlier content",async ()=>{
   const root="/branches/"+other.id+"/homepage";
-  const read=async()=>success(await apiGet("/api/v1/homepage?branchId="+other.id+"&build=12"));
+  const {mintServiceabilityProof}=await import("../dist/lib/serviceabilityProof.js");
+  const branchHeaders={"x-goocart-service":"FOOD","x-goocart-serviceability":mintServiceabilityProof(other.id,tenantId,"FOOD")};
+  const read=async()=>success(await apiGet("/api/v1/homepage?branchId="+other.id+"&build=12",null,branchHeaders));
   const components=[{kind:"INFO",title:"Welcome",body:"Synthetic content"}];
   const draft=success(await post(root,{components,baseVersion:0}));
   assert.equal(success(await get(root+"/"+draft._id+"/preview",manager)).components[0].title,"Welcome");
@@ -427,7 +429,8 @@ test("term grace period, payment records and suspension use stored commercial te
   assert.equal(success(await receipt({amountPaise:600,reference:"b"})).invoice.state,"PAID");
   const status=status=>post(sub+"/status",{status,reason:"Test"});
   success(await status("SUSPENDED"));
-  assert.equal((await apiGet("/api/v1/homepage?branchId="+other.id)).status,404);
+  const {mintServiceabilityProof}=await import("../dist/lib/serviceabilityProof.js");
+  assert.equal((await apiGet("/api/v1/homepage?branchId="+other.id,null,{"x-goocart-service":"FOOD","x-goocart-serviceability":mintServiceabilityProof(other.id,tenantId,"FOOD")})).status,404);
   success(await status("ACTIVE"));
   await processTerms(endsAt);
   const current=await db.Tenant.findOne({tenantId});

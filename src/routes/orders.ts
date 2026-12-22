@@ -23,7 +23,7 @@ import { giftProgress } from "../lib/gifts.js";
 import { termExpired } from "../lib/subscription.js";
 import { isBranchOpen } from "../lib/branchSchedule.js";
 import { currentTenantScope } from "../lib/tenantContext.js";
-import { evaluateBranchCoverage, getMatchingZonePriority, isCoordinates, normalizeServiceKey } from "../lib/serviceability.js";
+import { evaluateBranchCoverage, getMatchingZonePriority, isCoordinates, normalizeServiceKey, validServiceRadiusKm } from "../lib/serviceability.js";
 
 export const ordersRouter = Router();
 const canTenantAdmin = (user: { role: string }) => user.role === "FRANCHISE_ADMIN" || user.role === "BRANCH_ADMIN";
@@ -34,7 +34,7 @@ type CheckoutBranchResolution = { tenantId: string | null; branchId: unknown | n
 
 async function resolveFoodCheckoutBranch(restaurant: any, deliveryAddress: unknown): Promise<CheckoutBranchResolution> {
   const tenantId = String(restaurant.tenantId ?? "").trim().toLowerCase();
-  if (!tenantId) return { tenantId: null, branchId: null };
+  if (!tenantId) return { tenantId: null, branchId: null, error: { status: 409, code: "FRANCHISE_REQUIRED", message: "This restaurant is not assigned to an active franchise branch." } };
 
   const error = (status: number, code: string, message: string): CheckoutBranchResolution => ({ tenantId, branchId: null, error: { status, code, message } });
   const tenant: any = await Tenant.findOne({ tenantId, status: "ACTIVE" }).lean();
@@ -59,7 +59,8 @@ async function resolveFoodCheckoutBranch(restaurant: any, deliveryAddress: unkno
   if (hasAnyCoordinate && !hasCoordinates) return error(400, "INVALID_LOCATION", "Enter both delivery coordinates.");
   const customerLocation = hasCoordinates ? { latitude: Number(rawLat), longitude: Number(rawLng) } : undefined;
   if (hasCoordinates && !isCoordinates(customerLocation)) return error(400, "INVALID_LOCATION", "Enter valid delivery coordinates.");
-  if (!customerLocation && !pincode) return error(400, "DELIVERY_LOCATION_REQUIRED", "A delivery pincode or map location is required for this franchise.");
+  if (!customerLocation) return error(400, "DELIVERY_LOCATION_REQUIRED", "A valid map location is required to place this order.");
+  if (!restaurant.branchId) return error(409, "RESTAURANT_BRANCH_REQUIRED", "This restaurant is not assigned to a service branch yet.");
 
   const branches: any[] = await Branch.find({
     tenantId,
@@ -311,9 +312,14 @@ ordersRouter.post("/", requireAuth, async (req: AuthedRequest, res) => {
     const hasCoordinates = Boolean(addressCoordinates && addressCoordinates.latitude !== null && addressCoordinates.longitude !== null
       && isValidCoordinate(addressCoordinates.latitude!, addressCoordinates.longitude!)
       && isValidCoordinate(vendorCoordinates.latitude, vendorCoordinates.longitude));
+    if (!hasCoordinates) return res.status(409).json(fail("VENDOR_LOCATION_REQUIRED", "The restaurant or delivery address has no valid GPS coordinates."));
     const initialDistanceKm = hasCoordinates
       ? haversineKm({ latitude: addressCoordinates!.latitude!, longitude: addressCoordinates!.longitude! }, vendorCoordinates)
       : null;
+    const restaurantRadiusKm = validServiceRadiusKm(restaurant.serviceRadiusKm);
+    if (restaurantRadiusKm === null || initialDistanceKm === null || initialDistanceKm > restaurantRadiusKm) {
+      return res.status(409).json(fail("RESTAURANT_NOT_SERVICEABLE", "This restaurant does not deliver to the selected location."));
+    }
     let bill = { ...calculateBill(lines, coupon, Number(body.tip) || 0, pricingSettings, initialDistanceKm), deliveryDistanceKm: initialDistanceKm };
 
     // Banner PRODUCTS deals (%, ₹ off, free delivery, buy-X-get-Y) stack after
@@ -626,6 +632,7 @@ ordersRouter.post("/:id/transition", requireAuth, async (req: AuthedRequest, res
     if (!group) return res.status(403).json(fail("FORBIDDEN", "This order is outside your scope"));
 
     const from = order.status as OrderStatus;
+    if (group === "partner" && to === "DELIVERY_PARTNER_ASSIGNED" && order.partnerId) return res.status(409).json(fail("ORDER_ALREADY_ASSIGNED", "This delivery has already been accepted by another delivery partner."));
     if (!canTransition(group, from, to)) return res.status(409).json(fail("INVALID_TRANSITION", `${from} cannot move to ${to}`));
 
     if (group === "vendor") {

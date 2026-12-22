@@ -6,7 +6,7 @@ import { MongoMemoryServer } from "mongodb-memory-server";
 // a Vendor App login — this is the fix for "vendors adding is live but
 // can't add menu items and products".
 test("admin can create, edit, and delete menu items and legacy products directly", async (t) => {
-  const mongo = await MongoMemoryServer.create();
+  const mongo = await MongoMemoryServer.create({ instance: { launchTimeout: 30_000 } });
   process.env.MONGODB_URI = mongo.getUri();
   process.env.MONGODB_DB = "goocart-admin-menu-test";
   process.env.AWS_LAMBDA_FUNCTION_NAME = "test";

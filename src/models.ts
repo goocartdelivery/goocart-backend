@@ -854,6 +854,9 @@ const userSchema = new Schema(
     bankDetails: { type: Schema.Types.Mixed, default: null },
     photoUrl: { type: String, default: null },
     partnerApprovalStatus: { type: String, default: "APPROVED" }, // PENDING | APPROVED | REJECTED
+    // Admin-controlled service access. Missing values on older partner records
+    // retain legacy service visibility; new accounts must set this explicitly.
+    partnerAllowedServices: { type: [String], default: undefined },
     deliveryPayoutPercent: { type: Number, default: 90, min: 0, max: 100 },
     settlementFrequency: { type: String, enum: ["PER_ORDER", "DAILY", "WEEKLY"], default: "WEEKLY" },
     partnerOnline: { type: Boolean, default: false },
@@ -1577,6 +1580,7 @@ const comboOfferSchema = new Schema(
     items: { type: [comboOfferItemSchema], default: [] },
     active: { type: Boolean, default: true },
     sortOrder: { type: Number, default: 0, index: true },
+    startsAt: { type: Date, default: null },
     endsAt: { type: Date, default: null },
   },
   opts,
@@ -1602,6 +1606,8 @@ const serviceOrderSchema = new Schema(
     paymentMethod: { type: String, default: "COD" },
     paymentStatus: { type: String, default: "NOT_APPLICABLE" },
     paymentProvider: { type: String, default: null },
+    clientIdempotencyKey: { type: String, default: null },
+    clientPayloadHash: { type: String, default: null },
     razorpayOrderId: { type: String, default: null },
     razorpayPaymentId: { type: String, default: null },
     details: { type: Schema.Types.Mixed, default: {} },
@@ -1609,6 +1615,7 @@ const serviceOrderSchema = new Schema(
   opts,
 );
 serviceOrderSchema.index({ createdAt: -1 });
+serviceOrderSchema.index({ customerId: 1, clientIdempotencyKey: 1 }, { unique: true, partialFilterExpression: { clientIdempotencyKey: { $type: "string" } } });
 serviceOrderSchema.index(
   { customerId: 1 },
   { unique: true, partialFilterExpression: { service: "Bike Taxi", "details.firstRidePromo.applied": true } },

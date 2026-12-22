@@ -36,9 +36,17 @@ test("franchise food checkout resolves and stores an eligible branch, and reject
     deliveryAddress: { label: "Home", line1: "Test Street", city: "Test City", pincode: "534447", latitude: 17.11, longitude: 81.21 },
     items: [{ foodItemId: String(item._id), quantity: 1, addonIds: [] }],
   };
+  const resolved = await fetch(`${baseUrl}/api/v1/serviceability/resolve`, {
+    method: "POST", headers: { "content-type": "application/json" },
+    body: JSON.stringify({ service: "FOOD", location: { latitude: 17.11, longitude: 81.21 }, pincode: "534447" }),
+  });
+  const context = (await resolved.json()).data;
+  assert.equal(context.branch.branchId, String(branch._id));
+  assert.ok(context.serviceabilityToken);
   const request = (body) => fetch(`${baseUrl}/api/v1/orders`, {
     method: "POST",
-    headers: { "content-type": "application/json", authorization: `Bearer ${token}`, "x-goocart-branch": String(branch._id) },
+    headers: { "content-type": "application/json", authorization: `Bearer ${token}`, "x-goocart-branch": String(branch._id),
+      "x-goocart-service": "FOOD", "x-goocart-serviceability": context.serviceabilityToken },
     body: JSON.stringify(body),
   });
 

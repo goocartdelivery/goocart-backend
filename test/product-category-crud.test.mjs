@@ -3,7 +3,7 @@ import test from "node:test";
 import { MongoMemoryServer } from "mongodb-memory-server";
 
 test("admin category image CRUD is visible in customer catalog before products exist", async (t) => {
-  const mongo = await MongoMemoryServer.create();
+  const mongo = await MongoMemoryServer.create({ instance: { launchTimeout: 30_000 } });
   process.env.MONGODB_URI = mongo.getUri();
   process.env.MONGODB_DB = "goocart-product-category-test";
   process.env.AWS_LAMBDA_FUNCTION_NAME = "test";
