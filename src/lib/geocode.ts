@@ -7,6 +7,39 @@
 // requires an identifying User-Agent; this is admin-only, low-volume
 // traffic (one lookup per vendor create/edit), well within that limit.
 const NOMINATIM_URL = "https://nominatim.openstreetmap.org/search";
+const NOMINATIM_REVERSE_URL = "https://nominatim.openstreetmap.org/reverse";
+
+export type ReverseGeocodeResult = {
+  displayName: string;
+  address: Record<string, string>;
+  area: string | null;
+  city: string | null;
+  state: string | null;
+  pincode: string | null;
+  country: string | null;
+};
+
+export async function reverseGeocodeCoordinates(latitude: number, longitude: number): Promise<ReverseGeocodeResult | null> {
+  try {
+    const url = `${NOMINATIM_REVERSE_URL}?format=jsonv2&lat=${encodeURIComponent(latitude)}&lon=${encodeURIComponent(longitude)}&zoom=18&addressdetails=1`;
+    const res = await fetch(url, { headers: { "User-Agent": "Goocart-Admin/1.0 (reverse geocoding)" } });
+    if (!res.ok) return null;
+    const result = await res.json() as { display_name?: string; address?: Record<string, string> };
+    const address = result.address ?? {};
+    const city = address.city ?? address.town ?? address.village ?? address.municipality ?? null;
+    return {
+      displayName: String(result.display_name ?? "").trim(),
+      address,
+      area: address.suburb ?? address.neighbourhood ?? address.residential ?? null,
+      city,
+      state: address.state ?? null,
+      pincode: address.postcode ?? null,
+      country: address.country ?? null,
+    };
+  } catch {
+    return null;
+  }
+}
 
 // A small set of service-area centroids keeps local onboarding usable when
 // Nominatim is unavailable (for example, on a development machine without

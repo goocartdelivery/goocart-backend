@@ -1020,6 +1020,7 @@ const restaurantSchema = new Schema(
     longitude: { type: Number, default: 0 },
     locationSource: { type: String, enum: ["GPS", "MANUAL", "GEOCODED", "UNKNOWN"], default: "UNKNOWN" },
     locationCapturedAt: { type: Date, default: null },
+    locationDetails: { type: Schema.Types.Mixed, default: null },
     offers: { type: [offerSchema], default: [] },
     categories: { type: [categorySchema], default: [] },
 
@@ -1864,6 +1865,7 @@ const branchSchema = new Schema({
   city: { type: String, required: true, trim: true },
   address: { type: String, default: "" },
   location: { latitude: Number, longitude: Number },
+  locationDetails: { type: Schema.Types.Mixed, default: null },
   config: { type: Schema.Types.Mixed, default: {} },
 }, { timestamps: true, versionKey: false });
 branchSchema.index({ tenantId: 1, name: 1 }, { unique: true });

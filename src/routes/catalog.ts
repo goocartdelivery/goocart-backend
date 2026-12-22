@@ -164,6 +164,7 @@ function toRestaurantDTO(r: any, customerLocation?: CustomerLocation) {
     longitude: r.longitude,
     locationSource: r.locationSource ?? "UNKNOWN",
     locationCapturedAt: r.locationCapturedAt ?? null,
+    locationDetails: r.locationDetails ?? null,
     serviceRadiusKm: validServiceRadiusKm(r.serviceRadiusKm),
     offers: (r.offers ?? []).map((o: any) => ({ id: String(o._id), title: o.title, description: o.description ?? null })),
     manualOrderAcceptance: r.manualOrderAcceptance !== false,

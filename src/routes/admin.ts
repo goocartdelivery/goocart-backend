@@ -18,7 +18,7 @@ import { customerLocationFromQuery, toFoodItemDTO, toRestaurantDTO } from "./cat
 import { toOrderDTO } from "./orders.js";
 import { VENDOR_PERMISSIONS, TERMINAL_STATUSES, generateOrderNumber, generateOtp, type OrderStatus } from "../lib/orderState.js";
 import { haversineKm, isValidCoordinate, parseCoordinate } from "../lib/geo.js";
-import { resolveVendorLocation } from "../lib/geocode.js";
+import { resolveVendorLocation, reverseGeocodeCoordinates } from "../lib/geocode.js";
 import { emitToAdmin, emitOrderUpdate } from "../lib/realtime.js";
 import { notifyUser, notifyUsers } from "../lib/push.js";
 import { unassignPartner, broadcastDeliveryOffer, adminAssignPartner } from "../lib/delivery.js";
@@ -348,6 +348,7 @@ adminRouter.post("/restaurants", async (req: AuthedRequest, res) => {
     if (hasLatitude !== hasLongitude) return res.status(400).json(fail("INVALID_LOCATION", "Provide both latitude and longitude."));
     let location: { latitude: number; longitude: number };
     let locationSource: "MANUAL" | "GEOCODED";
+    let locationDetails: Awaited<ReturnType<typeof reverseGeocodeCoordinates>> = null;
     if (hasLatitude && hasLongitude) {
       const latitude = parseCoordinate(body.latitude);
       const longitude = parseCoordinate(body.longitude);
@@ -356,6 +357,7 @@ adminRouter.post("/restaurants", async (req: AuthedRequest, res) => {
       }
       location = { latitude, longitude };
       locationSource = "MANUAL";
+      locationDetails = await reverseGeocodeCoordinates(latitude, longitude);
     } else {
       const locationQuery = [address, area].filter(Boolean).join(", ");
       location = await resolveVendorLocation(locationQuery);
@@ -363,6 +365,7 @@ adminRouter.post("/restaurants", async (req: AuthedRequest, res) => {
         return res.status(400).json(fail("GEOCODE_FAILED", "Could not determine this vendor's location from the address. Include the city and pincode or provide exact coordinates."));
       }
       locationSource = "GEOCODED";
+      locationDetails = await reverseGeocodeCoordinates(location.latitude, location.longitude);
     }
 
     const slugBase = name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "") || "vendor";
@@ -379,7 +382,8 @@ adminRouter.post("/restaurants", async (req: AuthedRequest, res) => {
       latitude: location.latitude,
       longitude: location.longitude,
       locationSource,
-      locationCapturedAt: null,
+      locationCapturedAt: new Date(),
+      locationDetails,
       businessType: body.businessType ?? null,
       gst: body.gst ?? null,
       pan: body.pan ?? null,
@@ -474,6 +478,7 @@ adminRouter.patch("/restaurants/:id", async (req: AuthedRequest, res) => {
     if (hasLatitude !== hasLongitude) return res.status(400).json(fail("INVALID_LOCATION", "Provide both latitude and longitude."));
     let newLocation: { latitude: number; longitude: number } | null = null;
     let newLocationSource: "MANUAL" | "GEOCODED" | null = null;
+    let newLocationDetails: Awaited<ReturnType<typeof reverseGeocodeCoordinates>> = null;
     if (hasLatitude && hasLongitude) {
       const latitude = parseCoordinate(req.body.latitude);
       const longitude = parseCoordinate(req.body.longitude);
@@ -482,6 +487,7 @@ adminRouter.patch("/restaurants/:id", async (req: AuthedRequest, res) => {
       }
       newLocation = { latitude, longitude };
       newLocationSource = "MANUAL";
+      newLocationDetails = await reverseGeocodeCoordinates(latitude, longitude);
     } else if (req.body?.address !== undefined || req.body?.area !== undefined) {
       const address = req.body?.address !== undefined ? String(req.body.address).trim() : restaurant.address;
       const area = req.body?.area !== undefined ? String(req.body.area).trim() : restaurant.area;
@@ -492,6 +498,7 @@ adminRouter.patch("/restaurants/:id", async (req: AuthedRequest, res) => {
         return res.status(400).json(fail("GEOCODE_FAILED", "Could not determine this vendor's location from the address. Include the city and pincode."));
       }
       newLocationSource = "GEOCODED";
+      newLocationDetails = await reverseGeocodeCoordinates(newLocation.latitude, newLocation.longitude);
     }
 
     const before = restaurant.toObject();
@@ -502,7 +509,8 @@ adminRouter.patch("/restaurants/:id", async (req: AuthedRequest, res) => {
       restaurant.latitude = newLocation.latitude;
       restaurant.longitude = newLocation.longitude;
       restaurant.locationSource = newLocationSource!;
-      restaurant.locationCapturedAt = null;
+      restaurant.locationCapturedAt = new Date();
+      restaurant.locationDetails = newLocationDetails;
     }
     await restaurant.save();
     await audit(req, "vendor.edit", "restaurant", req.params.id, before, restaurant.toObject());
