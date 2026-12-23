@@ -5,7 +5,6 @@ import crypto from "node:crypto";
 import { Restaurant, User } from "../models.js";
 import {
   consumeOtp,
-  canAdmin,
   createSession,
   defaultRoleForEmail,
   phoneScopeForApp,
@@ -37,6 +36,14 @@ import {
 } from "../lib/msg91.js";
 
 export const authRouter = Router();
+
+// These roles may enter the Admin portal. Franchise and branch admins remain
+// tenant/branch-scoped by the Admin router; they are intentionally not added
+// to canAdmin(), which grants unrestricted platform-admin routing.
+const ADMIN_PORTAL_ROLES = [
+  "ADMIN", "SUPER_ADMIN", "OPERATIONS_ADMIN", "FINANCE_ADMIN",
+  "SUPPORT_ADMIN", "MARKETING_ADMIN", "CITY_ADMIN", "FRANCHISE_ADMIN", "BRANCH_ADMIN",
+];
 
 const USERNAME_RE = /^[a-z0-9_.]{3,30}$/;
 
@@ -158,7 +165,7 @@ async function handleLogin(req: Request, res: Response) {
     if (user && requestedScope && user.phoneScope !== requestedScope) {
       return res.status(401).json(fail("INVALID_CREDENTIALS", "These credentials do not belong to this app."));
     }
-    if (user && adminApp && !canAdmin(user)) {
+    if (user && adminApp && !ADMIN_PORTAL_ROLES.includes(String(user.role))) {
       return res.status(401).json(fail("INVALID_CREDENTIALS", "These credentials do not belong to the Admin portal."));
     }
     // Same generic message whether the account is missing or the password is
