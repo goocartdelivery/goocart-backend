@@ -5,6 +5,7 @@ import crypto from "node:crypto";
 import { Restaurant, User } from "../models.js";
 import {
   consumeOtp,
+  canAdmin,
   createSession,
   defaultRoleForEmail,
   phoneScopeForApp,
@@ -137,9 +138,13 @@ async function handleLogin(req: Request, res: Response) {
     if (!isIdentifier || !password) return res.status(400).json(fail("INVALID_CREDENTIALS", "Enter your email, phone or username and password"));
 
     const isPhone = PHONE_RE.test(identifier);
-    const appValue = String(req.body?.app ?? "").trim();
-    const requestedScope = appValue ? phoneScopeForApp(appValue) : null;
-    if (appValue && !requestedScope) return res.status(400).json(fail("INVALID_APP", "App must be customer, vendor or partner."));
+    const appValue = String(req.body?.app ?? "").trim().toLowerCase();
+    // The Admin portal is a first-class login surface. It does not use a
+    // phone scope (admin identities are email/username based), but it must be
+    // explicit when supplied so a mobile-app credential cannot enter Admin.
+    const adminApp = appValue === "admin";
+    const requestedScope = appValue && !adminApp ? phoneScopeForApp(appValue) : null;
+    if (appValue && !adminApp && !requestedScope) return res.status(400).json(fail("INVALID_APP", "App must be customer, vendor, partner or admin."));
     let user: any;
     if (isPhone && requestedScope) {
       user = await User.findOne({ phone: identifier, phoneScope: requestedScope });
@@ -152,6 +157,9 @@ async function handleLogin(req: Request, res: Response) {
     }
     if (user && requestedScope && user.phoneScope !== requestedScope) {
       return res.status(401).json(fail("INVALID_CREDENTIALS", "These credentials do not belong to this app."));
+    }
+    if (user && adminApp && !canAdmin(user)) {
+      return res.status(401).json(fail("INVALID_CREDENTIALS", "These credentials do not belong to the Admin portal."));
     }
     // Same generic message whether the account is missing or the password is
     // wrong, so the endpoint can't be used to enumerate registered emails.
