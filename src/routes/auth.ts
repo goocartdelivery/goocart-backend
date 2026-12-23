@@ -153,7 +153,12 @@ async function handleLogin(req: Request, res: Response) {
     const requestedScope = appValue && !adminApp ? phoneScopeForApp(appValue) : null;
     if (appValue && !adminApp && !requestedScope) return res.status(400).json(fail("INVALID_APP", "App must be customer, vendor, partner or admin."));
     let user: any;
-    if (isPhone && requestedScope) {
+    if (adminApp && !isPhone) {
+      // Admin identities are email/username accounts. Explicitly constrain
+      // this lookup to portal roles so tenant admins cannot be lost in the
+      // mobile account lookup path.
+      user = await User.findOne({ email: identifier, role: { $in: ADMIN_PORTAL_ROLES } });
+    } else if (isPhone && requestedScope) {
       user = await User.findOne({ phone: identifier, phoneScope: requestedScope });
     } else if (isPhone) {
       const matches = await User.find({ phone: identifier }).limit(2);
