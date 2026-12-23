@@ -1903,6 +1903,118 @@ const subscriptionPlanSchema = new Schema({
   createdBy: { type: Schema.Types.ObjectId, ref: "User", default: null },
 }, { timestamps: true, versionKey: false });
 
+// Fresh365 is deliberately additive. Purchased plan/version snapshots remain
+// immutable even when Admin edits the current configuration.
+const fresh365PlanVersionSchema = new Schema({
+  tenantId: { type: String, required: true, index: true },
+  code: { type: String, required: true, trim: true },
+  package: { type: String, enum: ["DUO", "FAMILY", "PLUS", "GRAND"], required: true },
+  tier: { type: String, enum: ["GOLD", "PLATINUM"], required: true },
+  memberLimit: { type: Number, required: true, min: 1 },
+  pricePaise: { type: Number, required: true, min: 0 },
+  validityDays: { type: Number, default: 28, min: 1 },
+  version: { type: Number, required: true, min: 1 },
+  benefits: { type: Schema.Types.Mixed, default: {} },
+  active: { type: Boolean, default: true, index: true },
+  effectiveFrom: { type: Date, default: Date.now },
+  effectiveTo: { type: Date, default: null },
+}, { timestamps: true, versionKey: false });
+fresh365PlanVersionSchema.index({ tenantId: 1, code: 1, version: 1 }, { unique: true });
+
+const fresh365SubscriptionSchema = new Schema({
+  tenantId: { type: String, required: true, index: true },
+  branchId: { type: Schema.Types.ObjectId, ref: "Branch", default: null, index: true },
+  customerId: { type: Schema.Types.ObjectId, ref: "User", required: true, index: true },
+  planVersionId: { type: Schema.Types.ObjectId, ref: "Fresh365PlanVersion", required: true },
+  planSnapshot: { type: Schema.Types.Mixed, required: true },
+  status: { type: String, enum: ["PENDING_PAYMENT", "ACTIVE", "PAUSED", "EXPIRED", "CANCELLED", "REFUNDED"], default: "PENDING_PAYMENT", index: true },
+  startsAt: { type: Date, default: null },
+  endsAt: { type: Date, default: null },
+  pausedAt: { type: Date, default: null },
+  paymentIntentId: { type: Schema.Types.ObjectId, ref: "PaymentIntent", default: null },
+  activatedAt: { type: Date, default: null },
+  cancelledAt: { type: Date, default: null },
+}, { timestamps: true, versionKey: false });
+fresh365SubscriptionSchema.index({ customerId: 1, status: 1 });
+
+const fresh365MemberSchema = new Schema({
+  tenantId: { type: String, required: true, index: true },
+  subscriptionId: { type: Schema.Types.ObjectId, ref: "Fresh365Subscription", required: true, index: true },
+  customerId: { type: Schema.Types.ObjectId, ref: "User", required: true, index: true },
+  name: { type: String, required: true, trim: true },
+  phone: { type: String, default: null },
+  email: { type: String, default: null },
+  status: { type: String, enum: ["PENDING", "ACTIVE", "REMOVED"], default: "PENDING" },
+}, { timestamps: true, versionKey: false });
+
+const fresh365BenefitRuleSchema = new Schema({
+  tenantId: { type: String, required: true, index: true },
+  branchId: { type: Schema.Types.ObjectId, ref: "Branch", default: null, index: true },
+  planVersionId: { type: Schema.Types.ObjectId, ref: "Fresh365PlanVersion", default: null },
+  period: { type: String, enum: ["DAILY", "WEEKLY"], required: true },
+  productId: { type: Schema.Types.ObjectId, ref: "Product", default: null },
+  foodItemId: { type: Schema.Types.ObjectId, ref: "FoodItem", default: null },
+  name: { type: String, required: true },
+  unit: { type: String, default: "g" },
+  allowanceGrams: { type: Number, required: true, min: 1 },
+  incrementGrams: { type: Number, default: 50, min: 1 },
+  maxVarieties: { type: Number, default: 3, min: 1 },
+  active: { type: Boolean, default: true, index: true },
+}, { timestamps: true, versionKey: false });
+
+const fresh365EntitlementPeriodSchema = new Schema({
+  tenantId: { type: String, required: true, index: true },
+  subscriptionId: { type: Schema.Types.ObjectId, ref: "Fresh365Subscription", required: true, index: true },
+  periodKey: { type: String, required: true },
+  period: { type: String, enum: ["DAILY", "WEEKLY"], required: true },
+  allowances: { type: Schema.Types.Mixed, default: {} },
+  consumed: { type: Schema.Types.Mixed, default: {} },
+  reserved: { type: Schema.Types.Mixed, default: {} },
+  selectionLockedAt: { type: Date, default: null },
+}, { timestamps: true, versionKey: false });
+fresh365EntitlementPeriodSchema.index({ subscriptionId: 1, period: 1, periodKey: 1 }, { unique: true });
+
+const fresh365BenefitCampaignSchema = new Schema({
+  tenantId: { type: String, required: true, index: true },
+  branchId: { type: Schema.Types.ObjectId, ref: "Branch", default: null, index: true },
+  category: { type: String, enum: ["PROMOTION", "GIFT"], required: true },
+  title: { type: String, required: true },
+  productId: { type: Schema.Types.ObjectId, ref: "Product", default: null },
+  foodItemId: { type: Schema.Types.ObjectId, ref: "FoodItem", default: null },
+  quantityGrams: { type: Number, required: true, min: 1 },
+  target: { type: Schema.Types.Mixed, default: { type: "ALL_ACTIVE_SUBSCRIBERS" } },
+  trigger: { type: Schema.Types.Mixed, default: { type: "MANUAL" } },
+  budgetQuantity: { type: Number, default: null, min: 1 },
+  assignedQuantity: { type: Number, default: 0, min: 0 },
+  startsAt: { type: Date, default: null },
+  endsAt: { type: Date, default: null },
+  active: { type: Boolean, default: true, index: true },
+}, { timestamps: true, versionKey: false });
+
+const fresh365BenefitAssignmentSchema = new Schema({
+  tenantId: { type: String, required: true, index: true },
+  campaignId: { type: Schema.Types.ObjectId, ref: "Fresh365BenefitCampaign", default: null },
+  subscriptionId: { type: Schema.Types.ObjectId, ref: "Fresh365Subscription", required: true, index: true },
+  customerId: { type: Schema.Types.ObjectId, ref: "User", required: true, index: true },
+  productId: { type: Schema.Types.ObjectId, ref: "Product", default: null },
+  foodItemId: { type: Schema.Types.ObjectId, ref: "FoodItem", default: null },
+  quantityGrams: { type: Number, required: true, min: 1 },
+  deliveryDate: { type: Date, required: true },
+  reason: { type: String, default: "" },
+  status: { type: String, enum: ["ASSIGNED", "SCHEDULED", "FULFILLED", "CANCELLED"], default: "ASSIGNED", index: true },
+}, { timestamps: true, versionKey: false });
+
+const fresh365LedgerEntrySchema = new Schema({
+  tenantId: { type: String, required: true, index: true },
+  subscriptionId: { type: Schema.Types.ObjectId, ref: "Fresh365Subscription", required: true, index: true },
+  customerId: { type: Schema.Types.ObjectId, ref: "User", required: true, index: true },
+  type: { type: String, enum: ["ACTIVATION", "RENEWAL", "REFUND", "ENTITLEMENT_RESERVED", "ENTITLEMENT_CONSUMED", "BENEFIT_ASSIGNED", "BENEFIT_FULFILLED"], required: true },
+  quantityGrams: { type: Number, default: 0 },
+  amountPaise: { type: Number, default: 0 },
+  referenceId: { type: String, default: null },
+  metadata: { type: Schema.Types.Mixed, default: {} },
+}, { timestamps: true, versionKey: false });
+
 // Defense in depth for tenant data access. Route handlers keep their existing
 // ownership checks; this query guard additionally scopes every query/aggregate
 // against tenant-owned collections when the authenticated request has a tenant.
@@ -2002,7 +2114,7 @@ function installTenantQueryGuard(schema: mongoose.Schema) {
   });
 }
 
-for (const schema of [userSchema, restaurantSchema, foodItemSchema, couponSchema, orderSchema, productSchema, catalogCategorySchema, catalogServiceCategorySchema, bannerSchema, comboOfferSchema, serviceOrderSchema, vendorOfferSchema, pricingRuleSchema, reservationSchema, auditLogSchema, orderRatingSchema, supportTicketSchema, vendorSettlementSchema, partnerSettlementSchema]) {
+for (const schema of [userSchema, restaurantSchema, foodItemSchema, couponSchema, orderSchema, productSchema, catalogCategorySchema, catalogServiceCategorySchema, bannerSchema, comboOfferSchema, serviceOrderSchema, vendorOfferSchema, pricingRuleSchema, reservationSchema, auditLogSchema, orderRatingSchema, supportTicketSchema, vendorSettlementSchema, partnerSettlementSchema, fresh365PlanVersionSchema, fresh365SubscriptionSchema, fresh365MemberSchema, fresh365BenefitRuleSchema, fresh365EntitlementPeriodSchema, fresh365BenefitCampaignSchema, fresh365BenefitAssignmentSchema, fresh365LedgerEntrySchema]) {
   installTenantQueryGuard(schema);
 }
 
@@ -2046,6 +2158,14 @@ export const Branch = model("Branch", branchSchema);
 export const City = model("City", citySchema);
 export const TenantConfigHistory = model("TenantConfigHistory", tenantConfigHistorySchema);
 export const SubscriptionPlan = model("SubscriptionPlan", subscriptionPlanSchema);
+export const Fresh365PlanVersion = model("Fresh365PlanVersion", fresh365PlanVersionSchema);
+export const Fresh365Subscription = model("Fresh365Subscription", fresh365SubscriptionSchema);
+export const Fresh365Member = model("Fresh365Member", fresh365MemberSchema);
+export const Fresh365BenefitRule = model("Fresh365BenefitRule", fresh365BenefitRuleSchema);
+export const Fresh365EntitlementPeriod = model("Fresh365EntitlementPeriod", fresh365EntitlementPeriodSchema);
+export const Fresh365BenefitCampaign = model("Fresh365BenefitCampaign", fresh365BenefitCampaignSchema);
+export const Fresh365BenefitAssignment = model("Fresh365BenefitAssignment", fresh365BenefitAssignmentSchema);
+export const Fresh365LedgerEntry = model("Fresh365LedgerEntry", fresh365LedgerEntrySchema);
 
 
 export type UserDoc = InferSchemaType<typeof userSchema> & { _id: mongoose.Types.ObjectId };
