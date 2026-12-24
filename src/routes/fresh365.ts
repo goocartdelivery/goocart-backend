@@ -181,6 +181,43 @@ fresh365Router.get("/admin/reports/summary", requireAuth, adminOnly, async (req:
   res.json(ok({ tenantId, branchId: branchId ? String(branchId) : null, estimated: true, subscriptions, fulfillments, deliveries }));
 });
 
+// Tenant/branch-scoped Admin subscription directory and detail APIs. These
+// never reuse customer-only subscription endpoints and keep lifecycle actions
+// behind the existing role middleware.
+fresh365Router.get("/admin/subscriptions", requireAuth, adminOnly, async (req: AuthedRequest, res) => {
+  const tenantId = tenantFor(req); if (!tenantId) return res.status(400).json(fail("TENANT_REQUIRED", "Fresh365 requires a franchise scope."));
+  const page = Math.max(1, Number(req.query.page) || 1); const limit = Math.min(100, Math.max(1, Number(req.query.limit) || 25));
+  const filter: any = { tenantId };
+  for (const key of ["status", "branchId", "customerId"]) if (req.query[key]) filter[key] = String(req.query[key]);
+  if (req.query.tier) filter["planSnapshot.tier"] = String(req.query.tier).toUpperCase();
+  if (req.query.package) filter["planSnapshot.package"] = String(req.query.package).toUpperCase();
+  const search = String(req.query.search ?? "").trim();
+  if (search) {
+    const users = await User.find({ $or: [{ name: { $regex: search, $options: "i" } }, { email: { $regex: search, $options: "i" } }] }).distinct("_id");
+    filter.$or = [{ _id: Types.ObjectId.isValid(search) ? new Types.ObjectId(search) : null }, { customerId: { $in: users } }];
+  }
+  const [items, total] = await Promise.all([
+    Fresh365Subscription.find(filter).sort({ createdAt: -1 }).skip((page - 1) * limit).limit(limit).lean(),
+    Fresh365Subscription.countDocuments(filter),
+  ]);
+  res.json(ok({ subscriptions: items, pagination: { page, limit, total, pages: Math.ceil(total / limit) } }));
+});
+
+fresh365Router.get("/admin/subscriptions/:id", requireAuth, adminOnly, async (req: AuthedRequest, res) => {
+  const tenantId = tenantFor(req); const id = oid(req.params.id); if (!tenantId || !id) return res.status(400).json(fail("INVALID_SUBSCRIPTION", "A valid subscription and franchise scope are required."));
+  const subscription: any = await Fresh365Subscription.findOne({ _id: id, tenantId }).lean(); if (!subscription) return res.status(404).json(fail("SUBSCRIPTION_NOT_FOUND", "Fresh365 subscription not found."));
+  const [customer, members, periods, selections, deliveries, ledger, audit] = await Promise.all([
+    User.findById(subscription.customerId, { name: 1, email: 1, phone: 1 }).lean(),
+    Fresh365Member.find({ subscriptionId: id }).sort({ createdAt: 1 }).lean(),
+    Fresh365EntitlementPeriod.find({ subscriptionId: id }).sort({ periodKey: -1 }).limit(60).lean(),
+    Fresh365Selection.find({ subscriptionId: id }).sort({ deliveryDate: -1 }).limit(60).lean(),
+    Fresh365Delivery.find({ subscriptionId: id }).sort({ deliveryDate: -1 }).limit(60).lean(),
+    Fresh365LedgerEntry.find({ subscriptionId: id }).sort({ createdAt: -1 }).limit(100).lean(),
+    AuditLog.find({ tenantId, entityType: "fresh365", entityId: String(id) }).sort({ createdAt: -1 }).limit(100).lean(),
+  ]);
+  res.json(ok({ subscription, customer, members, periods, selections, deliveries, ledger, audit }));
+});
+
 fresh365Router.patch("/admin/product-rules/:id", requireAuth, adminOnly, async (req: AuthedRequest, res) => {
   const tenantId = tenantFor(req); const id = oid(req.params.id); if (!tenantId || !id) return res.status(400).json(fail("INVALID_PRODUCT_RULE", "A valid rule is required."));
   const update: any = {}; for (const key of ["quantityGrams", "complimentary", "active", "effectiveFrom", "effectiveTo", "dayOfWeek"]) if (req.body?.[key] !== undefined) update[key] = req.body[key];
