@@ -30,6 +30,29 @@ const PARTNER_LOCATION_MAX_AGE_MS = 90_000;
 const SERVICES = [...COMMERCE, "Bike Taxi", "Parcel"];
 const TERMINAL = ["DELIVERED", "COMPLETED", "CANCELLED_BY_ADMIN", "CANCELLED_BY_CUSTOMER", "VENDOR_REJECTED"];
 
+// Keep the permission vocabulary returned to Admin in one place. The Admin
+// client uses this to hide pages before rendering them; the API remains the
+// final authority for every request.
+const ADMIN_MODULES = ["dashboard", "orders", "live_operations", "customers", "catalog", "vendors", "delivery_partners", "coupons", "banners", "discounts", "finance", "reports", "support", "settings", "franchises", "fresh365", "admin_users"];
+const DEFAULT_ADMIN_PERMISSIONS: Record<string, string[]> = {
+  ADMIN: ADMIN_MODULES,
+  FRANCHISE_ADMIN: ["dashboard", "orders", "live_operations", "customers", "catalog", "vendors", "delivery_partners", "coupons", "banners", "discounts", "finance", "reports", "support", "fresh365"],
+  BRANCH_ADMIN: ["dashboard", "orders", "live_operations", "customers", "catalog", "vendors", "delivery_partners", "coupons", "banners", "reports", "support"],
+  OPERATIONS_ADMIN: ["dashboard", "orders", "live_operations", "vendors", "delivery_partners", "reports"],
+  FINANCE_ADMIN: ["dashboard", "orders", "finance", "reports"],
+  SUPPORT_ADMIN: ["dashboard", "orders", "live_operations", "customers", "support"],
+  MARKETING_ADMIN: ["dashboard", "catalog", "coupons", "banners", "discounts", "reports", "fresh365"],
+  CITY_ADMIN: ["dashboard", "orders", "live_operations", "customers", "catalog", "vendors", "delivery_partners", "reports"],
+};
+
+function adminPermissionsFor(user: any): string[] {
+  if (user.role === "SUPER_ADMIN") return [...ADMIN_MODULES];
+  if (Array.isArray(user.adminPermissions) && user.adminPermissions.length) {
+    return user.adminPermissions.filter((permission: unknown) => ADMIN_MODULES.includes(String(permission)));
+  }
+  return [...(DEFAULT_ADMIN_PERMISSIONS[user.role] ?? [])];
+}
+
 async function audit(user: any, action: string, entityType: string, entityId: string, before: unknown, after: unknown) {
   await writeAuditLog({ actor: user, action, entityType, entityId, before, after });
 }
@@ -266,6 +289,7 @@ async function buildSnapshot(user: any, opts: SnapshotPageOpts = {}) {
       role: user.role,
       status: user.status,
       mustChangePassword: Boolean(user.mustChangePassword),
+      permissions: adminPermissionsFor(user),
     },
     ...(partner ? { partnerCapacity: {
       foodOrders: partnerWorkload.foodOrders,
