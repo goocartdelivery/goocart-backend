@@ -6,7 +6,7 @@ import { getPricingSettings } from "../lib/pricingSettings.js";
 import { bannerDealLabel, isBannerOfferOpen, loadBannerOfferItems, remainingClaims } from "../lib/bannerOffers.js";
 import { estimateDeliveryWindow, haversineKm, isValidCoordinate, ORDER_PREPARATION_MINUTES, parseCoordinate } from "../lib/geo.js";
 import { getRestaurantRatingSummaries } from "../lib/ratings.js";
-import { CustomerLocationError, customerBranchScopeFilter, resolveNearestCustomerBranch, withCustomerLocationScope } from "../lib/customerLocationScope.js";
+import { CustomerLocationError, customerBranchOrTenantScopeFilter, customerBranchScopeFilter, resolveNearestCustomerBranch, withCustomerLocationScope } from "../lib/customerLocationScope.js";
 import { validServiceRadiusKm } from "../lib/serviceability.js";
 
 export const catalogRouter = Router();
@@ -544,7 +544,7 @@ catalogRouter.get("/banners", async (req, res) => {
     if (!BANNER_SERVICES.includes(service as (typeof BANNER_SERVICES)[number])) {
       return res.status(400).json(fail("INVALID_SERVICE", "Pass a valid service query (e.g. ?service=FOOD)."));
     }
-    const rows = await Banner.find({ ...customerBranchScopeFilter(), active: true, service }).sort({ sortOrder: 1, createdAt: 1 }).lean();
+    const rows = await Banner.find({ ...customerBranchOrTenantScopeFilter(), active: true, service }).sort({ sortOrder: 1, createdAt: 1 }).lean();
     const banners = rows
       .filter((b: any) => (b.linkType === "PRODUCTS" || b.dealType === "FOOD_GIFT_TIERS" ? isBannerOfferOpen(b) : true))
       .map((b: any) => {
@@ -585,7 +585,7 @@ catalogRouter.get("/banners", async (req, res) => {
 // first-N customer limit (or end date) has been reached.
 catalogRouter.get("/banners/:id", async (req, res) => {
   try {
-    const banner: any = await Banner.findOne({ ...customerBranchScopeFilter(), _id: req.params.id }).lean();
+    const banner: any = await Banner.findOne({ ...customerBranchOrTenantScopeFilter(), _id: req.params.id }).lean();
     if (!banner || !banner.active) {
       return res.status(404).json(fail("BANNER_NOT_FOUND", "This offer is no longer available."));
     }

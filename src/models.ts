@@ -1520,6 +1520,7 @@ const bannerProductOfferSchema = new Schema({
 const bannerSchema = new Schema(
   {
     tenantId: { type: String, default: null, index: true },
+    branchId: { type: Schema.Types.ObjectId, ref: "Branch", default: null, index: true },
     imageUrl: { type: String, required: true },
     service: { type: String, required: true, enum: BANNER_SERVICES, index: true },
     title: { type: String, default: "" },

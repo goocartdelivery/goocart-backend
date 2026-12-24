@@ -75,3 +75,17 @@ export function customerBranchScopeFilter(): { tenantId: string; branchId: { $in
   return { tenantId: scope.tenantId, branchId: { $in: scope.branchIds } };
 }
 
+/**
+ * Scope records that are either explicitly assigned to the selected branch or
+ * published tenant-wide (legacy/admin records with no branchId). This is used
+ * only for content such as banners; operational/catalog records remain exact
+ * branch scoped so a customer never receives out-of-area inventory.
+ */
+export function customerBranchOrTenantScopeFilter(): { tenantId: string; branchId: { $in: Array<string | null> } } {
+  const scope = currentTenantScope();
+  if (!scope?.tenantId || !scope.branchIds?.length) {
+    throw new CustomerLocationError("LOCATION_REQUIRED", "Choose a delivery location before browsing this service.");
+  }
+  return { tenantId: scope.tenantId, branchId: { $in: [...scope.branchIds, null] } };
+}
+
