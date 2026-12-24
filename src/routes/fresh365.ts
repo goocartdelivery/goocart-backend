@@ -16,7 +16,14 @@ import { Reservation } from "../models.js";
 export const fresh365Router = Router();
 const adminOnly = requireRole((u) => canAdmin(u) || ["FRANCHISE_ADMIN", "BRANCH_ADMIN"].includes(u.role), "Fresh365 Admin access required");
 const oid = (value: unknown): Types.ObjectId | null => Types.ObjectId.isValid(String(value ?? "")) ? new Types.ObjectId(String(value)) : null;
-const tenantFor = (req: AuthedRequest): string | null => req.user?.tenantId ?? currentTenantScope()?.tenantId ?? null;
+// Tenant-scoped Fresh365 routes use the authenticated tenant for franchise and
+// branch admins. Super Admin may explicitly select a tenant for platform
+// operations; all other roles must never be able to spoof this scope.
+const tenantFor = (req: AuthedRequest): string | null => {
+  if (req.user?.tenantId) return String(req.user.tenantId);
+  if (req.user?.role === "SUPER_ADMIN") return String(req.query?.tenantId ?? req.body?.tenantId ?? "").trim().toLowerCase() || null;
+  return currentTenantScope()?.tenantId ?? null;
+};
 const fresh365Date = (value: unknown): Date | null => {
   const raw = String(value ?? "").trim();
   if (!/^\d{4}-\d{2}-\d{2}$/.test(raw)) return null;
