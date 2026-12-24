@@ -532,3 +532,32 @@ fresh365Router.post("/admin/slots", requireAuth, adminOnly, async (req: AuthedRe
   const tenantId = tenantFor(req); const branchId = oid(req.body?.branchId); if (!tenantId || !branchId || !req.body?.key || !req.body?.startTime || !req.body?.endTime || !Number.isSafeInteger(req.body?.capacity) || req.body.capacity < 1) return res.status(400).json(fail("INVALID_SLOT", "Branch, key, time range and positive capacity are required."));
   if (!await Branch.exists({ _id: branchId, tenantId, status: "ACTIVE" })) return res.status(404).json(fail("BRANCH_NOT_FOUND", "Active branch not found.")); const slot = await Fresh365DeliverySlot.findOneAndUpdate({ tenantId, branchId, key: String(req.body.key) }, { $set: { startTime: req.body.startTime, endTime: req.body.endTime, capacity: req.body.capacity, active: req.body.active !== false } }, { upsert: true, new: true, setDefaultsOnInsert: true }); res.status(201).json(ok({ slot }));
 });
+
+fresh365Router.get("/admin/slots", requireAuth, adminOnly, async (req: AuthedRequest, res) => {
+  const tenantId = tenantFor(req); if (!tenantId) return res.status(400).json(fail("TENANT_REQUIRED", "Fresh365 requires a franchise scope."));
+  const filter: any = { tenantId }; if (req.query.branchId && oid(req.query.branchId)) filter.branchId = oid(req.query.branchId);
+  res.json(ok({ slots: await Fresh365DeliverySlot.find(filter).sort({ branchId: 1, startTime: 1 }).lean() }));
+});
+
+fresh365Router.patch("/admin/slots/:id", requireAuth, adminOnly, async (req: AuthedRequest, res) => {
+  const tenantId = tenantFor(req); const id = oid(req.params.id); if (!tenantId || !id) return res.status(400).json(fail("INVALID_SLOT", "A valid slot and franchise scope are required."));
+  const allowed = ["startTime", "endTime", "capacity", "active", "bookingCutoffMinutes", "holidayDates"];
+  const update: Record<string, unknown> = {}; for (const key of allowed) if (req.body?.[key] !== undefined) update[key] = req.body[key];
+  if (update.capacity !== undefined && (!Number.isSafeInteger(Number(update.capacity)) || Number(update.capacity) < 1)) return res.status(400).json(fail("INVALID_SLOT", "Capacity must be a positive integer."));
+  const slot = await Fresh365DeliverySlot.findOneAndUpdate({ _id: id, tenantId }, { $set: update }, { new: true, runValidators: true }).lean(); if (!slot) return res.status(404).json(fail("SLOT_NOT_FOUND", "Fresh365 delivery slot not found."));
+  await auditFresh365(req, "fresh365.slot.update", id, tenantId); res.json(ok({ slot }));
+});
+
+fresh365Router.get("/admin/selections", requireAuth, adminOnly, async (req: AuthedRequest, res) => {
+  const tenantId = tenantFor(req); if (!tenantId) return res.status(400).json(fail("TENANT_REQUIRED", "Fresh365 requires a franchise scope."));
+  const filter: any = { tenantId }; for (const key of ["branchId", "subscriptionId", "customerId", "status"]) if (req.query[key]) filter[key] = String(req.query[key]);
+  if (req.query.deliveryDate) filter.deliveryDate = new Date(`${String(req.query.deliveryDate)}T00:00:00.000Z`);
+  res.json(ok({ selections: await Fresh365Selection.find(filter).sort({ deliveryDate: -1, createdAt: -1 }).limit(250).lean() }));
+});
+
+fresh365Router.get("/admin/deliveries", requireAuth, adminOnly, async (req: AuthedRequest, res) => {
+  const tenantId = tenantFor(req); if (!tenantId) return res.status(400).json(fail("TENANT_REQUIRED", "Fresh365 requires a franchise scope."));
+  const filter: any = { tenantId }; for (const key of ["branchId", "subscriptionId", "partnerId", "status"]) if (req.query[key]) filter[key] = String(req.query[key]);
+  if (req.query.deliveryDate) filter.deliveryDate = new Date(`${String(req.query.deliveryDate)}T00:00:00.000Z`);
+  res.json(ok({ deliveries: await Fresh365Delivery.find(filter).sort({ deliveryDate: 1, createdAt: -1 }).limit(250).lean() }));
+});
