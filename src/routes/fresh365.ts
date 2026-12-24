@@ -474,6 +474,51 @@ fresh365Router.post("/deliveries/:id/release-stock", requireAuth, async (req: Au
   } catch (error: any) { res.status(409).json(fail("STOCK_RELEASE_FAILED", error.message ?? "Fresh365 stock could not be released.")); }
 });
 
+const branchOperatorAllowed = (req: AuthedRequest, branchId: unknown) => ["SUPER_ADMIN", "ADMIN", "OPERATIONS_ADMIN", "FRANCHISE_ADMIN"].includes(req.user!.role) || (["BRANCH_ADMIN", "VENDOR_OWNER", "VENDOR_MANAGER", "VENDOR_STAFF"].includes(req.user!.role) && String(req.user!.branchId ?? "") === String(branchId));
+
+fresh365Router.get("/admin/procurement/requirements", requireAuth, adminOnly, async (req: AuthedRequest, res) => {
+  const tenantId = tenantFor(req); if (!tenantId) return res.status(400).json(fail("TENANT_REQUIRED", "Fresh365 requires a franchise scope."));
+  const branchId = oid(req.query.branchId); if (req.user!.role === "BRANCH_ADMIN" && (!branchId || String(branchId) !== String(req.user!.branchId))) return res.status(403).json(fail("BRANCH_SCOPE_FORBIDDEN", "Branch access is restricted."));
+  const filter: any = { tenantId, deliveryDate: { $gte: new Date() }, status: { $nin: ["DELIVERED", "CANCELLED", "FAILED"] } }; if (branchId) filter.branchId = branchId;
+  const deliveries: any[] = await Fresh365Delivery.find(filter).select("branchId deliveryDate items status").sort({ deliveryDate: 1 }).limit(500).lean();
+  const totals = new Map<string, any>(); for (const delivery of deliveries) for (const item of Array.isArray(delivery.items) ? delivery.items : []) { const key = String(item.productId ?? item.name ?? "unknown"); const row = totals.get(key) ?? { productId: item.productId ?? null, name: item.name ?? null, requiredGrams: 0, deliveries: 0 }; row.requiredGrams += Number(item.quantityGrams ?? item.quantity ?? 0); row.deliveries += 1; totals.set(key, row); }
+  res.json(ok({ requirements: [...totals.values()], deliveryCount: deliveries.length, estimated: true }));
+});
+
+fresh365Router.get("/admin/packing/dashboard", requireAuth, adminOnly, async (req: AuthedRequest, res) => {
+  const tenantId = tenantFor(req); if (!tenantId) return res.status(400).json(fail("TENANT_REQUIRED", "Fresh365 requires a franchise scope."));
+  const date = fresh365Date(req.query.date) ?? new Date(); const branchId = oid(req.query.branchId); if (req.user!.role === "BRANCH_ADMIN" && (!branchId || String(branchId) !== String(req.user!.branchId))) return res.status(403).json(fail("BRANCH_SCOPE_FORBIDDEN", "Branch access is restricted."));
+  const filter: any = { tenantId, deliveryDate: { $gte: new Date(dateKey(date)), $lt: addDays(new Date(dateKey(date)), 1) } }; if (branchId) filter.branchId = branchId;
+  res.json(ok({ date: dateKey(date), deliveries: await Fresh365Delivery.find(filter).sort({ status: 1, createdAt: 1 }).lean() }));
+});
+
+fresh365Router.post("/deliveries/:id/packing", requireAuth, async (req: AuthedRequest, res) => {
+  const id = oid(req.params.id); const delivery: any = id ? await Fresh365Delivery.findOne({ _id: id, tenantId: tenantFor(req) }) : null; if (!delivery) return res.status(404).json(fail("DELIVERY_NOT_FOUND", "Fresh365 delivery not found."));
+  if (!branchOperatorAllowed(req, delivery.branchId)) return res.status(403).json(fail("FORBIDDEN", "You cannot pack this branch delivery."));
+  if (!["CONFIRMED", "PACKING"].includes(delivery.status)) return res.status(409).json(fail("INVALID_PACKING_STATE", "Delivery must be confirmed or packing."));
+  const packedItems = Array.isArray(req.body?.packedItems) ? req.body.packedItems : []; if (!packedItems.length) return res.status(400).json(fail("PACKED_ITEMS_REQUIRED", "Packed quantities are required."));
+  delivery.packedItems = packedItems; delivery.status = "PACKED"; await delivery.save();
+  await Fresh365Fulfillment.updateOne({ deliveryId: delivery._id }, { $set: { items: packedItems, status: "PACKED" } });
+  await auditFresh365(req, "fresh365.delivery.packed", delivery._id, delivery.tenantId); res.json(ok({ delivery }, "Fresh365 packing completed"));
+});
+
+fresh365Router.get("/deliveries/:id/qr-label", requireAuth, async (req: AuthedRequest, res) => {
+  const id = oid(req.params.id); const delivery: any = id ? await Fresh365Delivery.findOne({ _id: id, tenantId: tenantFor(req) }) : null; if (!delivery) return res.status(404).json(fail("DELIVERY_NOT_FOUND", "Fresh365 delivery not found."));
+  if (!branchOperatorAllowed(req, delivery.branchId)) return res.status(403).json(fail("FORBIDDEN", "You cannot access this package label."));
+  const token = crypto.randomBytes(32).toString("hex"); delivery.qrTokenHash = hashToken(token); delivery.qrIssuedAt = new Date(); await delivery.save();
+  res.json(ok({ label: { packageCode: delivery.packageCode, qrValue: token, deliveryDate: dateKey(new Date(delivery.deliveryDate)), slotKey: delivery.slotKey, service: "FRESH365" } }));
+});
+
+fresh365Router.post("/deliveries/:id/qr-pickup", requireAuth, async (req: AuthedRequest, res) => {
+  const id = oid(req.params.id); const delivery: any = id ? await Fresh365Delivery.findOne({ _id: id, tenantId: tenantFor(req) }) : null; if (!delivery) return res.status(404).json(fail("DELIVERY_NOT_FOUND", "Fresh365 delivery not found."));
+  if (req.user!.role !== "DELIVERY_PARTNER" || String(delivery.partnerId ?? "") !== String(req.user!._id)) return res.status(403).json(fail("DELIVERY_NOT_ASSIGNED", "This delivery is not assigned to you."));
+  if (delivery.qrPickupVerifiedAt) return res.status(409).json(fail("QR_ALREADY_USED", "This package QR was already verified."));
+  if (!req.body?.qrValue || hashToken(String(req.body.qrValue)) !== delivery.qrTokenHash) return res.status(409).json(fail("INVALID_PACKAGE_QR", "The package QR is invalid."));
+  if (!["READY_FOR_PICKUP", "ASSIGNED"].includes(delivery.status)) return res.status(409).json(fail("INVALID_PICKUP_STATE", "This package is not ready for pickup."));
+  delivery.qrPickupVerifiedAt = new Date(); delivery.qrPickupVerifiedBy = req.user!._id; delivery.status = "PICKED_UP"; await delivery.save(); await Fresh365Fulfillment.updateOne({ deliveryId: delivery._id }, { $set: { status: "PICKED_UP" } });
+  await auditFresh365(req, "fresh365.delivery.qr_pickup", delivery._id, delivery.tenantId); res.json(ok({ delivery }, "Fresh365 pickup verified"));
+});
+
 fresh365Router.post("/deliveries/:id/fulfillment", requireAuth, async (req: AuthedRequest, res) => {
   const id = oid(req.params.id); if (!id) return res.status(400).json(fail("INVALID_DELIVERY", "A valid delivery is required."));
   const delivery: any = await Fresh365Delivery.findOne({ _id: id, tenantId: tenantFor(req) }).lean(); if (!delivery) return res.status(404).json(fail("DELIVERY_NOT_FOUND", "Fresh365 delivery not found."));
