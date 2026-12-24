@@ -275,6 +275,47 @@ fresh365Router.get("/entitlements/me", requireAuth, async (req: AuthedRequest, r
   res.json(ok({ subscription, periods: await Fresh365EntitlementPeriod.find({ subscriptionId: subscription._id }).sort({ periodKey: -1 }).limit(14).lean() }));
 });
 
+// Customer-owned membership and account history contracts. Every route below
+// starts from the authenticated customer, never from a client-supplied tenant.
+fresh365Router.get("/subscriptions/:id/members", requireAuth, async (req: AuthedRequest, res) => {
+  const subscription = await Fresh365Subscription.findOne({ _id: req.params.id, customerId: req.user!._id }).lean();
+  if (!subscription) return res.status(404).json(fail("SUBSCRIPTION_NOT_FOUND", "Subscription not found."));
+  res.json(ok({ members: await Fresh365Member.find({ subscriptionId: subscription._id, customerId: req.user!._id, status: { $ne: "REMOVED" } }).sort({ createdAt: 1 }).lean() }));
+});
+
+fresh365Router.delete("/subscriptions/:id/members/:memberId", requireAuth, async (req: AuthedRequest, res) => {
+  const subscription = await Fresh365Subscription.findOne({ _id: req.params.id, customerId: req.user!._id, status: { $in: ["PENDING_PAYMENT", "ACTIVE", "PAUSED"] } }).lean();
+  const memberId = oid(req.params.memberId);
+  if (!subscription || !memberId) return res.status(404).json(fail("MEMBER_NOT_FOUND", "Subscription member not found."));
+  const member = await Fresh365Member.findOneAndUpdate(
+    { _id: memberId, subscriptionId: subscription._id, customerId: req.user!._id, status: { $ne: "REMOVED" } },
+    { $set: { status: "REMOVED" } },
+    { new: true }
+  ).lean();
+  if (!member) return res.status(404).json(fail("MEMBER_NOT_FOUND", "Subscription member not found."));
+  res.json(ok({ member }, "Fresh365 member removed"));
+});
+
+fresh365Router.get("/subscriptions/:id/payment-history", requireAuth, async (req: AuthedRequest, res) => {
+  const subscription = await Fresh365Subscription.findOne({ _id: req.params.id, customerId: req.user!._id }).select("_id tenantId branchId").lean();
+  if (!subscription) return res.status(404).json(fail("SUBSCRIPTION_NOT_FOUND", "Subscription not found."));
+  const payments = await PaymentIntent.find({
+    customerId: req.user!._id,
+    $or: [
+      { resourceType: "Fresh365Subscription", resourceId: subscription._id },
+      { "payload.fresh365SubscriptionId": String(subscription._id) }
+    ]
+  }).sort({ createdAt: -1 }).limit(50).select("_id amountPaise currency status razorpayOrderId razorpayPaymentId refundId capturedAt verifiedAt createdAt expiresAt resourceType resourceId").lean();
+  res.json(ok({ payments }));
+});
+
+fresh365Router.get("/subscriptions/:id/ledger", requireAuth, async (req: AuthedRequest, res) => {
+  const subscription = await Fresh365Subscription.findOne({ _id: req.params.id, customerId: req.user!._id }).select("_id tenantId").lean();
+  if (!subscription) return res.status(404).json(fail("SUBSCRIPTION_NOT_FOUND", "Subscription not found."));
+  const ledger = await Fresh365LedgerEntry.find({ subscriptionId: subscription._id, customerId: req.user!._id }).sort({ createdAt: -1 }).limit(250).lean();
+  res.json(ok({ ledger }));
+});
+
 fresh365Router.post("/admin/benefit-rules", requireAuth, adminOnly, async (req: AuthedRequest, res) => {
   const tenantId = req.user?.tenantId ?? String(req.body?.tenantId ?? "").trim().toLowerCase();
   if (!tenantId || !req.body?.name || !["DAILY", "WEEKLY"].includes(req.body?.period)) return res.status(400).json(fail("INVALID_BENEFIT_RULE", "Provide tenant, name and DAILY/WEEKLY period."));
@@ -428,6 +469,75 @@ fresh365Router.post("/subscriptions/:id/cancel", requireAuth, async (req: Authed
 fresh365Router.get("/subscriptions/:id/calendar", requireAuth, async (req: AuthedRequest, res) => {
   const subscription = await Fresh365Subscription.findOne({ _id: req.params.id, customerId: req.user!._id }).lean(); if (!subscription) return res.status(404).json(fail("SUBSCRIPTION_NOT_FOUND", "Subscription not found."));
   const [selections, deliveries] = await Promise.all([Fresh365Selection.find({ subscriptionId: subscription._id }).sort({ deliveryDate: 1 }).lean(), Fresh365Delivery.find({ subscriptionId: subscription._id }).sort({ deliveryDate: 1 }).lean()]); res.json(ok({ subscription, selections, deliveries }));
+});
+
+fresh365Router.get("/subscriptions/:id/delivery-slots", requireAuth, async (req: AuthedRequest, res) => {
+  const subscription: any = await Fresh365Subscription.findOne({ _id: req.params.id, customerId: req.user!._id, status: { $in: ["ACTIVE", "PAUSED"] } }).lean();
+  if (!subscription) return res.status(404).json(fail("SUBSCRIPTION_NOT_FOUND", "An active Fresh365 subscription is required."));
+  const deliveryDate = req.query.deliveryDate ? fresh365Date(req.query.deliveryDate) : null;
+  if (req.query.deliveryDate && !deliveryDate) return res.status(400).json(fail("INVALID_DELIVERY_DATE", "deliveryDate must use YYYY-MM-DD format."));
+  const slots: any[] = await Fresh365DeliverySlot.find({ tenantId: subscription.tenantId, branchId: subscription.branchId, active: true }).sort({ startTime: 1 }).lean();
+  const counts = deliveryDate
+    ? await Fresh365Delivery.aggregate([{ $match: { tenantId: subscription.tenantId, branchId: subscription.branchId, deliveryDate, slotKey: { $ne: null }, status: { $nin: ["CANCELLED", "FAILED"] } } }, { $group: { _id: "$slotKey", booked: { $sum: 1 } } }])
+    : [];
+  const booked = new Map(counts.map((row: any) => [String(row._id), Number(row.booked)]));
+  res.json(ok({ deliveryDate: deliveryDate ? dateKey(deliveryDate) : null, slots: slots.map((slot: any) => ({ ...slot, booked: booked.get(String(slot.key)) ?? 0, remaining: Math.max(0, Number(slot.capacity) - (booked.get(String(slot.key)) ?? 0)) })) }));
+});
+
+fresh365Router.post("/subscriptions/:id/delivery-slot", requireAuth, async (req: AuthedRequest, res) => {
+  const subscription: any = await Fresh365Subscription.findOne({ _id: req.params.id, customerId: req.user!._id, status: { $in: ["ACTIVE", "PAUSED"] } }).lean();
+  const deliveryDate = fresh365Date(req.body?.deliveryDate);
+  const slotKey = String(req.body?.slotKey ?? "").trim();
+  if (!subscription || !deliveryDate || !slotKey) return res.status(400).json(fail("INVALID_DELIVERY_SLOT", "Subscription, deliveryDate and slotKey are required."));
+  if (deliveryDate < new Date(dateKey(new Date())) || new Date(subscription.endsAt) < deliveryDate) return res.status(409).json(fail("INVALID_DELIVERY_DATE", "Delivery date is outside the subscription."));
+  const slot = await Fresh365DeliverySlot.findOne({ tenantId: subscription.tenantId, branchId: subscription.branchId, key: slotKey, active: true }).lean();
+  if (!slot) return res.status(404).json(fail("SLOT_NOT_FOUND", "Fresh365 delivery slot not found."));
+  const booked = await Fresh365Delivery.countDocuments({ tenantId: subscription.tenantId, branchId: subscription.branchId, deliveryDate, slotKey, status: { $nin: ["CANCELLED", "FAILED"] }, subscriptionId: { $ne: subscription._id } });
+  if (booked >= Number(slot.capacity)) return res.status(409).json(fail("SLOT_FULL", "This Fresh365 delivery slot is full."));
+  const selection = await Fresh365Selection.findOneAndUpdate(
+    { subscriptionId: subscription._id, deliveryDate },
+    { $set: { tenantId: subscription.tenantId, branchId: subscription.branchId, customerId: req.user!._id, slotKey } },
+    { new: true }
+  ).lean();
+  if (!selection) return res.status(409).json(fail("SELECTION_REQUIRED", "Save the vegetable selection before choosing a delivery slot."));
+  const delivery = await Fresh365Delivery.findOneAndUpdate({ subscriptionId: subscription._id, deliveryDate }, { $set: { slotKey } }, { new: true }).lean();
+  res.json(ok({ slot, selection, delivery }, "Fresh365 delivery slot reserved"));
+});
+
+const fresh365DeliveryForViewer = async (req: AuthedRequest, id: Types.ObjectId) => {
+  const delivery: any = await Fresh365Delivery.findOne({ _id: id, tenantId: tenantFor(req) }).lean();
+  if (!delivery) return { delivery: null, forbidden: false };
+  const isCustomer = String(delivery.customerId) === String(req.user!._id);
+  const isPartner = req.user!.role === "DELIVERY_PARTNER" && String(delivery.partnerId ?? "") === String(req.user!._id);
+  const isAdmin = canAdmin(req.user!) || ["FRANCHISE_ADMIN", "BRANCH_ADMIN", "OPERATIONS_ADMIN"].includes(req.user!.role);
+  return { delivery, forbidden: !isCustomer && !isPartner && !isAdmin };
+};
+
+const fresh365TrackingHandler = async (req: AuthedRequest, res: any) => {
+  const id = oid(req.params.id);
+  if (!id) return res.status(400).json(fail("INVALID_DELIVERY", "A valid delivery is required."));
+  const result = await fresh365DeliveryForViewer(req, id);
+  if (!result.delivery) return res.status(404).json(fail("DELIVERY_NOT_FOUND", "Fresh365 delivery not found."));
+  if (result.forbidden) return res.status(403).json(fail("FORBIDDEN", "You cannot view this delivery."));
+  const delivery: any = result.delivery;
+  const partner: any = delivery.partnerId ? await User.findOne({ _id: delivery.partnerId, tenantId: delivery.tenantId }, { _id: 1, name: 1, phone: 1, photoUrl: 1, vehicleType: 1, vehicleNumber: 1, partnerRating: 1, partnerRatingCount: 1, currentLatitude: 1, currentLongitude: 1, locationUpdatedAt: 1 }).lean() : null;
+  const active = !["DELIVERED", "CANCELLED", "FAILED"].includes(String(delivery.status));
+  res.json(ok({
+    delivery: { _id: delivery._id, status: delivery.status, deliveryDate: delivery.deliveryDate, slotKey: delivery.slotKey, estimatedArrivalAt: delivery.estimatedArrivalAt ?? null, updatedAt: delivery.updatedAt },
+    partner: partner ? { id: partner._id, name: partner.name, phone: partner.phone, photoUrl: partner.photoUrl, vehicleType: partner.vehicleType, vehicleNumber: partner.vehicleNumber, rating: partner.partnerRating ?? 0, ratingCount: partner.partnerRatingCount ?? 0, latitude: active ? partner.currentLatitude ?? null : null, longitude: active ? partner.currentLongitude ?? null : null, locationUpdatedAt: active ? partner.locationUpdatedAt ?? null : null } : null
+  }));
+};
+
+fresh365Router.get("/deliveries/:id/tracking", requireAuth, fresh365TrackingHandler);
+fresh365Router.get("/deliveries/:id/live-tracking", requireAuth, fresh365TrackingHandler);
+
+fresh365Router.get("/deliveries/:id/fulfillment", requireAuth, async (req: AuthedRequest, res) => {
+  const id = oid(req.params.id); if (!id) return res.status(400).json(fail("INVALID_DELIVERY", "A valid delivery is required."));
+  const result = await fresh365DeliveryForViewer(req, id);
+  if (!result.delivery) return res.status(404).json(fail("DELIVERY_NOT_FOUND", "Fresh365 delivery not found."));
+  if (result.forbidden) return res.status(403).json(fail("FORBIDDEN", "You cannot view this delivery."));
+  const fulfillment = await Fresh365Fulfillment.findOne({ deliveryId: id, tenantId: result.delivery.tenantId }).lean();
+  res.json(ok({ fulfillment: fulfillment ?? null, delivery: result.delivery }));
 });
 
 const DELIVERY_TRANSITIONS: Record<string, string[]> = {
