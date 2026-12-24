@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { MongoMemoryServer } from "mongodb-memory-server";
+import { seedActiveFranchise, scopedRestaurantFields } from "./franchise-fixture.mjs";
 
 // Admin must be able to manage a vendor's menu directly, without waiting on
 // a Vendor App login — this is the fix for "vendors adding is live but
@@ -18,6 +19,7 @@ test("admin can create, edit, and delete menu items and legacy products directly
     import("../dist/models.js"),
   ]);
   await connectDb();
+  const fixture = await seedActiveFranchise({ tenantId: "menu-franchise", branchName: "Menu Branch" });
 
   const server = app.listen(0, "127.0.0.1");
   await new Promise((resolve) => server.once("listening", resolve));
@@ -52,6 +54,7 @@ test("admin can create, edit, and delete menu items and legacy products directly
     isOpen: true,
     latitude: 17.117022,
     longitude: 81.295422,
+    ...scopedRestaurantFields(fixture),
   });
 
   // --- Menu items (FoodItem), no vendor login needed ----------------------
@@ -78,7 +81,7 @@ test("admin can create, edit, and delete menu items and legacy products directly
   assert.equal(edited.json.data.item.available, false);
 
   // A publicly-visible restaurant page should reflect the admin-added item.
-  const publicView = await request(`/api/v1/catalog/restaurants/${restaurant._id}`);
+  const publicView = await request(`/api/v1/catalog/restaurants/${restaurant._id}?lat=${fixture.latitude}&lng=${fixture.longitude}`);
   assert.equal(publicView.json.data.items.length, 1);
   assert.equal(publicView.json.data.items[0].price, 249);
 

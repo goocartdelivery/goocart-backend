@@ -575,7 +575,11 @@ customerRouter.get("/services/:key/categories", async (req, res) => {
     return await withCustomerLocationScope(service.toUpperCase(), customerLocation, async () => {
     const exactScope = customerBranchScopeFilter();
     const vendorIds = await activeScopedVendorIds(exactScope);
-    const [saved, offeredProductIds, restaurants] = await Promise.all([CatalogCategory.find({ ...exactScope, service }).sort({ sortOrder: 1, label: 1 }).lean(), service === "Food" ? Promise.resolve([]) : activeBannerProductIdsForService(service), service === "Food" ? Restaurant.find({ ...exactScope, status: "ACTIVE", cuisines: { $exists: true, $ne: [] } }, { cuisines: 1, imageUrl: 1 }).lean() : Promise.resolve([])]);
+    // Catalog categories created by platform Admin are intentionally global
+    // (tenantId=null). Branch-scoped customer catalog reads may include those
+    // global shelves, but never records belonging to another tenant.
+    const categoryScope = { $or: [{ tenantId: null }, { tenantId: exactScope.tenantId }] };
+    const [saved, offeredProductIds, restaurants] = await Promise.all([CatalogCategory.find({ ...categoryScope, service }).sort({ sortOrder: 1, label: 1 }).lean(), service === "Food" ? Promise.resolve([]) : activeBannerProductIdsForService(service), service === "Food" ? Restaurant.find({ ...exactScope, status: "ACTIVE", cuisines: { $exists: true, $ne: [] } }, { cuisines: 1, imageUrl: 1 }).lean() : Promise.resolve([])]);
     const productMatch: Record<string, unknown> = { ...exactScope, service, vendorId: { $in: vendorIds }, category: { $type: "string", $ne: "" } };
     if (offeredProductIds.length) productMatch._id = { $nin: offeredProductIds };
     const productRows = await Product.aggregate([

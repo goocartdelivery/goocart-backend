@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { MongoMemoryServer } from "mongodb-memory-server";
+import { seedActiveFranchise, scopedRestaurantFields } from "./franchise-fixture.mjs";
 
 test("customer -> vendor -> delivery partner flow is role-scoped and complete", async (t) => {
   const mongo = await MongoMemoryServer.create({ instance: { launchTimeout: 30_000 } });
@@ -11,12 +12,13 @@ test("customer -> vendor -> delivery partner flow is role-scoped and complete", 
   process.env.VENDOR_USER_EMAILS = "vendor@flow.test";
   process.env.PARTNER_USER_EMAILS = "partner@flow.test";
 
-  const [{ default: app }, { connectDb, disconnectDb }, { Restaurant }] = await Promise.all([
+  const [{ default: app }, { connectDb, disconnectDb }, { Restaurant, User }] = await Promise.all([
     import(`../dist/index.js?test=${Date.now()}`),
     import("../dist/lib/db.js"),
     import("../dist/models.js"),
   ]);
   await connectDb();
+  const fixture = await seedActiveFranchise({ tenantId: "flow-franchise", branchName: "Flow Branch" });
 
   const server = app.listen(0, "127.0.0.1");
   await new Promise((resolve) => server.once("listening", resolve));
@@ -77,6 +79,7 @@ test("customer -> vendor -> delivery partner flow is role-scoped and complete", 
     latitude: 17.117022,
     longitude: 81.295422,
     categories: [{ key: "mains", name: "Mains", sortOrder: 1 }],
+    ...scopedRestaurantFields(fixture),
   });
 
   const assignment = await request(`/api/v1/admin/restaurants/${restaurant._id}/owner`, {
@@ -85,6 +88,9 @@ test("customer -> vendor -> delivery partner flow is role-scoped and complete", 
     body: { userId: vendor.user.id },
   });
   assert.equal(assignment.status, 200, JSON.stringify(assignment.json));
+  await User.updateOne({ _id: vendor.user.id }, { $set: { tenantId: fixture.tenantId, branchId: fixture.branchId, assignedBranchIds: [fixture.branchId] } });
+  await User.updateOne({ _id: partner.user.id }, { $set: { tenantId: fixture.tenantId, branchId: fixture.branchId, assignedBranchIds: [fixture.branchId] } });
+  await User.updateOne({ _id: customer.user.id }, { $set: { tenantId: fixture.tenantId, branchId: fixture.branchId, assignedBranchIds: [fixture.branchId] } });
 
   const createdItem = await request("/api/v1/vendor/menu", {
     token: vendor.token,
@@ -106,7 +112,7 @@ test("customer -> vendor -> delivery partner flow is role-scoped and complete", 
     body: {
       restaurantId: String(restaurant._id),
       paymentMethod: "COD",
-      deliveryAddress: { label: "Home", line1: "1 Test Street", city: "Test City", pincode: "500001" },
+      deliveryAddress: { label: "Home", line1: "1 Test Street", city: "Test City", pincode: "500001", latitude: fixture.latitude, longitude: fixture.longitude },
       items: [{ foodItemId: createdItem.json.data.item.id, quantity: 1, addonIds: [] }],
     },
   });
@@ -234,7 +240,7 @@ test("customer -> vendor -> delivery partner flow is role-scoped and complete", 
     body: {
       restaurantId: String(restaurant._id),
       paymentMethod: "COD",
-      deliveryAddress: { line1: "1 Test Street", city: "Test City" },
+      deliveryAddress: { line1: "1 Test Street", city: "Test City", latitude: fixture.latitude, longitude: fixture.longitude },
       items: [{ foodItemId: createdItem.json.data.item.id, quantity: 1, addonIds: [] }],
     },
   });

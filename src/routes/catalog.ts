@@ -6,7 +6,7 @@ import { getPricingSettings } from "../lib/pricingSettings.js";
 import { bannerDealLabel, isBannerOfferOpen, loadBannerOfferItems, remainingClaims } from "../lib/bannerOffers.js";
 import { estimateDeliveryWindow, haversineKm, isValidCoordinate, ORDER_PREPARATION_MINUTES, parseCoordinate } from "../lib/geo.js";
 import { getRestaurantRatingSummaries } from "../lib/ratings.js";
-import { CustomerLocationError, customerBranchScopeFilter, withCustomerLocationScope } from "../lib/customerLocationScope.js";
+import { CustomerLocationError, customerBranchScopeFilter, resolveNearestCustomerBranch, withCustomerLocationScope } from "../lib/customerLocationScope.js";
 import { validServiceRadiusKm } from "../lib/serviceability.js";
 
 export const catalogRouter = Router();
@@ -208,10 +208,9 @@ catalogRouter.get("/restaurants", async (req, res) => {
   try {
     const cacheKey = restaurantCacheKey(req);
     const cached = restaurantListCache.get(cacheKey);
-    if (cached && cached.expiresAt > Date.now()) {
-      res.set("Cache-Control", "public, max-age=30, stale-while-revalidate=30");
-      return res.json(cached.body);
-    }
+    // Detail responses contain live menu availability. Do not serve a stale
+    // menu after an Admin/Vendor changes an item; the list endpoint remains
+    // cached, while this endpoint is read-through.
     if (cached) restaurantListCache.delete(cacheKey);
     const customerLocation = customerLocationFromQuery(req.query as Record<string, unknown>);
     return await withCustomerLocationScope("FOOD", customerLocation, async () => {
@@ -270,38 +269,31 @@ catalogRouter.get("/restaurants/:id", async (req, res) => {
   try {
     const cacheKey = `detail|${restaurantCacheKey(req)}`;
     const cached = restaurantListCache.get(cacheKey);
-    if (cached && cached.expiresAt > Date.now()) {
-      res.set("Cache-Control", "public, max-age=30, stale-while-revalidate=30");
-      return res.json(cached.body);
-    }
     if (cached) restaurantListCache.delete(cacheKey);
     const customerLocation = customerLocationFromQuery(req.query as Record<string, unknown>);
     return await withCustomerLocationScope("FOOD", customerLocation, async () => {
-      const [foundRestaurant] = await Restaurant.aggregate([
-        { $match: { ...aggregationScopeFilter(customerBranchScopeFilter()), _id: new Types.ObjectId(req.params.id), status: "ACTIVE" } },
-        { $project: { ...RESTAURANT_CARD_FIELDS, categories: 1, offers: 1, serviceRadiusKm: 1 } },
-        { $limit: 1 },
-      ]).catch(() => [] as any[]);
+      // Use a scoped find for the detail endpoint. Besides avoiding an
+      // ObjectId cast edge case in aggregation, this keeps the normal
+      // Mongoose tenant/branch guard in the same path as other catalog reads.
+      const foundRestaurant = await Restaurant.findOne({
+        ...customerBranchScopeFilter(),
+        _id: req.params.id,
+        status: "ACTIVE",
+      }).lean().catch(() => null);
       if (!foundRestaurant) return res.status(404).json(fail("RESTAURANT_NOT_FOUND", "Restaurant not found"));
       const [restaurant] = await withLiveRestaurantRatings([foundRestaurant]);
       const dto = toRestaurantDTO(restaurant, customerLocation);
       const radius = validServiceRadiusKm((restaurant as any).serviceRadiusKm);
       if (radius === null || dto.distanceKm === null || dto.distanceKm > radius) return res.status(404).json(fail("RESTAURANT_UNAVAILABLE", "This restaurant does not deliver to your location."));
 
-      const items = await FoodItem.aggregate([
-        { $match: { ...aggregationScopeFilter(customerBranchScopeFilter()), restaurantId: restaurant._id, available: true } },
-        { $project: FOOD_CARD_FIELDS },
-        { $sort: { bestseller: -1, name: 1 } },
-        { $limit: 100 },
-      ]);
+      const items = await FoodItem.find({ ...customerBranchScopeFilter(), restaurantId: restaurant._id })
+        .sort({ bestseller: -1, name: 1 }).limit(100).lean();
       const categories = (restaurant.categories ?? [])
       .slice()
       .sort((a: any, b: any) => a.sortOrder - b.sortOrder)
       .map((c: any) => ({ id: c.key, name: c.name }));
 
       const body = ok({ restaurant: dto, categories, items: items.map(toFoodItemDTO) });
-      cacheRestaurantList(cacheKey, body);
-      res.set("Cache-Control", "public, max-age=30, stale-while-revalidate=30");
       res.json(body);
     }, allowAdminCatalogWithoutLocation(req));
   } catch (e) {
@@ -440,8 +432,27 @@ catalogRouter.get("/dishes", async (req, res) => {
 catalogRouter.get("/coupons", async (req, res) => {
   try {
     const serviceFilter = String(req.query.service ?? "").trim();
-    const scope = customerBranchScopeFilter();
-    const filter: Record<string, unknown> = { ...scope, active: true };
+    let scope: { tenantId: string; branchId: { $in: string[] } };
+    try {
+      scope = customerBranchScopeFilter();
+    } catch (error) {
+      // Authenticated customers may already have a branch assignment even
+      // when the request did not include a GPS proof header.
+      const user: any = (req as any).user;
+      if (user?.tenantId && user?.branchId) {
+        scope = { tenantId: String(user.tenantId), branchId: { $in: [String(user.branchId)] } };
+      } else {
+        const location = customerLocationFromQuery(req.query as Record<string, unknown>);
+        if (!location) throw error;
+        const resolved = await resolveNearestCustomerBranch("FOOD", location);
+        if (!resolved) throw new CustomerLocationError("SERVICE_UNAVAILABLE", "This service is not available at your delivery location.");
+        scope = { tenantId: String(resolved.tenant.tenantId), branchId: { $in: [String(resolved.branch._id)] } };
+      }
+    }
+    const filter: Record<string, unknown> = {
+      $or: [scope, { tenantId: null, branchId: null }],
+      active: true,
+    };
     if (serviceFilter) filter.service = serviceFilter;
     const now = new Date();
     filter.$and = [
@@ -452,11 +463,22 @@ catalogRouter.get("/coupons", async (req, res) => {
     const restaurantIds = [...new Set(rows.flatMap((c: any) => (c.targetRestaurantIds ?? []).map(String)))];
     const foodItemIds = [...new Set(rows.flatMap((c: any) => [...(c.targetFoodItemIds ?? []), ...(c.giftFoodItemIds ?? [])].map(String)))];
     const productIds = [...new Set(rows.flatMap((c: any) => [...(c.targetProductIds ?? []), ...(c.giftProductIds ?? [])].map(String)))];
-    const foodItems = foodItemIds.length ? await FoodItem.find({ ...scope, _id: { $in: foodItemIds } }, { restaurantId: 1, name: 1, price: 1, veg: 1, imageUrl: 1 }).lean() : [];
-    const products = productIds.length ? await Product.find({ ...scope, _id: { $in: productIds } }, { name: 1, service: 1, price: 1, imageUrl: 1 }).lean() : [];
+    const scopedBranchIds = scope.branchId.$in.filter((id) => Types.ObjectId.isValid(String(id))).map((id) => new Types.ObjectId(String(id)));
+    const explicitTenantFilter = { $or: [
+      { tenantId: scope.tenantId, branchId: { $in: scopedBranchIds } },
+      { tenantId: scope.tenantId, branchId: null },
+      { tenantId: null, branchId: null },
+    ] };
+    // This route can resolve a public GPS branch locally without replacing
+    // the request's AsyncLocalStorage context. Use explicit collection
+    // predicates for the enrichment lookups so the resolved tenant/branch is
+    // still enforced without the legacy public guard masking scoped records.
+    const toObjectIds = (ids: string[]) => ids.filter((id) => Types.ObjectId.isValid(id)).map((id) => new Types.ObjectId(id));
+    const foodItems = foodItemIds.length ? await FoodItem.collection.find({ ...explicitTenantFilter, _id: { $in: toObjectIds(foodItemIds) } }, { projection: { restaurantId: 1, name: 1, price: 1, veg: 1, imageUrl: 1 } }).toArray() : [];
+    const products = productIds.length ? await Product.collection.find({ ...explicitTenantFilter, _id: { $in: toObjectIds(productIds) } }, { projection: { name: 1, service: 1, price: 1, imageUrl: 1 } }).toArray() : [];
     const foodRestaurantIds = foodItems.map((f: any) => String(f.restaurantId));
     const restaurants = [...new Set([...restaurantIds, ...foodRestaurantIds])].length
-      ? await Restaurant.find({ ...scope, _id: { $in: [...new Set([...restaurantIds, ...foodRestaurantIds])] } }, { name: 1 }).lean()
+      ? await Restaurant.collection.find({ ...explicitTenantFilter, _id: { $in: toObjectIds([...new Set([...restaurantIds, ...foodRestaurantIds])]) } }, { projection: { name: 1 } }).toArray()
       : [];
     const restaurantNames = new Map(restaurants.map((r: any) => [String(r._id), r.name]));
     const foodItemNames = new Map(foodItems.map((f: any) => [String(f._id), f.name]));

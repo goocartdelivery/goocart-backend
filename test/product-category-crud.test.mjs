@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { MongoMemoryServer } from "mongodb-memory-server";
+import { seedActiveFranchise } from "./franchise-fixture.mjs";
 
 test("admin category image CRUD is visible in customer catalog before products exist", async (t) => {
   const mongo = await MongoMemoryServer.create({ instance: { launchTimeout: 30_000 } });
@@ -15,6 +16,7 @@ test("admin category image CRUD is visible in customer catalog before products e
     import("../dist/models.js"),
   ]);
   await connectDb();
+  await seedActiveFranchise({ tenantId: "category-franchise", branchName: "Category Branch", latitude: 17.4, longitude: 81.2 });
   const server = app.listen(0, "127.0.0.1");
   await new Promise((resolve) => server.once("listening", resolve));
   const base = `http://127.0.0.1:${server.address().port}`;
@@ -48,7 +50,7 @@ test("admin category image CRUD is visible in customer catalog before products e
   const categoryId = created.json.data.category.id;
   assert.equal(created.json.data.category.imageUrl, firstImage);
 
-  const customerBeforeProducts = await request("/api/v1/customer/services/GROCERY/categories");
+  const customerBeforeProducts = await request("/api/v1/customer/services/GROCERY/categories?lat=17.4&lng=81.2");
   assert.equal(customerBeforeProducts.status, 200);
   assert.deepEqual(customerBeforeProducts.json.data.categories[0], { key: "local-bakery", label: "Local Bakery", imageUrl: firstImage });
 
@@ -58,13 +60,13 @@ test("admin category image CRUD is visible in customer catalog before products e
   });
   assert.equal(edited.status, 200, JSON.stringify(edited.json));
   assert.equal(edited.json.data.category.label, "Fresh Bakery");
-  const customerAfterEdit = await request("/api/v1/customer/services/GROCERY/categories");
+  const customerAfterEdit = await request("/api/v1/customer/services/GROCERY/categories?lat=17.4&lng=81.2");
   assert.equal(customerAfterEdit.json.data.categories[0].key, "fresh-bakery");
   assert.equal(customerAfterEdit.json.data.categories[0].imageUrl, "data:image/jpeg;base64,bmV3");
 
   const deleted = await request(`/api/v1/admin/product-categories/${categoryId}`, { token, method: "DELETE" });
   assert.equal(deleted.status, 200, JSON.stringify(deleted.json));
-  const customerAfterDelete = await request("/api/v1/customer/services/GROCERY/categories");
+  const customerAfterDelete = await request("/api/v1/customer/services/GROCERY/categories?lat=17.4&lng=81.2");
   assert.deepEqual(customerAfterDelete.json.data.categories, []);
   const product = await Product.findOne({ name: "Test Bread" }).lean();
   assert.equal(product.category, "");

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { MongoMemoryServer } from "mongodb-memory-server";
+import { seedActiveFranchise, scopedRestaurantFields } from "./franchise-fixture.mjs";
 
 // Spec section 27-29 / 49: N delivery partners race to accept the same
 // delivery. Exactly one must win; everyone else must get a clear
@@ -15,12 +16,13 @@ test("concurrent delivery acceptance is atomic: exactly one partner wins", async
   process.env.VENDOR_USER_EMAILS = "vendor@race.test";
   process.env.DELIVERY_OFFER_TIMEOUT_SECONDS = "60";
 
-  const [{ default: app }, { connectDb, disconnectDb }, { Restaurant, Order }] = await Promise.all([
+  const [{ default: app }, { connectDb, disconnectDb }, { Restaurant, Order, User: UserModel }] = await Promise.all([
     import(`../dist/index.js?test=${Date.now()}`),
     import("../dist/lib/db.js"),
     import("../dist/models.js"),
   ]);
   await connectDb();
+  const fixture = await seedActiveFranchise({ tenantId: "race-franchise", branchName: "Race Branch" });
   await Order.init();
 
   const server = app.listen(0, "127.0.0.1");
@@ -64,8 +66,11 @@ test("concurrent delivery acceptance is atomic: exactly one partner wins", async
     latitude: 17.117022,
     longitude: 81.295422,
     categories: [{ key: "mains", name: "Mains", sortOrder: 1 }],
+    ...scopedRestaurantFields(fixture),
   });
   await request(`/api/v1/admin/restaurants/${restaurant._id}/owner`, { token: admin.token, method: "PATCH", body: { userId: vendor.user.id } });
+  await UserModel.updateOne({ _id: vendor.user.id }, { $set: { tenantId: fixture.tenantId, branchId: fixture.branchId, assignedBranchIds: [fixture.branchId] } });
+  await UserModel.updateOne({ _id: customer.user.id }, { $set: { tenantId: fixture.tenantId, branchId: fixture.branchId, assignedBranchIds: [fixture.branchId] } });
 
   const item = await request("/api/v1/vendor/menu", {
     token: vendor.token,
@@ -80,11 +85,11 @@ test("concurrent delivery acceptance is atomic: exactly one partner wins", async
     const partner = await signup(`partner${i}@race.test`, `Race Partner ${i}`);
     // Signup alone does not grant DELIVERY_PARTNER (no PARTNER_USER_EMAILS
     // match) — set the role directly the way an admin-created account would.
-    const { User } = await import("../dist/models.js");
-    await User.updateOne({ _id: partner.user.id }, { $set: { role: "DELIVERY_PARTNER" } });
+    await UserModel.updateOne({ _id: partner.user.id }, { $set: { role: "DELIVERY_PARTNER" } });
     const relog = await request("/api/v1/auth/token", { method: "POST", body: { mode: "login", email: `partner${i}@race.test`, password: "RacePass#2026" } });
-    assert.equal(relog.status, 200);
+    assert.equal(relog.status, 200, JSON.stringify(relog.json));
     const token = relog.json.data.token;
+    await UserModel.updateOne({ _id: partner.user.id }, { $set: { tenantId: fixture.tenantId, branchId: fixture.branchId, assignedBranchIds: [fixture.branchId], partnerApprovalStatus: "APPROVED", partnerAllowedServices: ["FOOD"] } });
 
     const located = await request("/api/v1/partner/location", { token, method: "POST", body: { latitude: 17.117822 + i * 0.001, longitude: 81.295822, accuracy: 5 } });
     assert.equal(located.status, 200, JSON.stringify(located.json));
@@ -100,7 +105,7 @@ test("concurrent delivery acceptance is atomic: exactly one partner wins", async
     body: {
       restaurantId: String(restaurant._id),
       paymentMethod: "COD",
-      deliveryAddress: { label: "Home", line1: "1 Race Street", city: "Race City", pincode: "500001" },
+      deliveryAddress: { label: "Home", line1: "1 Race Street", city: "Race City", pincode: "500001", latitude: fixture.latitude, longitude: fixture.longitude },
       items: [{ foodItemId: item.json.data.item.id, quantity: 1, addonIds: [] }],
     },
   });

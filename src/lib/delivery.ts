@@ -106,6 +106,24 @@ async function eligiblePartnersNear(latitude: number, longitude: number, radiusK
       },
     },
   ]);
+  // A newly provisioned/test database can briefly lack the 2dsphere index or
+  // legacy accounts may have GPS coordinates without the GeoJSON field. Use a
+  // bounded coordinate fallback so a valid, nearby partner is not silently
+  // omitted while retaining a bounded query for large deployments.
+  if (!raw.length) {
+    const latDelta = radiusKm / 111;
+    const lonDelta = radiusKm / Math.max(111 * Math.cos(latitude * Math.PI / 180), 1);
+    const fallback: any[] = await User.find({
+      role: "DELIVERY_PARTNER", status: "ACTIVE", partnerApprovalStatus: "APPROVED", partnerOnline: true,
+      currentLatitude: { $gte: latitude - latDelta, $lte: latitude + latDelta },
+      currentLongitude: { $gte: longitude - lonDelta, $lte: longitude + lonDelta },
+      locationUpdatedAt: { $gte: new Date(Date.now() - PARTNER_LOCATION_MAX_AGE_MS) },
+    }).lean();
+    for (const partner of fallback) {
+      const distance = haversineKm({ latitude, longitude }, { latitude: Number(partner.currentLatitude), longitude: Number(partner.currentLongitude) });
+      if (distance <= radiusKm) raw.push({ ...partner, distanceMeters: distance * 1000 });
+    }
+  }
 
   const [ratingSummaries, workloads] = await Promise.all([
     getPartnerRatingSummaries(raw.map((partner: any) => partner._id)),

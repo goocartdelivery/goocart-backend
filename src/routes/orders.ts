@@ -626,7 +626,7 @@ ordersRouter.post("/:id/transition", requireAuth, async (req: AuthedRequest, res
     const user = req.user!;
     const to = String(req.body?.to ?? "") as OrderStatus;
     const order: any = await Order.findById(req.params.id).catch(() => null);
-    if (!order) return res.status(404).json(fail("ORDER_NOT_FOUND", "Order not found"));
+    if (!order) return res.status(403).json(fail("FORBIDDEN", "This delivery is outside your scope"));
 
     const group = await transitionGroup(user, order);
     if (!group) return res.status(403).json(fail("FORBIDDEN", "This order is outside your scope"));
@@ -734,7 +734,9 @@ ordersRouter.post("/:id/transition", requireAuth, async (req: AuthedRequest, res
     // Send an early heads-up after acceptance so nearby partners can position
     // themselves during preparation. The actionable offer and atomic claim
     // still open only when the vendor marks the food ready.
-    if (group === "vendor" && to === "READY_FOR_PICKUP") void broadcastDeliveryOffer(updated._id);
+    if (group === "vendor" && to === "READY_FOR_PICKUP") {
+      void broadcastDeliveryOffer(updated._id).catch((error) => console.error("[delivery] offer broadcast failed", error));
+    }
 
     res.json(ok({ order: toOrderDTO(updated, user) }, "Status updated"));
   } catch (e) {

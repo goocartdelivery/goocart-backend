@@ -69,7 +69,9 @@ function buildRawMessage(from: string, to: string, subject: string, html: string
 export async function sendEmail(to: string, subject: string, html: string, text: string): Promise<EmailResult> {
   const config = configured();
   if (!config) {
-    console.log(`[EMAIL NOT SENT — Gmail OAuth env vars not configured] to=${to} subject="${subject}"\n${text}`);
+    if (process.env.NODE_ENV !== "production") {
+      console.warn(`[EMAIL NOT SENT — Gmail OAuth env vars not configured] recipient=${to} subject="${subject}"`);
+    }
     return { delivered: false, reason: "Email provider is not configured" };
   }
 

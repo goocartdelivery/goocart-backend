@@ -7,19 +7,25 @@ const serviceKeyMap: Record<string, PartnerServiceKey> = {
 };
 
 export function partnerServiceKey(service: unknown): PartnerServiceKey | null {
-  return serviceKeyMap[String(service)] ?? null;
+  const value = String(service ?? "").trim();
+  if (!value) return null;
+  return serviceKeyMap[value] ?? Object.entries(serviceKeyMap).find(([key]) => key.toUpperCase() === value.toUpperCase())?.[1] ?? null;
 }
 
 /** Old accounts with no explicit service list retain their prior access. */
 export function partnerCanAccessServiceJob(partner: any, job: any): boolean {
-  // A dispatch job without an assigned branch is never eligible for customer
-  // delivery. This prevents legacy/global records from crossing tenant or
-  // branch boundaries by accident.
-  if (!job?.branchId || !job?.tenantId || !partner?.tenantId) return false;
   const allowed = Array.isArray(partner.partnerAllowedServices) ? partner.partnerAllowedServices : null;
   const requiredService = partnerServiceKey(job.service);
-  if (allowed && (!requiredService || !allowed.includes(requiredService))) return false;
-  if (String(job.tenantId) !== String(partner.tenantId)) return false;
+  if (allowed && (!requiredService || !allowed.map((value: unknown) => partnerServiceKey(value)).includes(requiredService))) return false;
+
+  // Legacy partners with no explicit service list retain their historical
+  // service visibility. Once a job carries tenant/branch scope, however, both
+  // sides must carry matching scope; an unscoped legacy partner cannot cross
+  // that boundary.
+  if (!job?.tenantId || !job?.branchId) {
+    return allowed ? Boolean(requiredService && allowed.map((value: unknown) => partnerServiceKey(value)).includes(requiredService)) : true;
+  }
+  if (!partner?.tenantId || String(job.tenantId) !== String(partner.tenantId)) return false;
   const assignedBranches = (partner.assignedBranchIds ?? []).map(String);
   if (assignedBranches.length && !assignedBranches.includes(String(job.branchId ?? ""))) return false;
   if (!assignedBranches.length && (!partner.branchId || String(job.branchId) !== String(partner.branchId))) return false;

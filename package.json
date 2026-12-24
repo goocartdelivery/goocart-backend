@@ -15,6 +15,7 @@
     "test": "npm run build && node --test --test-concurrency=1 test/*.test.mjs",
     "typecheck": "tsc --noEmit -p tsconfig.json",
     "seed": "tsx src/seed.ts",
+    "seed:fresh365": "tsx src/fresh365Seed.ts",
     "migrate:phone-scopes": "node scripts/migrate-phone-scopes.mjs",
     "seed:reset": "tsx src/seed.ts --confirm-wipe",
     "audit:tenant-ownership": "npm run build && node scripts/report-tenant-ownership.mjs"

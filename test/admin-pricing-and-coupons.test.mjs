@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { MongoMemoryServer } from "mongodb-memory-server";
+import { seedActiveFranchise, scopedRestaurantFields } from "./franchise-fixture.mjs";
 
 // Nothing about fees, discounts, or coupon codes should be hardcoded in a
 // way only a redeploy could change — admin edits must take effect on the
@@ -12,12 +13,13 @@ test("admin controls platform pricing, restaurant offers, and coupons end to end
   process.env.AWS_LAMBDA_FUNCTION_NAME = "test";
   process.env.ADMIN_USER_EMAILS = "admin@pricing.test";
 
-  const [{ default: app }, { connectDb, disconnectDb }, { Restaurant, FoodItem, Product, PricingRule }] = await Promise.all([
+  const [{ default: app }, { connectDb, disconnectDb }, { Restaurant, FoodItem, Product, PricingRule, User }] = await Promise.all([
     import(`../dist/index.js?test=${Date.now()}`),
     import("../dist/lib/db.js"),
     import("../dist/models.js"),
   ]);
   await connectDb();
+  const fixture = await seedActiveFranchise({ tenantId: "pricing-franchise", branchName: "Pricing Branch" });
 
   const server = app.listen(0, "127.0.0.1");
   await new Promise((resolve) => server.once("listening", resolve));
@@ -46,6 +48,7 @@ test("admin controls platform pricing, restaurant offers, and coupons end to end
   const admin = adminSignup.json.data;
   const customerSignup = await request("/api/v1/auth/token", { method: "POST", body: { mode: "signup", email: "customer@pricing.test", name: "Pricing Customer", password: "PricingPass#2026" } });
   const customer = customerSignup.json.data;
+  await User.updateOne({ _id: customer.user.id }, { $set: { tenantId: fixture.tenantId, branchId: fixture.branchId, assignedBranchIds: [fixture.branchId] } });
 
   const restaurant = await Restaurant.create({
     slug: "pricing-kitchen",
@@ -56,9 +59,10 @@ test("admin controls platform pricing, restaurant offers, and coupons end to end
     longitude: 81.295422,
     manualOrderAcceptance: false,
     categories: [{ key: "mains", name: "Mains", sortOrder: 1 }],
+    ...scopedRestaurantFields(fixture),
   });
-  const item = await FoodItem.create({ slug: "pricing-meal", restaurantId: restaurant._id, categoryKey: "mains", name: "Pricing Meal", price: 100, veg: true, available: true });
-  const otherItem = await FoodItem.create({ slug: "pricing-side", restaurantId: restaurant._id, categoryKey: "mains", name: "Pricing Side", price: 100, veg: true, available: true });
+  const item = await FoodItem.create({ slug: "pricing-meal", restaurantId: restaurant._id, categoryKey: "mains", name: "Pricing Meal", price: 100, veg: true, available: true, ...scopedRestaurantFields(fixture) });
+  const otherItem = await FoodItem.create({ slug: "pricing-side", restaurantId: restaurant._id, categoryKey: "mains", name: "Pricing Side", price: 100, veg: true, available: true, ...scopedRestaurantFields(fixture) });
 
   async function placeOrder(couponCode, selectedItems = [{ foodItemId: String(item._id), quantity: 1, addonIds: [] }], selectedRestaurant = restaurant) {
     return request("/api/v1/orders", {
@@ -67,7 +71,7 @@ test("admin controls platform pricing, restaurant offers, and coupons end to end
       body: {
         restaurantId: String(selectedRestaurant._id),
         paymentMethod: "COD",
-        deliveryAddress: { label: "Home", line1: "1 Pricing Street", city: "Pricing City", pincode: "500001" },
+        deliveryAddress: { label: "Home", line1: "1 Pricing Street", city: "Pricing City", pincode: "500001", latitude: fixture.latitude, longitude: fixture.longitude },
         items: selectedItems,
         couponCode,
       },
@@ -134,7 +138,7 @@ test("admin controls platform pricing, restaurant offers, and coupons end to end
   assert.equal(targetedOrder.status, 200, JSON.stringify(targetedOrder.json));
   assert.equal(targetedOrder.json.data.order.bill.couponDiscount, 50, "only the selected ₹100 meal should receive 50% off");
 
-  const publicOffers = await request("/api/v1/catalog/coupons");
+  const publicOffers = await request(`/api/v1/catalog/coupons?lat=${fixture.latitude}&lng=${fixture.longitude}`);
   const mealOffer = publicOffers.json.data.coupons.find((coupon) => coupon.code === "MEAL50");
   assert.deepEqual(mealOffer.targetRestaurantNames, ["Pricing Kitchen"]);
   assert.deepEqual(mealOffer.targetFoodItemNames, ["Pricing Meal"]);
@@ -152,7 +156,7 @@ test("admin controls platform pricing, restaurant offers, and coupons end to end
     body: { code: "PAST10", type: "FLAT", value: 10, endsAt: new Date(Date.now() - 60_000).toISOString() },
   });
   assert.equal(pastEnd.status, 200, JSON.stringify(pastEnd.json));
-  const scheduledOffers = await request("/api/v1/catalog/coupons");
+  const scheduledOffers = await request(`/api/v1/catalog/coupons?lat=${fixture.latitude}&lng=${fixture.longitude}`);
   assert.equal(scheduledOffers.json.data.coupons.some((coupon) => coupon.code === "FUTURE10"), false, "future coupons should not be listed yet");
   assert.equal(scheduledOffers.json.data.coupons.some((coupon) => coupon.code === "PAST10"), false, "expired coupons should not be listed");
 
@@ -160,8 +164,9 @@ test("admin controls platform pricing, restaurant offers, and coupons end to end
     slug: "other-kitchen", name: "Other Kitchen", area: "Test Area", isOpen: true,
     latitude: 17.117122, longitude: 81.295522, manualOrderAcceptance: false,
     categories: [{ key: "mains", name: "Mains", sortOrder: 1 }],
+    ...scopedRestaurantFields(fixture),
   });
-  const otherRestaurantItem = await FoodItem.create({ slug: "other-meal", restaurantId: otherRestaurant._id, categoryKey: "mains", name: "Other Meal", price: 100, veg: true, available: true });
+  const otherRestaurantItem = await FoodItem.create({ slug: "other-meal", restaurantId: otherRestaurant._id, categoryKey: "mains", name: "Other Meal", price: 100, veg: true, available: true, ...scopedRestaurantFields(fixture) });
   const wrongRestaurant = await placeOrder("MEAL50", [{ foodItemId: String(otherRestaurantItem._id), quantity: 1, addonIds: [] }], otherRestaurant);
   assert.equal(wrongRestaurant.status, 409);
   assert.equal(wrongRestaurant.json.error.code, "COUPON_NOT_APPLICABLE");
@@ -183,7 +188,7 @@ test("admin controls platform pricing, restaurant offers, and coupons end to end
   assert.equal(offerAdd.json.data.restaurant.offers.length, 1);
   const offerId = offerAdd.json.data.restaurant.offers[0].id;
 
-  const publicView = await request(`/api/v1/catalog/restaurants/${restaurant._id}`);
+  const publicView = await request(`/api/v1/catalog/restaurants/${restaurant._id}?lat=${fixture.latitude}&lng=${fixture.longitude}`);
   assert.equal(publicView.json.data.restaurant.offers[0].title, "FREE DELIVERY", "customers should see the admin-added offer");
 
   const offerRemove = await request(`/api/v1/admin/restaurants/${restaurant._id}/offers/${offerId}`, { token: admin.token, method: "DELETE" });

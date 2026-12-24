@@ -215,7 +215,7 @@ export async function issueOtp(identifier: string, purpose: string): Promise<Otp
       logOtpEvent("SMS_OTP_SENT", { identifier, purpose });
     } else {
       logOtpEvent("SMS_SEND_FAILED", { identifier, purpose, reason: smsResult.reason });
-      if (!isProduction()) console.log(`[DEV OTP — SMS not delivered] ${identifier} -> ${code}`);
+      if (!isProduction() && process.env.ALLOW_DEV_OTP_LOG === "true") console.log(`[DEV OTP — SMS not delivered] ${identifier}`);
     }
     return { ok: true, delivered: smsResult.delivered, reason: smsResult.reason };
   }
@@ -225,7 +225,7 @@ export async function issueOtp(identifier: string, purpose: string): Promise<Otp
     logOtpEvent("EMAIL_OTP_SENT", { identifier, purpose });
   } else {
     logOtpEvent("EMAIL_SEND_FAILED", { identifier, purpose, reason: result.reason });
-    if (!isProduction()) console.log(`[DEV OTP — email not delivered] ${identifier} -> ${code}`);
+    if (!isProduction() && process.env.ALLOW_DEV_OTP_LOG === "true") console.log(`[DEV OTP — email not delivered] ${identifier}`);
   }
   return { ok: true, delivered: result.delivered, reason: result.reason };
 }

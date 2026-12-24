@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { MongoMemoryServer } from "mongodb-memory-server";
+import { seedActiveFranchise, scopedRestaurantFields } from "./franchise-fixture.mjs";
 
 // Spec section 48: tapping "Place Order" twice (or a client retry after a
 // dropped response) must create exactly ONE order, not two.
@@ -10,12 +11,13 @@ test("placing an order twice with the same idempotency key creates only one orde
   process.env.MONGODB_DB = "goocart-idempotency-test";
   process.env.AWS_LAMBDA_FUNCTION_NAME = "test";
 
-  const [{ default: app }, { connectDb, disconnectDb }, { Restaurant, Order }] = await Promise.all([
+  const [{ default: app }, { connectDb, disconnectDb }, { Restaurant, Order, User }] = await Promise.all([
     import(`../dist/index.js?test=${Date.now()}`),
     import("../dist/lib/db.js"),
     import("../dist/models.js"),
   ]);
   await connectDb();
+  const fixture = await seedActiveFranchise({ tenantId: "idempotency-franchise", branchName: "Idempotency Branch" });
   await Order.init();
 
   const server = app.listen(0, "127.0.0.1");
@@ -44,6 +46,7 @@ test("placing an order twice with the same idempotency key creates only one orde
 
   const signup = await request("/api/v1/auth/token", { method: "POST", body: { mode: "signup", email: "idem@flow.test", name: "Idem Customer", password: "IdemPass#2026" } });
   const customer = signup.json.data;
+  await User.updateOne({ _id: customer.user.id }, { $set: { tenantId: fixture.tenantId, branchId: fixture.branchId, assignedBranchIds: [fixture.branchId] } });
 
   const restaurant = await Restaurant.create({
     slug: "idem-kitchen",
@@ -53,16 +56,17 @@ test("placing an order twice with the same idempotency key creates only one orde
     latitude: 17.117022,
     longitude: 81.295422,
     categories: [{ key: "mains", name: "Mains", sortOrder: 1 }],
+    ...scopedRestaurantFields(fixture),
   });
 
   // No vendor account needed to create a food item directly for this test.
   const { FoodItem } = await import("../dist/models.js");
-  const item = await FoodItem.create({ slug: "idem-meal", restaurantId: restaurant._id, categoryKey: "mains", name: "Idem Meal", price: 150, veg: true, available: true });
+  const item = await FoodItem.create({ slug: "idem-meal", restaurantId: restaurant._id, categoryKey: "mains", name: "Idem Meal", price: 150, veg: true, available: true, ...scopedRestaurantFields(fixture) });
 
   const orderBody = {
     restaurantId: String(restaurant._id),
     paymentMethod: "COD",
-    deliveryAddress: { label: "Home", line1: "1 Idem Street", city: "Idem City", pincode: "500001" },
+    deliveryAddress: { label: "Home", line1: "1 Idem Street", city: "Idem City", pincode: "500001", latitude: fixture.latitude, longitude: fixture.longitude },
     items: [{ foodItemId: String(item._id), quantity: 1, addonIds: [] }],
     idempotencyKey: "checkout-attempt-1",
   };

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { MongoMemoryServer } from "mongodb-memory-server";
+import { seedActiveFranchise, scopedRestaurantFields } from "./franchise-fixture.mjs";
 
 // Covers the vendor/partner onboarding fields added for the admin console:
 // vendor photo, address, per-vendor commission rate, owner username, menu
@@ -19,6 +20,7 @@ test("admin can onboard a vendor and a delivery partner with the new fields, and
     import("../dist/models.js"),
   ]);
   await connectDb();
+  const fixture = await seedActiveFranchise({ tenantId: "onboarding-franchise", branchName: "Onboarding Branch", latitude: 17.44, longitude: 81.26 });
 
   // Vendor onboarding now geocodes the address (see lib/geocode.ts) instead
   // of asking for latitude/longitude directly. Stub out just the Nominatim
@@ -76,6 +78,8 @@ test("admin can onboard a vendor and a delivery partner with the new fields, and
   });
   assert.equal(vendorCreate.status, 200, JSON.stringify(vendorCreate.json));
   const restaurantId = vendorCreate.json.data.restaurant.id;
+  const { Restaurant } = await import("../dist/models.js");
+  await Restaurant.updateOne({ _id: restaurantId }, { $set: scopedRestaurantFields(fixture) });
   assert.equal(vendorCreate.json.data.restaurant.address, "12 Market Street");
   assert.equal(vendorCreate.json.data.restaurant.latitude, 17.44, "latitude should come from the (stubbed) geocoder, not from the request body");
   assert.equal(vendorCreate.json.data.restaurant.longitude, 81.26);
@@ -111,7 +115,7 @@ test("admin can onboard a vendor and a delivery partner with the new fields, and
   assert.equal(listedRestaurant.owner.username, "og_owner");
 
   // The public catalog DTO must NOT leak the vendor's commission rate.
-  const publicView = await request(`/api/v1/catalog/restaurants/${restaurantId}`);
+  const publicView = await request(`/api/v1/catalog/restaurants/${restaurantId}?lat=${fixture.latitude}&lng=${fixture.longitude}`);
   assert.equal(publicView.json.data.restaurant.commissionPercent, undefined, "commissionPercent must never appear in the public catalog response");
   assert.equal(publicView.json.data.restaurant.address, "12 Market Street", "address is fine to expose publicly");
 
@@ -154,7 +158,7 @@ test("admin can onboard a vendor and a delivery partner with the new fields, and
   assert.equal(menuEdited.status, 200, JSON.stringify(menuEdited.json));
   assert.equal(menuEdited.json.data.item.discountPercent, 20);
 
-  const publicItem = await request(`/api/v1/catalog/restaurants/${restaurantId}`);
+  const publicItem = await request(`/api/v1/catalog/restaurants/${restaurantId}?lat=${fixture.latitude}&lng=${fixture.longitude}`);
   assert.equal(publicItem.json.data.items[0].discountPercent, 20, "discount must be customer-visible");
 
   // --- Percentage offer via a restaurant-scoped coupon ---------------------

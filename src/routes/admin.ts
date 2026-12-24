@@ -112,6 +112,122 @@ adminRouter.patch("/store-location", async (req: AuthedRequest, res) => {
 });
 
 const VENDOR_ROLES = ["VENDOR_OWNER", "VENDOR_MANAGER", "VENDOR_STAFF"];
+const ADMIN_MANAGED_ROLES = ["ADMIN", "FRANCHISE_ADMIN", "BRANCH_ADMIN", "OPERATIONS_ADMIN", "FINANCE_ADMIN", "SUPPORT_ADMIN", "MARKETING_ADMIN", "CITY_ADMIN"];
+const ADMIN_MODULES = ["dashboard", "orders", "live_operations", "customers", "catalog", "vendors", "delivery_partners", "coupons", "banners", "discounts", "finance", "reports", "support", "settings", "franchises", "fresh365", "admin_users"];
+const DEFAULT_ADMIN_PERMISSIONS: Record<string, string[]> = {
+  ADMIN: ADMIN_MODULES,
+  FRANCHISE_ADMIN: ["dashboard", "orders", "live_operations", "customers", "catalog", "vendors", "delivery_partners", "coupons", "banners", "discounts", "finance", "reports", "support", "fresh365"],
+  BRANCH_ADMIN: ["dashboard", "orders", "live_operations", "customers", "catalog", "vendors", "delivery_partners", "coupons", "banners", "reports", "support"],
+  OPERATIONS_ADMIN: ["dashboard", "orders", "live_operations", "vendors", "delivery_partners", "reports"],
+  FINANCE_ADMIN: ["dashboard", "orders", "finance", "reports"],
+  SUPPORT_ADMIN: ["dashboard", "orders", "live_operations", "customers", "support"],
+  MARKETING_ADMIN: ["dashboard", "catalog", "coupons", "banners", "discounts", "reports", "fresh365"],
+  CITY_ADMIN: ["dashboard", "orders", "live_operations", "customers", "catalog", "vendors", "delivery_partners", "reports"],
+};
+
+function adminCrudActor(req: AuthedRequest) {
+  return req.user?.role === "SUPER_ADMIN" || req.user?.role === "ADMIN";
+}
+
+function adminUserDTO(user: any) {
+  return {
+    id: String(user._id), name: user.name, email: user.email, phone: user.phone ?? null,
+    role: user.role, status: user.status, tenantId: user.tenantId ?? null,
+    branchId: user.branchId ? String(user.branchId) : null,
+    assignedBranchIds: (user.assignedBranchIds ?? []).map((id: unknown) => String(id)),
+    permissions: user.role === "SUPER_ADMIN" ? ADMIN_MODULES : (user.adminPermissions?.length ? user.adminPermissions : (DEFAULT_ADMIN_PERMISSIONS[user.role] ?? [])),
+    mustChangePassword: Boolean(user.mustChangePassword), createdAt: user.createdAt ?? null,
+    lastLoginAt: user.lastLoginAt ?? null,
+  };
+}
+
+function adminTargetFilter(req: AuthedRequest, id: string) {
+  const filter: Record<string, unknown> = { _id: id, role: { $in: ["SUPER_ADMIN", ...ADMIN_MANAGED_ROLES] } };
+  if (req.user?.role !== "SUPER_ADMIN") filter.tenantId = req.user?.tenantId ?? null;
+  return filter;
+}
+
+// Super Admin/Admin identity CRUD. Password hashes and sessions are never returned.
+adminRouter.get("/admins", async (req: AuthedRequest, res) => {
+  if (!adminCrudActor(req)) return res.status(403).json(fail("FORBIDDEN", "Only Super Admin or Admin can manage administrators."));
+  const filter: Record<string, unknown> = { role: { $in: ["SUPER_ADMIN", ...ADMIN_MANAGED_ROLES] } };
+  if (req.user!.role !== "SUPER_ADMIN") filter.tenantId = req.user!.tenantId ?? null;
+  const users = await User.find(filter, { passwordHash: 0 }).sort({ createdAt: -1 }).limit(1000).lean();
+  res.json(ok({ admins: users.map(adminUserDTO) }));
+});
+
+adminRouter.post("/admins", async (req: AuthedRequest, res) => {
+  try {
+    if (!adminCrudActor(req)) return res.status(403).json(fail("FORBIDDEN", "Only Super Admin or Admin can create administrators."));
+    const body = req.body ?? {};
+    const email = String(body.email ?? "").trim().toLowerCase();
+    const name = String(body.name ?? "").trim();
+    const password = String(body.password ?? "");
+    const role = String(body.role ?? "ADMIN").trim().toUpperCase();
+    if (!EMAIL_RE.test(email) || !name || password.length < 8) return res.status(400).json(fail("INVALID_ADMIN", "Name, valid email and a password of at least 8 characters are required."));
+    if (!ADMIN_MANAGED_ROLES.includes(role) && !(role === "SUPER_ADMIN" && req.user!.role === "SUPER_ADMIN")) return res.status(400).json(fail("INVALID_ROLE", "That role cannot be created here."));
+    if (role === "SUPER_ADMIN" && req.user!.role !== "SUPER_ADMIN") return res.status(403).json(fail("FORBIDDEN", "Only Super Admin can create another Super Admin."));
+    const tenantId = req.user!.role === "SUPER_ADMIN" ? (String(body.tenantId ?? "").trim().toLowerCase() || null) : (req.user!.tenantId ?? null);
+    if (["FRANCHISE_ADMIN", "BRANCH_ADMIN"].includes(role) && !tenantId) return res.status(400).json(fail("TENANT_REQUIRED", "Franchise and branch administrators require a tenant."));
+    if (req.user!.role !== "SUPER_ADMIN" && body.tenantId && String(body.tenantId).trim().toLowerCase() !== String(req.user!.tenantId ?? "")) return res.status(403).json(fail("FORBIDDEN", "You cannot create an administrator outside your franchise."));
+    if (await User.exists({ email })) return res.status(409).json(fail("EMAIL_IN_USE", "An account with that email already exists."));
+    const assignedBranchIds = Array.isArray(body.assignedBranchIds) ? body.assignedBranchIds : [];
+    const permissions = Array.isArray(body.permissions) ? body.permissions.filter((p: unknown) => ADMIN_MODULES.includes(String(p))) : (DEFAULT_ADMIN_PERMISSIONS[role] ?? []);
+    const user = await User.create({ email, name, role, status: "ACTIVE", passwordHash: await hashPassword(password), mustChangePassword: Boolean(body.mustChangePassword), tenantId, branchId: body.branchId || null, assignedBranchIds, adminPermissions: permissions, phoneScope: "PLATFORM" });
+    await audit(req, "admin.create", "user", String(user._id), null, { ...adminUserDTO(user), role });
+    res.status(201).json(ok({ admin: adminUserDTO(user) }, "Administrator created"));
+  } catch (e) { res.status(500).json(fail("ADMIN_CREATE_FAILED", e instanceof Error ? e.message : "Unable to create administrator")); }
+});
+
+adminRouter.patch("/admins/:id", async (req: AuthedRequest, res) => {
+  try {
+    if (!adminCrudActor(req)) return res.status(403).json(fail("FORBIDDEN", "Only Super Admin or Admin can edit administrators."));
+    const user: any = await User.findOne(adminTargetFilter(req, req.params.id));
+    if (!user) return res.status(404).json(fail("ADMIN_NOT_FOUND", "Administrator not found."));
+    if (user.role === "SUPER_ADMIN" && req.user!.role !== "SUPER_ADMIN") return res.status(403).json(fail("FORBIDDEN", "Only Super Admin can edit a Super Admin."));
+    const before = adminUserDTO(user);
+    const body = req.body ?? {};
+    if (body.name !== undefined) user.name = String(body.name).trim();
+    if (body.email !== undefined) { const email = String(body.email).trim().toLowerCase(); if (!EMAIL_RE.test(email)) return res.status(400).json(fail("INVALID_EMAIL", "Enter a valid email.")); if (await User.exists({ email, _id: { $ne: user._id } })) return res.status(409).json(fail("EMAIL_IN_USE", "An account with that email already exists.")); user.email = email; }
+    if (body.status !== undefined && ["ACTIVE", "DISABLED", "SUSPENDED"].includes(String(body.status).toUpperCase())) user.status = String(body.status).toUpperCase();
+    if (body.role !== undefined) { const role = String(body.role).toUpperCase(); if (!ADMIN_MANAGED_ROLES.includes(role) && !(role === "SUPER_ADMIN" && req.user!.role === "SUPER_ADMIN")) return res.status(400).json(fail("INVALID_ROLE", "That role cannot be assigned.")); if (user._id.equals(req.user!._id) && role !== req.user!.role) return res.status(400).json(fail("SELF_ROLE_CHANGE", "You cannot change your own role.")); user.role = role; }
+    if (req.user!.role === "SUPER_ADMIN") { if (body.tenantId !== undefined) user.tenantId = String(body.tenantId).trim().toLowerCase() || null; if (body.branchId !== undefined) user.branchId = body.branchId || null; if (Array.isArray(body.assignedBranchIds)) user.assignedBranchIds = body.assignedBranchIds; }
+    else if (Array.isArray(body.assignedBranchIds)) user.assignedBranchIds = body.assignedBranchIds;
+    if (Array.isArray(body.permissions)) user.adminPermissions = body.permissions.filter((p: unknown) => ADMIN_MODULES.includes(String(p)));
+    await user.save();
+    await audit(req, "admin.edit", "user", String(user._id), before, adminUserDTO(user));
+    res.json(ok({ admin: adminUserDTO(user) }, "Administrator updated"));
+  } catch (e) { res.status(500).json(fail("ADMIN_UPDATE_FAILED", e instanceof Error ? e.message : "Unable to update administrator")); }
+});
+
+adminRouter.get("/roles/capabilities", async (req: AuthedRequest, res) => {
+  if (!adminCrudActor(req)) return res.status(403).json(fail("FORBIDDEN", "Admin access required."));
+  const role = req.user!.role;
+  const permissions = role === "SUPER_ADMIN" ? ADMIN_MODULES : ((req.user as any).adminPermissions?.length ? (req.user as any).adminPermissions : (DEFAULT_ADMIN_PERMISSIONS[role] ?? []));
+  res.json(ok({ role, modules: ADMIN_MODULES, permissions, roleDefaults: DEFAULT_ADMIN_PERMISSIONS }));
+});
+
+adminRouter.post("/admins/:id/reset-password", async (req: AuthedRequest, res) => {
+  if (!adminCrudActor(req)) return res.status(403).json(fail("FORBIDDEN", "Only Super Admin or Admin can reset administrator passwords."));
+  const user: any = await User.findOne(adminTargetFilter(req, req.params.id));
+  if (!user) return res.status(404).json(fail("ADMIN_NOT_FOUND", "Administrator not found."));
+  if (user.role === "SUPER_ADMIN" && req.user!.role !== "SUPER_ADMIN") return res.status(403).json(fail("FORBIDDEN", "Only Super Admin can reset a Super Admin password."));
+  const password = String(req.body?.password ?? "");
+  if (password.length < 8) return res.status(400).json(fail("INVALID_PASSWORD", "Password must be at least 8 characters."));
+  user.passwordHash = await hashPassword(password); user.mustChangePassword = Boolean(req.body?.mustChangePassword ?? true); await user.save(); await revokeAllSessions(user._id);
+  await audit(req, "admin.reset_password", "user", String(user._id), null, { mustChangePassword: user.mustChangePassword });
+  res.json(ok({ admin: adminUserDTO(user) }, "Administrator password reset"));
+});
+
+adminRouter.delete("/admins/:id", async (req: AuthedRequest, res) => {
+  if (!adminCrudActor(req)) return res.status(403).json(fail("FORBIDDEN", "Only Super Admin or Admin can delete administrators."));
+  if (String(req.params.id) === String(req.user!._id)) return res.status(400).json(fail("SELF_DELETE", "You cannot delete your own account."));
+  const target: any = await User.findOne(adminTargetFilter(req, req.params.id));
+  if (!target) return res.status(404).json(fail("ADMIN_NOT_FOUND", "Administrator not found."));
+  if (target.role === "SUPER_ADMIN") return res.status(403).json(fail("FORBIDDEN", "Super Admin accounts cannot be deleted here."));
+  await User.deleteOne({ _id: target._id }); await revokeAllSessions(target._id); await audit(req, "admin.delete", "user", String(target._id), adminUserDTO(target), null);
+  res.json(ok({ deleted: true }, "Administrator deleted"));
+});
 
 async function audit(req: AuthedRequest, action: string, entityType: string, entityId: string, before: unknown, after: unknown) {
   await writeAuditLog({ actor: req.user, action, entityType, entityId, before, after, requestId: req.header("x-request-id") ?? null });
@@ -703,6 +819,9 @@ adminRouter.post("/restaurants/:id/users", async (req: AuthedRequest, res) => {
       role,
       status: "ACTIVE",
       vendorId: restaurant._id,
+      tenantId: restaurant.tenantId ?? null,
+      branchId: restaurant.branchId ?? null,
+      assignedBranchIds: restaurant.branchId ? [restaurant.branchId] : [],
       staffTitle: body.staffTitle ?? null,
       vendorPermissions: permissions,
     });

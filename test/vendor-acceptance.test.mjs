@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { MongoMemoryServer } from "mongodb-memory-server";
+import { seedActiveFranchise, scopedRestaurantFields } from "./franchise-fixture.mjs";
 
 // Spec sections 15-18, 50-52: the vendor-level manualOrderAcceptance toggle
 // controls whether an order needs a human Accept, or is auto-accepted by the
@@ -19,6 +20,7 @@ test("manual vs auto vendor acceptance, and per-user accept permission", async (
     import("../dist/models.js"),
   ]);
   await connectDb();
+  const fixture = await seedActiveFranchise({ tenantId: "accept-franchise", branchName: "Acceptance Branch" });
 
   const server = app.listen(0, "127.0.0.1");
   await new Promise((resolve) => server.once("listening", resolve));
@@ -79,16 +81,18 @@ test("manual vs auto vendor acceptance, and per-user accept permission", async (
     longitude: 81.295422,
     manualOrderAcceptance: true,
     categories: [{ key: "mains", name: "Mains", sortOrder: 1 }],
+    ...scopedRestaurantFields(fixture),
   });
   const restaurantAuto = await Restaurant.create({
     slug: "auto-kitchen",
     name: "Auto Kitchen",
     area: "Test Area",
     isOpen: true,
-    latitude: 17.44,
-    longitude: 81.27,
+    latitude: fixture.latitude,
+    longitude: fixture.longitude,
     manualOrderAcceptance: false,
     categories: [{ key: "mains", name: "Mains", sortOrder: 1 }],
+    ...scopedRestaurantFields(fixture),
   });
 
   // Admin creates two vendor users on the manual-acceptance restaurant: an
@@ -120,6 +124,8 @@ test("manual vs auto vendor acceptance, and per-user accept permission", async (
   assert.equal(autoOwner.status, 200, JSON.stringify(autoOwner.json));
 
   const customer = await signup("customer@accept.test", "Accept Customer");
+  const { User: AcceptanceUser } = await import("../dist/models.js");
+  await AcceptanceUser.updateOne({ _id: customer.user.id }, { $set: { tenantId: fixture.tenantId, branchId: fixture.branchId, assignedBranchIds: [fixture.branchId] } });
 
   const manualItem = await request("/api/v1/vendor/menu", {
     token: ownerToken,
@@ -143,7 +149,7 @@ test("manual vs auto vendor acceptance, and per-user accept permission", async (
       body: {
         restaurantId: String(restaurant._id),
         paymentMethod: "COD",
-        deliveryAddress: { label: "Home", line1: "1 Test Street", city: "Test City", pincode: "500001" },
+        deliveryAddress: { label: "Home", line1: "1 Test Street", city: "Test City", pincode: "500001", latitude: fixture.latitude, longitude: fixture.longitude },
         items: [{ foodItemId, quantity: 1, addonIds: [] }],
       },
     });

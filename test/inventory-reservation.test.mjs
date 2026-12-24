@@ -6,9 +6,13 @@
 import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
 import { startTestServer, stopTestServer, apiPost, signupUser } from "./harness.mjs";
+import { seedActiveFranchise, scopedProductFields } from "./franchise-fixture.mjs";
+
+let fixture;
 
 before(async () => {
   await startTestServer();
+  fixture = await seedActiveFranchise({ tenantId: "inventory-franchise", branchName: "Inventory Branch", latitude: 17.4, longitude: 81.2 });
   const { Setting } = await import("../dist/models.js");
   await Setting.updateOne({ _id: "store_location" }, { $set: { value: { latitude: 17.4, longitude: 81.2 } } }, { upsert: true });
 });
@@ -27,6 +31,7 @@ async function seedProduct(overrides = {}) {
     name: "Test Milk 1L",
     price: 60,
     stock: 1,
+    ...scopedProductFields(fixture),
     ...overrides,
   });
 }
@@ -88,6 +93,8 @@ test("expiry sweep releases an abandoned hold back to stock", async () => {
   const product = await seedProduct({ stock: 3 });
   await Product.updateOne({ _id: product._id }, { $inc: { stock: -1 } }); // simulate the hold's decrement
   const stale = await Reservation.create({
+    tenantId: fixture.tenantId,
+    branchId: fixture.branchId,
     productId: product._id,
     vendorId: product.vendorId,
     quantity: 1,

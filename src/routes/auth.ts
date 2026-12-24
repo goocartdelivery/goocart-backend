@@ -146,6 +146,7 @@ async function handleLogin(req: Request, res: Response) {
 
     const isPhone = PHONE_RE.test(identifier);
     const appValue = String(req.body?.app ?? "").trim().toLowerCase();
+    const requestedRole = String(req.body?.role ?? "").trim().toUpperCase();
     // The Admin portal is a first-class login surface. It does not use a
     // phone scope (admin identities are email/username based), but it must be
     // explicit when supplied so a mobile-app credential cannot enter Admin.
@@ -172,6 +173,9 @@ async function handleLogin(req: Request, res: Response) {
     }
     if (user && adminApp && !ADMIN_PORTAL_ROLES.includes(String(user.role))) {
       return res.status(401).json(fail("INVALID_CREDENTIALS", "These credentials do not belong to the Admin portal."));
+    }
+    if (user && adminApp && requestedRole && String(user.role) !== requestedRole) {
+      return res.status(401).json(fail("INVALID_CREDENTIALS", "Incorrect email, phone, username or password"));
     }
     // Same generic message whether the account is missing or the password is
     // wrong, so the endpoint can't be used to enumerate registered emails.

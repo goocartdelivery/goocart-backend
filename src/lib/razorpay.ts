@@ -250,7 +250,7 @@ export async function refundRazorpayPayment(intent: any) {
   }
 }
 
-export async function completeRazorpayIntent(intent: any, resourceType: "Order" | "ServiceOrder", resourceId: unknown, session?: import("mongoose").ClientSession) {
+export async function completeRazorpayIntent(intent: any, resourceType: "Order" | "ServiceOrder" | "Fresh365Subscription", resourceId: unknown, session?: import("mongoose").ClientSession) {
   const result = await PaymentIntent.updateOne({ _id: intent._id, $or: [
     { status: "VERIFIED" }, { status: "COMPLETED", resourceId, resourceType }
   ] }, { $set: { status: "COMPLETED", resourceType, resourceId }, $unset: { cleanupAt: 1 } },{session});

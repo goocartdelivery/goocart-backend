@@ -25,6 +25,7 @@ import { initRealtime } from "./lib/realtime.js";
 import { startAcceptanceWatchdog } from "./lib/acceptanceWatchdog.js";
 import { startDeliveryAutoCancel } from "./lib/deliveryAutoCancel.js";
 import { startReservationWatchdog } from "./lib/inventory.js";
+import { startFresh365Worker } from "./lib/fresh365Jobs.js";
 import { startPushCampaignWorker } from "./lib/pushCampaigns.js";
 import { corsOrigin } from "./lib/cors.js";
 import { requestId, requestLog } from "./lib/requestLog.js";
@@ -126,8 +127,10 @@ app.use(async (req: any, res, next) => {
     }
     const assigned = (user.assignedBranchIds ?? []).map((id: unknown) => String(id));
     if (user.role === "BRANCH_ADMIN" && assigned.length === 0) return res.status(403).json(fail("BRANCH_SCOPE_MISSING", "No branches are assigned to this account."));
-    const roleBranches = ["BRANCH_ADMIN"].includes(user.role)
+    const roleBranches = user.role === "BRANCH_ADMIN"
       ? assigned
+      : user.role === "CUSTOMER"
+        ? [...new Set([...assigned, ...(user.branchId ? [String(user.branchId)] : [])])]
       : ["VENDOR_OWNER", "VENDOR_MANAGER", "VENDOR_STAFF", "DELIVERY_PARTNER"].includes(user.role)
         ? [...new Set([...assigned, ...(user.branchId ? [String(user.branchId)] : [])])]
         : [];
@@ -288,7 +291,7 @@ if (!isServerless) {
       if (isDbReady()) void reconcileRewards().catch(() => console.error("Reward reconciliation failed"));
       if (isDbReady()) void processTerms().catch(() => console.error("Subscription review failed"));
     }, 60_000));
-    workerTimers.push(startAcceptanceWatchdog(), startReservationWatchdog(), startDeliveryAutoCancel(), startPushCampaignWorker());
+    workerTimers.push(startAcceptanceWatchdog(), startReservationWatchdog(), startDeliveryAutoCancel(), startPushCampaignWorker(), startFresh365Worker());
   };
 
   connectDb()

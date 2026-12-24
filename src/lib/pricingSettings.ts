@@ -107,7 +107,14 @@ export async function getServicePricing(service: string): Promise<Record<string,
 
 export async function updatePricingSettings(patch: Partial<PricingSettings>): Promise<PricingSettings> {
   const current = await getPricingSettings();
-  const next = { ...current, ...patch };
+  // `deliveryFee` is the legacy/admin-facing base fare. Keep the newer
+  // distance-pricing field synchronized when an admin edits only that legacy
+  // value; an explicit deliveryBaseFee still wins when supplied.
+  const next = {
+    ...current,
+    ...patch,
+    ...(patch.deliveryFee !== undefined && patch.deliveryBaseFee === undefined ? { deliveryBaseFee: patch.deliveryFee } : {}),
+  };
   await PricingSettingsModel.findByIdAndUpdate(SETTINGS_ID, { $set: next }, { upsert: true });
   return next;
 }
