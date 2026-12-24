@@ -1,7 +1,8 @@
 import { Router } from "express";
+import mongoose from "mongoose";
 import multer from "multer";
 import crypto from "node:crypto";
-import { AuditLog, Banner, Branch, CatalogCategory, CatalogServiceCategory, ComboOffer, Coupon, DeviceToken, FoodItem, Order, PartnerSettlement, PricingRule, Product, PushCampaign, Restaurant, ServiceOrder, Session, Setting, SubscriptionPlan, SupportTicket, Tenant, User, VendorSettlement, nextSequence } from "../models.js";
+import { AuditLog, Banner, Branch, CatalogCategory, CatalogServiceCategory, City, ComboOffer, Coupon, DeviceToken, FoodItem, Order, PartnerSettlement, PricingRule, Product, PushCampaign, Restaurant, ServiceOrder, Session, Setting, SubscriptionPlan, SupportTicket, Tenant, TenantConfigHistory, User, VendorSettlement, nextSequence } from "../models.js";
 import { canAdmin, canTelecaller, hashPassword, revokeAllSessions, type AuthedRequest } from "../lib/auth.js";
 import { ok, fail } from "../lib/http.js";
 import { isBannerService, uploadBannerImage, uploadCatalogImage } from "../lib/s3.js";
@@ -232,6 +233,60 @@ adminRouter.delete("/admins/:id", async (req: AuthedRequest, res) => {
 async function audit(req: AuthedRequest, action: string, entityType: string, entityId: string, before: unknown, after: unknown) {
   await writeAuditLog({ actor: req.user, action, entityType, entityId, before, after, requestId: req.header("x-request-id") ?? null });
 }
+
+// Atomic Super Admin onboarding: franchise, first branch, and its Franchise
+// Admin are either all created or none are persisted.
+adminRouter.post("/franchises/quick-setup", async (req: AuthedRequest, res) => {
+  if (req.user?.role !== "SUPER_ADMIN") return res.status(403).json(fail("FORBIDDEN", "Only Super Admin can use quick franchise setup."));
+  const franchise = req.body?.franchise ?? {};
+  const branchInput = req.body?.branch ?? {};
+  const adminInput = req.body?.admin ?? {};
+  const tenantId = String(franchise.tenantId ?? "").trim().toLowerCase();
+  const franchiseName = String(franchise.name ?? "").trim();
+  const branchName = String(branchInput.name ?? "").trim();
+  const city = String(branchInput.city ?? franchise.city ?? "").trim();
+  const adminName = String(adminInput.name ?? "").trim();
+  const email = String(adminInput.email ?? "").trim().toLowerCase();
+  const temporaryPassword = String(adminInput.temporaryPassword ?? "");
+  const services = Array.isArray(franchise.services) ? franchise.services.map((v: unknown) => String(v).trim().toUpperCase()) : [];
+  const latitude = Number(branchInput.latitude);
+  const longitude = Number(branchInput.longitude);
+  if (!/^[a-z0-9][a-z0-9-]{1,48}[a-z0-9]$/.test(tenantId) || !franchiseName || !branchName || !city || !adminName || !EMAIL_RE.test(email) || temporaryPassword.length < 12 || !isValidCoordinate(latitude, longitude)) {
+    return res.status(400).json(fail("INVALID_QUICK_SETUP", "Provide valid franchise, branch coordinates, admin email and a temporary password of at least 12 characters."));
+  }
+  const allowedServices = ["GROCERY", "VEGETABLES", "MART", "FOOD", "BIKE_TAXI", "PARCEL", "MEAT", "MEDICINE"];
+  if (!services.length || services.some((service: string) => !allowedServices.includes(service))) return res.status(400).json(fail("INVALID_SERVICES", "Every service must be supported."));
+  const session = await Tenant.db.startSession();
+  try {
+    let result: any;
+    await session.withTransaction(async () => {
+      if (await Tenant.findOne({ tenantId }).session(session)) throw new Error("TENANT_EXISTS");
+      if (await User.findOne({ email }).session(session)) throw new Error("EMAIL_TAKEN");
+      const planQuery = franchise.planId ? { _id: franchise.planId, active: true } : { code: String(franchise.plan ?? "").trim().toUpperCase(), active: true };
+      const plan: any = await SubscriptionPlan.findOne(planQuery).session(session).lean();
+      if (!plan) throw new Error("PLAN_REQUIRED");
+      if (services.some((service: string) => !plan.services.includes(service))) throw new Error("PLAN_SERVICE_LIMIT");
+      const defaults: any = await Setting.findById("tenant_config_global").session(session).lean();
+      const tenant = new Tenant({ tenantId, name: franchiseName, status: "PENDING", plan: plan.code, planId: plan._id, subscriptionStatus: "TRIAL", subscriptionStartsAt: new Date(), services, location: { city: String(franchise.city ?? city), state: String(franchise.state ?? ""), country: "India", timezone: "Asia/Kolkata" }, config: defaults?.value ?? {}, createdBy: req.user!._id });
+      await tenant.save({ session });
+      const cityRecord = new City({ tenantId, name: city });
+      await cityRecord.save({ session });
+      const branch = new Branch({ tenantId, cityId: cityRecord._id, name: branchName, city, address: String(branchInput.address ?? "").slice(0, 300), location: { latitude, longitude }, config: { serviceability: { zones: [{ service: services[0], active: true, radiusKm: Number(branchInput.radiusKm ?? 10), pincodes: [], priority: 100 }] } } });
+      await branch.save({ session });
+      const admin = new User({ email, name: adminName, role: "FRANCHISE_ADMIN", status: "ACTIVE", tenantId, passwordHash: await hashPassword(temporaryPassword), mustChangePassword: true, phoneScope: "PLATFORM" });
+      await admin.save({ session });
+      await TenantConfigHistory.create([{ tenantId, version: 1, scope: "FRANCHISE", config: tenant.config, actorId: req.user!._id }], { session });
+      result = { tenant, branch, admin };
+    });
+    await audit(req, "franchise.quick_setup", "tenant", tenantId, null, { tenantId, branchId: String(result.branch._id), adminId: String(result.admin._id) });
+    res.status(201).json(ok({ franchise: result.tenant, branch: result.branch, admin: { id: String(result.admin._id), name: result.admin.name, email: result.admin.email, role: result.admin.role, tenantId } }, "Franchise, branch and administrator created"));
+  } catch (e) {
+    const message = e instanceof Error ? e.message : "Unable to create franchise";
+    const known: Record<string, [number, string]> = { TENANT_EXISTS: [409, "That franchise already exists."], EMAIL_TAKEN: [409, "That administrator email is already in use."], PLAN_REQUIRED: [400, "An active subscription plan is required."], PLAN_SERVICE_LIMIT: [400, "Selected services are not included in the subscription plan."] };
+    const [status, codeMessage] = known[message] ?? [500, message];
+    res.status(status).json(fail(status === 500 ? "QUICK_SETUP_FAILED" : message, codeMessage));
+  } finally { await session.endSession(); }
+});
 
 // --- Customers (spec sections 9) -------------------------------------------
 // Never surfaces OTP codes, session tokens, or password hashes — those
