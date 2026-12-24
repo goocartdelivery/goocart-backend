@@ -23,33 +23,42 @@ export type ReserveResult =
  * decrement is itself guarded (stock >= quantity) so two customers racing
  * for the last unit can never both succeed.
  */
+export async function reserveLinesInSession(lines: ReserveLine[], customerId: unknown, session: mongoose.ClientSession, ttlMs = RESERVATION_TTL_MS): Promise<ReserveResult> {
+  const held: HeldReservation[] = [];
+  for (const line of lines) {
+    if (!Number.isSafeInteger(line.quantity) || line.quantity<=0) throw new Error("INVALID_RESERVATION_QUANTITY");
+    const product = await Product.findOneAndUpdate(
+      { _id: line.productId, stock: { $gte: line.quantity } },
+      { $inc: { stock: -line.quantity } },
+      { new: true, session },
+    );
+    if (!product) {
+      const err = new Error("OUT_OF_STOCK") as Error & { productId: string };
+      err.productId = String(line.productId);
+      throw err;
+    }
+    const [reservation] = await Reservation.create(
+      [{ tenantId:product.tenantId, branchId:product.branchId, productId: product._id, vendorId: product.vendorId, quantity: line.quantity, customerId, status: "RESERVED", expiresAt: new Date(Date.now() + Math.max(1_000, ttlMs)) }],
+      { session },
+    );
+    await logHold(session,reservation,product,"RESERVED");
+    held.push({ productId: String(product._id), reservationId: String(reservation._id), quantity: line.quantity });
+  }
+  return { ok: true, reservations: held };
+}
+
 export async function reserveLines(lines: ReserveLine[], customerId: unknown, ttlMs = RESERVATION_TTL_MS): Promise<ReserveResult> {
   const session = await mongoose.startSession();
-  const held: HeldReservation[] = [];
   try {
+    let result: ReserveResult = { ok: true, reservations: [] };
     await session.withTransaction(async () => {
-      held.length = 0;
-      for (const line of lines) {
-        if (!Number.isSafeInteger(line.quantity) || line.quantity<=0) throw new Error("INVALID_RESERVATION_QUANTITY");
-        const product = await Product.findOneAndUpdate(
-          { _id: line.productId, stock: { $gte: line.quantity } },
-          { $inc: { stock: -line.quantity } },
-          { new: true, session },
-        );
-        if (!product) {
-          const err = new Error("OUT_OF_STOCK") as Error & { productId: string };
-          err.productId = String(line.productId);
-          throw err;
-        }
-        const [reservation] = await Reservation.create(
-          [{ tenantId:product.tenantId, branchId:product.branchId, productId: product._id, vendorId: product.vendorId, quantity: line.quantity, customerId, status: "RESERVED", expiresAt: new Date(Date.now() + Math.max(1_000, ttlMs)) }],
-          { session },
-        );
-        await logHold(session,reservation,product,"RESERVED");
-        held.push({ productId: String(product._id), reservationId: String(reservation._id), quantity: line.quantity });
+      try {
+        result = await reserveLinesInSession(lines, customerId, session, ttlMs);
+      } catch (e) {
+        throw e;
       }
     });
-    return { ok: true, reservations: held };
+    return result;
   } catch (e) {
     const productId = (e as { productId?: string }).productId;
     if (productId) return { ok: false, code: "OUT_OF_STOCK", productId };
@@ -64,7 +73,7 @@ export async function consumeReservations(reservationIds: unknown[], orderId: un
   if (!reservationIds.length) return;
   if (!session) return mongoose.connection.transaction(tx=>consumeReservations(reservationIds,orderId,tx));
   for (const id of reservationIds) {
-    const reservation=await Reservation.findOneAndUpdate({ _id:id,status:"RESERVED",expiresAt:{$gt:new Date()} },
+    const reservation=await Reservation.findOneAndUpdate({ _id:id,status:{ $in: ["RESERVED", "ALLOCATED"] },expiresAt:{$gt:new Date()} },
       {$set:{status:"CONSUMED",orderId}},{session,new:true});
     if(!reservation) throw new Error("RESERVATION_EXPIRED");
     const product=await Product.findById(reservation.productId).session(session).lean();
@@ -78,26 +87,25 @@ export async function consumeReservations(reservationIds: unknown[], orderId: un
  * something already CONSUMED, is a safe no-op rather than double-crediting
  * stock.
  */
+export async function releaseReservationsInSession(reservationIds: unknown[], session: mongoose.ClientSession, toStatus: "RELEASED" | "EXPIRED" = "RELEASED"): Promise<number> {
+  if (!reservationIds.length) return 0;
+  let released = 0;
+  const reservations = await Reservation.find({ _id: { $in: reservationIds }, status: { $in: ["RESERVED", "ALLOCATED"] } }).session(session);
+  for (const reservation of reservations) {
+    const product=await Product.findOneAndUpdate({ _id: reservation.productId }, { $inc: { stock: reservation.quantity } }, { session,new:true });
+    await logHold(session,reservation,product,toStatus);
+    reservation.status = toStatus;
+    await reservation.save({ session });
+    released += 1;
+  }
+  return released;
+}
+
 export async function releaseReservations(reservationIds: unknown[], toStatus: "RELEASED" | "EXPIRED" = "RELEASED"): Promise<number> {
   if (!reservationIds.length) return 0;
   const session = await mongoose.startSession();
-  let released = 0;
-  try {
-    await session.withTransaction(async () => {
-      released = 0;
-      const reservations = await Reservation.find({ _id: { $in: reservationIds }, status: "RESERVED" }).session(session);
-      for (const reservation of reservations) {
-        const product=await Product.findOneAndUpdate({ _id: reservation.productId }, { $inc: { stock: reservation.quantity } }, { session,new:true });
-        await logHold(session,reservation,product,toStatus);
-        reservation.status = toStatus;
-        await reservation.save({ session });
-        released += 1;
-      }
-    });
-    return released;
-  } finally {
-    await session.endSession();
-  }
+  try { return await session.withTransaction(() => releaseReservationsInSession(reservationIds, session, toStatus)); }
+  finally { await session.endSession(); }
 }
 
 /** Sweeps holds nobody consumed in time and gives the stock back. */

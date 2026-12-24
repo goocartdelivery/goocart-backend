@@ -1,5 +1,6 @@
 import crypto from "node:crypto";
-import { Fresh365Delivery, Fresh365Event, Fresh365Selection, Fresh365Subscription } from "../models.js";
+import { Fresh365Delivery, Fresh365Event, Fresh365Selection, Fresh365Store, Fresh365Subscription } from "../models.js";
+import { notifyUser } from "./push.js";
 
 const CLAIM_TIMEOUT_MS = 5 * 60_000;
 const RETRY_LIMIT = 5;
@@ -13,21 +14,28 @@ async function processEvent(event: any) {
   const deliveryDate = new Date(`${String(payload.deliveryDate)}T00:00:00.000Z`);
   if (event.type === "GENERATE_DEFAULTS") {
     const cutoffAt = new Date(deliveryDate.getTime() + 20 * 60 * 60 * 1000);
-    await Fresh365Selection.updateOne(
+    const result = await Fresh365Selection.updateOne(
       { subscriptionId: subscription._id, deliveryDate },
       { $setOnInsert: { tenantId: subscription.tenantId, branchId: subscription.branchId, customerId: subscription.customerId, deliveryDate, cutoffAt, items: subscription.planSnapshot?.benefits?.entitlements?.dailyFixed ?? [], mainVegetableGrams: subscription.planSnapshot?.benefits?.entitlements?.mainVegetable?.grams ?? 0, varietyCount: 0, isDefault: true, status: "LOCKED" } },
       { upsert: true },
     );
+    if (result.upsertedCount) await notifyUser(subscription.customerId, "Choose your Fresh365 vegetables", `Select your vegetables for ${dateKey(deliveryDate)} before the cutoff.`, { type: "FRESH365_SELECTION", subscriptionId: String(subscription._id), deliveryDate: dateKey(deliveryDate) }, "FRESH365");
   } else if (event.type === "GENERATE_DELIVERIES") {
     const selection: any = await Fresh365Selection.findOne({ subscriptionId: subscription._id, deliveryDate }).lean();
     const packageCode = `F365-${dateKey(deliveryDate)}-${String(subscription._id).slice(-8)}`;
-    await Fresh365Delivery.updateOne(
+    const store: any = await Fresh365Store.findOne({ tenantId: subscription.tenantId, branchId: subscription.branchId, active: true }).sort({ createdAt: 1 }).lean();
+    const result = await Fresh365Delivery.updateOne(
       { subscriptionId: subscription._id, deliveryDate },
-      { $setOnInsert: { tenantId: subscription.tenantId, branchId: subscription.branchId, subscriptionId: subscription._id, customerId: subscription.customerId, deliveryDate, packageCode, qrTokenHash: hashToken(crypto.randomBytes(24).toString("hex")), items: selection?.items ?? [], status: "PLANNED" } },
+      { $setOnInsert: { tenantId: subscription.tenantId, branchId: subscription.branchId, storeId: store?._id ?? null, selectionId: selection?._id ?? null, subscriptionId: subscription._id, customerId: subscription.customerId, deliveryDate, packageCode, qrTokenHash: hashToken(crypto.randomBytes(24).toString("hex")), items: selection?.items ?? [], status: "SCHEDULED" } },
       { upsert: true },
     );
+    if (result.upsertedCount) await notifyUser(subscription.customerId, "Fresh365 box scheduled", `Your Fresh365 box for ${dateKey(deliveryDate)} is scheduled.`, { type: "FRESH365_DELIVERY_SCHEDULED", subscriptionId: String(subscription._id), deliveryDate: dateKey(deliveryDate), packageCode }, "FRESH365");
+  } else if (event.type === "SEND_SELECTION_REMINDER") {
+    await notifyUser(subscription.customerId, "Fresh365 selection reminder", `Choose your vegetables for ${dateKey(deliveryDate)} before the cutoff.`, { type: "FRESH365_SELECTION_REMINDER", subscriptionId: String(subscription._id), deliveryDate: dateKey(deliveryDate) }, "FRESH365");
   } else if (event.type === "EXPIRE_SUBSCRIPTIONS") {
-    await Fresh365Subscription.updateMany({ tenantId: event.tenantId, status: { $in: ["ACTIVE", "PAUSED"] }, endsAt: { $lte: new Date() } }, { $set: { status: "EXPIRED" } });
+    const expiring: any[] = await Fresh365Subscription.find({ tenantId: event.tenantId, status: { $in: ["ACTIVE", "PAUSED"] }, endsAt: { $lte: new Date() } }, { _id: 1, customerId: 1 }).lean();
+    await Fresh365Subscription.updateMany({ _id: { $in: expiring.map((row) => row._id) }, status: { $in: ["ACTIVE", "PAUSED"] } }, { $set: { status: "EXPIRED" } });
+    await Promise.all(expiring.map((row) => notifyUser(row.customerId, "Fresh365 subscription expired", "Renew your Fresh365 subscription to continue deliveries.", { type: "FRESH365_SUBSCRIPTION_EXPIRED", subscriptionId: String(row._id) }, "FRESH365")));
   } else throw new Error("UNKNOWN_FRESH365_EVENT");
 }
 

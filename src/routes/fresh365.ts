@@ -2,13 +2,16 @@ import { Router } from "express";
 import crypto from "node:crypto";
 import mongoose from "mongoose";
 import { Types } from "mongoose";
-import { Branch, Fresh365BenefitAssignment, Fresh365BenefitCampaign, Fresh365BenefitRule, Fresh365Delivery, Fresh365DeliverySlot, Fresh365EntitlementPeriod, Fresh365Event, Fresh365LedgerEntry, Fresh365Member, Fresh365PlanVersion, Fresh365Selection, Fresh365Subscription, PaymentIntent, Product, Tenant, User } from "../models.js";
+import { Branch, Fresh365BenefitAssignment, Fresh365BenefitCampaign, Fresh365BenefitRule, Fresh365Delivery, Fresh365DeliverySlot, Fresh365EntitlementPeriod, Fresh365Event, Fresh365Fulfillment, Fresh365LedgerEntry, Fresh365Member, Fresh365PlanVersion, Fresh365ProductRule, Fresh365Selection, Fresh365Store, Fresh365Subscription, PaymentIntent, Product, Tenant, User } from "../models.js";
 import { canAdmin, requireAuth, requireRole, type AuthedRequest } from "../lib/auth.js";
 import { currentTenantScope } from "../lib/tenantContext.js";
 import { fail, ok } from "../lib/http.js";
 import { createRazorpayPaymentIntent, findRazorpayIntent, verifyRazorpayPayment } from "../lib/razorpay.js";
 import { evaluateBranchCoverage, isCoordinates } from "../lib/serviceability.js";
 import { AuditLog } from "../models.js";
+import { notifyUser } from "../lib/push.js";
+import { releaseReservationsInSession, reserveLinesInSession } from "../lib/inventory.js";
+import { Reservation } from "../models.js";
 
 export const fresh365Router = Router();
 const adminOnly = requireRole((u) => canAdmin(u) || ["FRANCHISE_ADMIN", "BRANCH_ADMIN"].includes(u.role), "Fresh365 Admin access required");
@@ -69,6 +72,114 @@ fresh365Router.get("/plans", requireAuth, async (req: AuthedRequest, res) => {
   const tenantId = tenantFor(req);
   if (!tenantId) return res.status(400).json(fail("TENANT_REQUIRED", "Fresh365 requires a franchise scope."));
   res.json(ok({ plans: await Fresh365PlanVersion.find({ tenantId, active: true, lifecycle: "PUBLISHED" }).sort({ package: 1, tier: 1, version: -1 }).lean() }));
+});
+
+// Store and product mappings deliberately reference the existing branch and
+// Product documents. Admins can configure Fresh365 without creating a second
+// inventory/catalog source of truth.
+fresh365Router.get("/stores", requireAuth, async (req: AuthedRequest, res) => {
+  const tenantId = tenantFor(req);
+  if (!tenantId) return res.status(400).json(fail("TENANT_REQUIRED", "Fresh365 requires a franchise scope."));
+  const branchId = oid(req.query.branchId);
+  const filter: any = { tenantId, active: true };
+  if (branchId) filter.branchId = branchId;
+  res.json(ok({ stores: await Fresh365Store.find(filter).sort({ name: 1 }).lean() }));
+});
+
+// One idempotent activation endpoint prevents a common production failure:
+// plans exist, but the franchise or branch was never enabled for FRESH365.
+// It only updates service configuration; it does not alter catalog or orders.
+fresh365Router.post("/admin/activate", requireAuth, adminOnly, async (req: AuthedRequest, res) => {
+  const tenantId = tenantFor(req); const branchId = oid(req.body?.branchId);
+  if (!tenantId || !branchId) return res.status(400).json(fail("BRANCH_REQUIRED", "A branch is required to activate Fresh365."));
+  const branch: any = await Branch.findOne({ _id: branchId, tenantId, status: "ACTIVE" });
+  if (!branch) return res.status(404).json(fail("BRANCH_NOT_FOUND", "Active branch not found."));
+  const tenant: any = await Tenant.findOne({ tenantId, status: "ACTIVE" });
+  if (!tenant) return res.status(404).json(fail("TENANT_NOT_FOUND", "Active franchise not found."));
+  const services = [...new Set([...(tenant.services ?? []), "FRESH365"].map((value: string) => String(value).toUpperCase()))];
+  tenant.services = services; await tenant.save();
+  const radiusKm = Math.max(0.1, Number(req.body?.radiusKm ?? 3));
+  const zones = Array.isArray(branch.config?.serviceability?.zones) ? [...branch.config.serviceability.zones] : [];
+  const nextZone = { service: "FRESH365", active: req.body?.active !== false, radiusKm, pincodes: Array.isArray(req.body?.pincodes) ? req.body.pincodes.map(String) : [], priority: Number(req.body?.priority ?? 100) };
+  const index = zones.findIndex((zone: any) => String(zone?.service).toUpperCase() === "FRESH365"); if (index >= 0) zones[index] = nextZone; else zones.push(nextZone);
+  branch.set("config.serviceability.zones", zones); await branch.save();
+  await auditFresh365(req, "fresh365.activate", branchId, tenantId);
+  res.json(ok({ tenantId, services, branchId, zone: nextZone }, "Fresh365 activated for this franchise branch"));
+});
+
+fresh365Router.post("/admin/stores", requireAuth, adminOnly, async (req: AuthedRequest, res) => {
+  const tenantId = tenantFor(req); const branchId = oid(req.body?.branchId);
+  const latitude = Number(req.body?.latitude); const longitude = Number(req.body?.longitude);
+  if (!tenantId || !branchId || !req.body?.name || !Number.isFinite(latitude) || !Number.isFinite(longitude)) return res.status(400).json(fail("INVALID_STORE", "Name, branch and valid coordinates are required."));
+  if (!await Branch.exists({ _id: branchId, tenantId, status: "ACTIVE" })) return res.status(404).json(fail("BRANCH_NOT_FOUND", "Active branch not found."));
+  const store = await Fresh365Store.create({ tenantId, branchId, name: String(req.body.name).trim(), latitude, longitude, radiusKm: Number(req.body.radiusKm ?? 3), schedule: req.body.schedule ?? {}, holidays: Array.isArray(req.body.holidays) ? req.body.holidays : [], capacityPerDay: req.body.capacityPerDay ?? null, active: req.body.active !== false });
+  await auditFresh365(req, "fresh365.store.create", store._id, tenantId);
+  res.status(201).json(ok({ store }, "Fresh365 store created"));
+});
+
+fresh365Router.patch("/admin/stores/:id", requireAuth, adminOnly, async (req: AuthedRequest, res) => {
+  const tenantId = tenantFor(req); const id = oid(req.params.id);
+  if (!tenantId || !id) return res.status(400).json(fail("INVALID_STORE", "A valid store is required."));
+  const update: any = {};
+  for (const key of ["name", "schedule", "holidays", "capacityPerDay", "active", "radiusKm", "latitude", "longitude"]) if (req.body?.[key] !== undefined) update[key] = req.body[key];
+  if (update.latitude !== undefined) update.latitude = Number(update.latitude);
+  if (update.longitude !== undefined) update.longitude = Number(update.longitude);
+  if (update.radiusKm !== undefined) update.radiusKm = Number(update.radiusKm);
+  const store = await Fresh365Store.findOneAndUpdate({ _id: id, tenantId }, { $set: update }, { new: true, runValidators: true }).lean();
+  if (!store) return res.status(404).json(fail("STORE_NOT_FOUND", "Fresh365 store not found."));
+  await auditFresh365(req, "fresh365.store.update", id, tenantId); res.json(ok({ store }));
+});
+
+fresh365Router.get("/products", requireAuth, async (req: AuthedRequest, res) => {
+  const tenantId = tenantFor(req); const branchId = oid(req.query.branchId); const planVersionId = oid(req.query.planVersionId);
+  if (!tenantId || !branchId) return res.status(400).json(fail("BRANCH_REQUIRED", "A branch is required."));
+  const filter: any = { tenantId, branchId, service: "Vegetables", available: { $ne: false }, stock: { $gt: 0 } };
+  if (req.query.category) filter.category = String(req.query.category);
+  const productIds = planVersionId ? (await Fresh365ProductRule.find({ tenantId, branchId, planVersionId, active: true }).distinct("productId")) : null;
+  if (productIds) filter._id = { $in: productIds };
+  const products = await Product.find(filter).select("_id name description imageUrl price mrp unit variants category stock vendorId vendorName").sort({ name: 1 }).limit(200).lean();
+  res.json(ok({ products }));
+});
+
+fresh365Router.post("/admin/product-rules", requireAuth, adminOnly, async (req: AuthedRequest, res) => {
+  const tenantId = tenantFor(req); const branchId = oid(req.body?.branchId); const planVersionId = oid(req.body?.planVersionId); const productId = oid(req.body?.productId);
+  if (!tenantId || !branchId || !planVersionId || !productId || !["DUO", "FAMILY", "PLUS", "GRAND"].includes(req.body?.package) || !["GOLD", "PLATINUM"].includes(req.body?.tier) || !Number.isSafeInteger(Number(req.body?.quantityGrams)) || Number(req.body.quantityGrams) < 1) return res.status(400).json(fail("INVALID_PRODUCT_RULE", "Branch, plan, product, package, tier and positive quantityGrams are required."));
+  const [branch, plan, product] = await Promise.all([Branch.exists({ _id: branchId, tenantId, status: "ACTIVE" }), Fresh365PlanVersion.exists({ _id: planVersionId, tenantId }), Product.exists({ _id: productId, tenantId, branchId, service: "Vegetables" })]);
+  if (!branch) return res.status(404).json(fail("BRANCH_NOT_FOUND", "Active branch not found."));
+  if (!plan) return res.status(404).json(fail("PLAN_NOT_FOUND", "Fresh365 plan not found."));
+  if (!product) return res.status(404).json(fail("PRODUCT_NOT_FOUND", "Vegetable product not found in this branch."));
+  const rule = await Fresh365ProductRule.findOneAndUpdate({ tenantId, branchId, planVersionId, productId, dayOfWeek: req.body.dayOfWeek ?? null }, { $set: { package: req.body.package, tier: req.body.tier, quantityGrams: Number(req.body.quantityGrams), complimentary: req.body.complimentary === true, active: req.body.active !== false, effectiveFrom: req.body.effectiveFrom ?? new Date(), effectiveTo: req.body.effectiveTo ?? null } }, { upsert: true, new: true, setDefaultsOnInsert: true, runValidators: true });
+  await auditFresh365(req, "fresh365.product_rule.upsert", rule._id, tenantId); res.status(201).json(ok({ rule }));
+});
+
+fresh365Router.get("/admin/product-rules", requireAuth, adminOnly, async (req: AuthedRequest, res) => {
+  const tenantId = tenantFor(req); if (!tenantId) return res.status(400).json(fail("TENANT_REQUIRED", "Fresh365 requires a franchise scope."));
+  const filter: any = { tenantId }; for (const key of ["branchId", "planVersionId", "productId"]) if (req.query[key] && oid(req.query[key])) filter[key] = oid(req.query[key]);
+  res.json(ok({ rules: await Fresh365ProductRule.find(filter).sort({ package: 1, tier: 1, createdAt: -1 }).lean() }));
+});
+
+fresh365Router.get("/admin/reports/summary", requireAuth, adminOnly, async (req: AuthedRequest, res) => {
+  const tenantId = tenantFor(req); if (!tenantId) return res.status(400).json(fail("TENANT_REQUIRED", "Fresh365 requires a franchise scope."));
+  let branchId = oid(req.query.branchId);
+  if (req.user!.role === "BRANCH_ADMIN") {
+    const ownBranch = oid(req.user!.branchId); if (!ownBranch || (branchId && String(branchId) !== String(ownBranch))) return res.status(403).json(fail("BRANCH_SCOPE_FORBIDDEN", "This administrator can only view the assigned branch."));
+    branchId = ownBranch;
+  }
+  const scope: any = { tenantId }; if (branchId) scope.branchId = branchId;
+  const [subscriptions, fulfillments, deliveries] = await Promise.all([
+    Fresh365Subscription.aggregate([{ $match: scope }, { $group: { _id: "$status", count: { $sum: 1 }, revenuePaise: { $sum: { $cond: [{ $in: ["$status", ["ACTIVE", "EXPIRED", "CANCELLED"]] }, { $ifNull: ["$planSnapshot.pricePaise", 0] }, 0] } } } }]),
+    Fresh365Fulfillment.aggregate([{ $match: scope }, { $group: { _id: "$status", count: { $sum: 1 } } }]),
+    Fresh365Delivery.aggregate([{ $match: scope }, { $group: { _id: "$status", count: { $sum: 1 } } }]),
+  ]);
+  res.json(ok({ tenantId, branchId: branchId ? String(branchId) : null, estimated: true, subscriptions, fulfillments, deliveries }));
+});
+
+fresh365Router.patch("/admin/product-rules/:id", requireAuth, adminOnly, async (req: AuthedRequest, res) => {
+  const tenantId = tenantFor(req); const id = oid(req.params.id); if (!tenantId || !id) return res.status(400).json(fail("INVALID_PRODUCT_RULE", "A valid rule is required."));
+  const update: any = {}; for (const key of ["quantityGrams", "complimentary", "active", "effectiveFrom", "effectiveTo", "dayOfWeek"]) if (req.body?.[key] !== undefined) update[key] = req.body[key];
+  if (update.quantityGrams !== undefined) update.quantityGrams = Number(update.quantityGrams);
+  const rule = await Fresh365ProductRule.findOneAndUpdate({ _id: id, tenantId }, { $set: update }, { new: true, runValidators: true }).lean(); if (!rule) return res.status(404).json(fail("PRODUCT_RULE_NOT_FOUND", "Fresh365 product rule not found."));
+  await auditFresh365(req, "fresh365.product_rule.update", id, tenantId); res.json(ok({ rule }));
 });
 
 fresh365Router.post("/admin/plans", requireAuth, adminOnly, async (req: AuthedRequest, res) => {
@@ -218,6 +329,29 @@ fresh365Router.post("/subscriptions/:id/selections", requireAuth, async (req: Au
   const selection = await Fresh365Selection.findOneAndUpdate({ subscriptionId: subscription._id, deliveryDate }, { $set: { tenantId: subscription.tenantId, branchId: subscription.branchId, customerId: req.user!._id, cutoffAt, items, mainVegetableGrams: total, varietyCount: uniqueProducts.size, isDefault: false, status: "DRAFT" } }, { upsert: true, new: true, setDefaultsOnInsert: true }); res.json(ok({ selection }, "Fresh365 selection saved"));
 });
 
+fresh365Router.post("/subscriptions/:id/skip", requireAuth, async (req: AuthedRequest, res) => {
+  const subscription: any = await Fresh365Subscription.findOne({ _id: req.params.id, customerId: req.user!._id, status: { $in: ["ACTIVE", "PAUSED"] } }).lean();
+  const deliveryDate = fresh365Date(req.body?.deliveryDate);
+  if (!subscription || !deliveryDate) return res.status(400).json(fail("INVALID_SKIP", "An active subscription and YYYY-MM-DD deliveryDate are required."));
+  if (deliveryDate < new Date(dateKey(new Date())) || new Date(subscription.endsAt) < deliveryDate) return res.status(409).json(fail("INVALID_DELIVERY_DATE", "Delivery date is outside the subscription."));
+  const cutoffAt = cutoffFor(deliveryDate, subscription.planSnapshot); if (Date.now() >= cutoffAt.getTime()) return res.status(409).json(fail("SELECTION_CUTOFF_PASSED", "The selection cutoff has passed."));
+  const selection = await Fresh365Selection.findOneAndUpdate({ subscriptionId: subscription._id, deliveryDate }, { $set: { tenantId: subscription.tenantId, branchId: subscription.branchId, customerId: req.user!._id, cutoffAt, items: [], mainVegetableGrams: 0, varietyCount: 0, isDefault: false, status: "CANCELLED" } }, { upsert: true, new: true, setDefaultsOnInsert: true });
+  await Fresh365LedgerEntry.create({ tenantId: subscription.tenantId, subscriptionId: subscription._id, customerId: req.user!._id, type: "ENTITLEMENT_RESERVED", quantityGrams: 0, referenceId: String(selection._id), metadata: { action: "SKIPPED", deliveryDate: dateKey(deliveryDate) } });
+  res.json(ok({ selection }, "Fresh365 delivery skipped"));
+});
+
+fresh365Router.post("/subscriptions/:id/renew", requireAuth, async (req: AuthedRequest, res) => {
+  const source: any = await Fresh365Subscription.findOne({ _id: req.params.id, customerId: req.user!._id, status: { $in: ["ACTIVE", "EXPIRED", "CANCELLED"] } }).lean();
+  if (!source) return res.status(404).json(fail("SUBSCRIPTION_NOT_FOUND", "Renewable Fresh365 subscription not found."));
+  const key = String(req.body?.idempotencyKey ?? `RENEW:${source._id}:${dateKey(new Date())}`).slice(0, 128);
+  const existing = await Fresh365Subscription.findOne({ customerId: req.user!._id, idempotencyKey: key }).lean(); if (existing) return res.json(ok({ subscription: existing, paymentRequired: existing.status === "PENDING_PAYMENT" }, "Renewal request already exists"));
+  const plan: any = await Fresh365PlanVersion.findOne({ _id: source.planVersionId, tenantId: source.tenantId, lifecycle: "PUBLISHED", active: true }).lean(); if (!plan) return res.status(409).json(fail("PLAN_NOT_FOUND", "The original plan is no longer published."));
+  const next = await Fresh365Subscription.create({ tenantId: source.tenantId, branchId: source.branchId, customerId: req.user!._id, planVersionId: plan._id, planSnapshot: plan, quoteSnapshot: { amountPaise: plan.pricePaise, currency: "INR" }, deliveryAddress: source.deliveryAddress, idempotencyKey: key, status: "PENDING_PAYMENT" });
+  const members = await Fresh365Member.find({ subscriptionId: source._id, status: { $ne: "REMOVED" } }).lean();
+  if (members.length) await Fresh365Member.insertMany(members.map((member: any) => ({ tenantId: source.tenantId, subscriptionId: next._id, customerId: req.user!._id, name: member.name, phone: member.phone, email: member.email, status: "PENDING" })));
+  await auditFresh365(req, "fresh365.subscription.renew", next._id, source.tenantId); res.status(201).json(ok({ subscription: next, paymentRequired: true }, "Renewal created; verified payment is required"));
+});
+
 fresh365Router.post("/subscriptions/:id/pause", requireAuth, async (req: AuthedRequest, res) => {
   const updated = await Fresh365Subscription.findOneAndUpdate({ _id: req.params.id, customerId: req.user!._id, status: "ACTIVE" }, { $set: { status: "PAUSED", pausedAt: new Date(), pauseReason: String(req.body?.reason ?? "Customer requested pause").slice(0, 200) } }, { new: true }); if (!updated) return res.status(409).json(fail("INVALID_SUBSCRIPTION_STATE", "Only an active subscription can be paused.")); res.json(ok({ subscription: updated }, "Fresh365 subscription paused"));
 });
@@ -233,6 +367,121 @@ fresh365Router.post("/subscriptions/:id/cancel", requireAuth, async (req: Authed
 fresh365Router.get("/subscriptions/:id/calendar", requireAuth, async (req: AuthedRequest, res) => {
   const subscription = await Fresh365Subscription.findOne({ _id: req.params.id, customerId: req.user!._id }).lean(); if (!subscription) return res.status(404).json(fail("SUBSCRIPTION_NOT_FOUND", "Subscription not found."));
   const [selections, deliveries] = await Promise.all([Fresh365Selection.find({ subscriptionId: subscription._id }).sort({ deliveryDate: 1 }).lean(), Fresh365Delivery.find({ subscriptionId: subscription._id }).sort({ deliveryDate: 1 }).lean()]); res.json(ok({ subscription, selections, deliveries }));
+});
+
+const DELIVERY_TRANSITIONS: Record<string, string[]> = {
+  SCHEDULED: ["CONFIRMED", "CANCELLED"], CONFIRMED: ["PACKING", "CANCELLED"], PACKING: ["PACKED", "FAILED"],
+  PACKED: ["READY_FOR_PICKUP", "FAILED"], READY_FOR_PICKUP: ["ASSIGNED", "CANCELLED"], ASSIGNED: ["PICKED_UP", "FAILED"],
+  PICKED_UP: ["OUT_FOR_DELIVERY", "FAILED"], OUT_FOR_DELIVERY: ["DELIVERED", "FAILED", "REDISPATCH"], FAILED: ["REDISPATCH", "CANCELLED"], REDISPATCH: ["ASSIGNED", "CANCELLED"],
+};
+
+fresh365Router.post("/deliveries/:id/otp", requireAuth, async (req: AuthedRequest, res) => {
+  const id = oid(req.params.id); if (!id) return res.status(400).json(fail("INVALID_DELIVERY", "A valid delivery is required."));
+  const delivery: any = await Fresh365Delivery.findOne({ _id: id, tenantId: tenantFor(req) });
+  if (!delivery) return res.status(404).json(fail("DELIVERY_NOT_FOUND", "Fresh365 delivery not found."));
+  const allowed = String(delivery.customerId) === String(req.user!._id) || (req.user!.role === "DELIVERY_PARTNER" && String(delivery.partnerId) === String(req.user!._id));
+  if (!allowed) return res.status(403).json(fail("FORBIDDEN", "You cannot request this delivery OTP."));
+  if (["DELIVERED", "CANCELLED"].includes(delivery.status)) return res.status(409).json(fail("DELIVERY_CLOSED", "This delivery is already closed."));
+  const code = String(crypto.randomInt(0, 1_000_000)).padStart(6, "0");
+  delivery.customerOtpHash = hashToken(code); delivery.customerOtpExpiresAt = new Date(Date.now() + 10 * 60_000); delivery.customerOtpAttempts = 0; await delivery.save();
+  await notifyUser(delivery.customerId, "Fresh365 delivery verification code", `Your Fresh365 delivery OTP is ${code}. It expires in 10 minutes.`, { type: "FRESH365_DELIVERY_OTP", deliveryId: String(delivery._id) }, "FRESH365");
+  res.json(ok({ expiresAt: delivery.customerOtpExpiresAt }, "Delivery OTP sent"));
+});
+
+fresh365Router.post("/deliveries/:id/reserve-stock", requireAuth, async (req: AuthedRequest, res) => {
+  const id = oid(req.params.id); if (!id) return res.status(400).json(fail("INVALID_DELIVERY", "A valid delivery is required."));
+  const tenantId = tenantFor(req); const current: any = await Fresh365Delivery.findOne({ _id: id, tenantId }).lean(); if (!current) return res.status(404).json(fail("DELIVERY_NOT_FOUND", "Fresh365 delivery not found."));
+  const authorized = ["SUPER_ADMIN", "ADMIN", "OPERATIONS_ADMIN", "FRANCHISE_ADMIN"].includes(req.user!.role) || (["BRANCH_ADMIN", "VENDOR_OWNER", "VENDOR_MANAGER", "VENDOR_STAFF"].includes(req.user!.role) && String(req.user!.branchId ?? "") === String(current.branchId));
+  if (!authorized) return res.status(403).json(fail("FORBIDDEN", "You cannot reserve stock for this branch."));
+  if (["ALLOCATED", "CONSUMED"].includes(current.stockReservationState)) return res.json(ok({ reservationIds: current.inventoryReservationIds }, "Stock is already reserved"));
+  try {
+    const result: any = await mongoose.connection.transaction(async session => {
+      const claimed: any = await Fresh365Delivery.findOneAndUpdate({ _id: id, tenantId, stockReservationState: "NONE", inventoryReservationIds: { $size: 0 } }, { $set: { stockReservationState: "RESERVING" } }, { new: true, session }).lean();
+      if (!claimed) throw Object.assign(new Error("This delivery is already being reserved or has already been processed."), { code: "STOCK_RESERVATION_BUSY" });
+      const requested = Array.isArray(req.body?.items) && req.body.items.length ? req.body.items : (Array.isArray(claimed.items) ? claimed.items : []);
+      const lines = requested.map((item: any) => ({ productId: item.productId, quantity: Number(item.quantityGrams ?? item.quantity ?? 0) })).filter((line: any) => Types.ObjectId.isValid(String(line.productId)) && Number.isSafeInteger(line.quantity) && line.quantity > 0);
+      if (!lines.length) throw Object.assign(new Error("The delivery has no valid product quantities."), { code: "NO_RESERVABLE_ITEMS" });
+      const products = await Product.find({ _id: { $in: lines.map((line: any) => line.productId) }, tenantId: claimed.tenantId, branchId: claimed.branchId }).select("_id").session(session).lean();
+      if (products.length !== lines.length) throw Object.assign(new Error("Every product must belong to the delivery tenant and branch."), { code: "PRODUCT_SCOPE_ERROR" });
+      const held = await reserveLinesInSession(lines, claimed.customerId, session, 24 * 60 * 60_000); if (!held.ok) throw Object.assign(new Error(`Insufficient stock for product ${held.productId}.`), { code: "FRESH365_STOCK_SHORTAGE" });
+      const reservationIds = held.reservations.map((row) => new Types.ObjectId(row.reservationId));
+      await Reservation.updateMany({ _id: { $in: reservationIds }, status: "RESERVED" }, { $set: { status: "ALLOCATED" } }, { session });
+      await Fresh365Delivery.updateOne({ _id: id, stockReservationState: "RESERVING" }, { $set: { inventoryReservationIds: reservationIds, stockReservationState: "ALLOCATED", items: requested, status: claimed.status === "SCHEDULED" ? "CONFIRMED" : claimed.status } }, { session });
+      return reservationIds;
+    });
+    res.status(201).json(ok({ reservationIds: result }, "Fresh365 stock reserved"));
+  } catch (error: any) { res.status(409).json(fail(error.code ?? "STOCK_RESERVATION_FAILED", error.message ?? "Fresh365 stock could not be reserved.")); }
+});
+
+fresh365Router.post("/deliveries/:id/release-stock", requireAuth, async (req: AuthedRequest, res) => {
+  const id = oid(req.params.id); if (!id) return res.status(400).json(fail("INVALID_DELIVERY", "A valid delivery is required."));
+  const current: any = await Fresh365Delivery.findOne({ _id: id, tenantId: tenantFor(req) }).lean(); if (!current) return res.status(404).json(fail("DELIVERY_NOT_FOUND", "Fresh365 delivery not found."));
+  const authorized = ["SUPER_ADMIN", "ADMIN", "OPERATIONS_ADMIN", "FRANCHISE_ADMIN"].includes(req.user!.role) || (["BRANCH_ADMIN", "VENDOR_OWNER", "VENDOR_MANAGER", "VENDOR_STAFF"].includes(req.user!.role) && String(req.user!.branchId ?? "") === String(current.branchId));
+  if (!authorized) return res.status(403).json(fail("FORBIDDEN", "You cannot release stock for this branch."));
+  try {
+    const released = await mongoose.connection.transaction(async session => {
+      const delivery: any = await Fresh365Delivery.findOneAndUpdate({ _id: id, stockReservationState: "ALLOCATED" }, { $set: { stockReservationState: "RELEASED" } }, { new: true, session });
+      if (!delivery) return 0;
+      const count = await releaseReservationsInSession(delivery.inventoryReservationIds ?? [], session, "RELEASED");
+      await Fresh365Delivery.updateOne({ _id: id }, { $set: { inventoryReservationIds: [], status: "CANCELLED", failedReason: String(req.body?.reason ?? "Stock released").slice(0, 240) } }, { session });
+      return count;
+    });
+    res.json(ok({ released }, "Fresh365 stock released"));
+  } catch (error: any) { res.status(409).json(fail("STOCK_RELEASE_FAILED", error.message ?? "Fresh365 stock could not be released.")); }
+});
+
+fresh365Router.post("/deliveries/:id/fulfillment", requireAuth, async (req: AuthedRequest, res) => {
+  const id = oid(req.params.id); if (!id) return res.status(400).json(fail("INVALID_DELIVERY", "A valid delivery is required."));
+  const delivery: any = await Fresh365Delivery.findOne({ _id: id, tenantId: tenantFor(req) }).lean(); if (!delivery) return res.status(404).json(fail("DELIVERY_NOT_FOUND", "Fresh365 delivery not found."));
+  const authorized = ["SUPER_ADMIN", "ADMIN", "OPERATIONS_ADMIN", "FRANCHISE_ADMIN"].includes(req.user!.role) || (["BRANCH_ADMIN", "VENDOR_OWNER", "VENDOR_MANAGER", "VENDOR_STAFF"].includes(req.user!.role) && String(req.user!.branchId ?? "") === String(delivery.branchId));
+  if (!authorized) return res.status(403).json(fail("FORBIDDEN", "You cannot create fulfillment for this branch."));
+  if (delivery.stockReservationState !== "ALLOCATED") return res.status(409).json(fail("STOCK_NOT_ALLOCATED", "Allocate Fresh365 stock before creating fulfillment."));
+  try {
+    const fulfillment: any = await mongoose.connection.transaction(async session => {
+      const existing = await Fresh365Fulfillment.findOne({ deliveryId: id }).session(session).lean(); if (existing) return existing;
+      const current: any = await Fresh365Delivery.findOne({ _id: id, stockReservationState: "ALLOCATED" }).session(session).lean(); if (!current) throw Object.assign(new Error("Delivery stock is no longer allocated."), { code: "STOCK_NOT_ALLOCATED" });
+      const created: any = await Fresh365Fulfillment.create([{ tenantId: current.tenantId, branchId: current.branchId, storeId: current.storeId, customerId: current.customerId, subscriptionId: current.subscriptionId, deliveryId: current._id, deliveryDate: current.deliveryDate, items: current.items, reservationIds: current.inventoryReservationIds, paymentClassification: "PREPAID_SUBSCRIPTION", status: "SCHEDULED", orderReference: `F365-${String(current._id)}` }], { session });
+      await Fresh365LedgerEntry.create([{ tenantId: current.tenantId, subscriptionId: current.subscriptionId, customerId: current.customerId, type: "BENEFIT_FULFILLED", quantityGrams: 0, referenceId: String(created[0]._id), metadata: { deliveryId: String(current._id), paymentClassification: "PREPAID_SUBSCRIPTION" } }], { session });
+      await Fresh365Delivery.updateOne({ _id: current._id }, { $set: { status: "CONFIRMED" } }, { session });
+      return created[0];
+    });
+    res.status(201).json(ok({ fulfillment }, "Prepaid Fresh365 fulfillment created"));
+  } catch (error: any) { res.status(409).json(fail(error.code ?? "FULFILLMENT_FAILED", error.message ?? "Fresh365 fulfillment could not be created.")); }
+});
+
+fresh365Router.post("/deliveries/:id/status", requireAuth, async (req: AuthedRequest, res) => {
+  const id = oid(req.params.id); const next = String(req.body?.status ?? "").toUpperCase();
+  if (!id || (!Object.prototype.hasOwnProperty.call(DELIVERY_TRANSITIONS, next) && next !== "DELIVERED")) return res.status(400).json(fail("INVALID_DELIVERY_STATUS", "Use a valid Fresh365 delivery status."));
+  const delivery: any = await Fresh365Delivery.findOne({ _id: id, tenantId: tenantFor(req) });
+  if (!delivery) return res.status(404).json(fail("DELIVERY_NOT_FOUND", "Fresh365 delivery not found."));
+  const tenantAdmin = ["SUPER_ADMIN", "ADMIN", "OPERATIONS_ADMIN", "FRANCHISE_ADMIN"].includes(req.user!.role);
+  const branchOperator = ["BRANCH_ADMIN", "VENDOR_OWNER", "VENDOR_MANAGER", "VENDOR_STAFF"].includes(req.user!.role) && String(req.user!.branchId ?? "") === String(delivery.branchId);
+  const partner = req.user!.role === "DELIVERY_PARTNER" && String(delivery.partnerId ?? "") === String(req.user!._id);
+  if (!tenantAdmin && !branchOperator && !partner) return res.status(403).json(fail("FORBIDDEN", "You are not authorized for this Fresh365 delivery."));
+  const allowed = DELIVERY_TRANSITIONS[String(delivery.status)] ?? []; if (!allowed.includes(next)) return res.status(409).json(fail("INVALID_DELIVERY_TRANSITION", `${delivery.status} cannot change to ${next}.`));
+  if (next === "DELIVERED" && delivery.status !== "OUT_FOR_DELIVERY") return res.status(409).json(fail("INVALID_DELIVERY_TRANSITION", "Only an out-for-delivery box can be delivered."));
+  if (next === "DELIVERED" && !delivery.customerOtpVerifiedAt) {
+    const otp = String(req.body?.otp ?? "");
+    const alternativeProof = req.body?.proofOfDelivery?.type && ["SIGNATURE", "PHOTO"].includes(String(req.body.proofOfDelivery.type).toUpperCase()) && tenantAdmin;
+    if (!alternativeProof) {
+      if (!/^\d{6}$/.test(otp) || !delivery.customerOtpHash || !delivery.customerOtpExpiresAt || new Date(delivery.customerOtpExpiresAt).getTime() <= Date.now() || Number(delivery.customerOtpAttempts ?? 0) >= 5) return res.status(409).json(fail("DELIVERY_OTP_REQUIRED", "A valid, unexpired delivery OTP is required."));
+      delivery.customerOtpAttempts = Number(delivery.customerOtpAttempts ?? 0) + 1;
+      if (hashToken(otp) !== delivery.customerOtpHash) { await delivery.save(); return res.status(409).json(fail("INVALID_DELIVERY_OTP", "The delivery OTP is invalid.")); }
+      delivery.customerOtpVerifiedAt = new Date();
+    }
+  }
+  if (next === "ASSIGNED") {
+    const partnerId = oid(req.body?.partnerId); if (!partnerId) return res.status(400).json(fail("PARTNER_REQUIRED", "partnerId is required for assignment."));
+    const assigned = await User.exists({ _id: partnerId, tenantId: delivery.tenantId, branchId: delivery.branchId, role: "DELIVERY_PARTNER", status: "ACTIVE", partnerApprovalStatus: "APPROVED" }); if (!assigned) return res.status(404).json(fail("PARTNER_NOT_FOUND", "Approved delivery partner not found for this branch."));
+    delivery.partnerId = partnerId;
+  }
+  if (next === "FAILED") delivery.failedReason = String(req.body?.reason ?? "Delivery failed").slice(0, 240);
+  delivery.status = next; if (next === "DELIVERED") delivery.proofOfDelivery = req.body?.proofOfDelivery ?? { confirmedAt: new Date() }; await delivery.save();
+  await Fresh365Fulfillment.updateOne({ deliveryId: delivery._id }, { $set: { status: next, ...(next === "DELIVERED" ? { completedAt: new Date() } : {}) } });
+  await auditFresh365(req, `fresh365.delivery.${next.toLowerCase()}`, delivery._id, delivery.tenantId);
+  const messages: Record<string, string> = { CONFIRMED: "Your Fresh365 box is confirmed.", PACKING: "Your Fresh365 box is being packed.", PACKED: "Your Fresh365 box has been packed.", READY_FOR_PICKUP: "Your Fresh365 box is ready for pickup.", ASSIGNED: "Your Fresh365 box has been assigned for delivery.", OUT_FOR_DELIVERY: "Your Fresh365 box is out for delivery.", DELIVERED: "Your Fresh365 box was delivered.", FAILED: "Your Fresh365 delivery needs attention.", REDISPATCH: "Your Fresh365 box will be redelivered." };
+  if (messages[next]) await notifyUser(delivery.customerId, "Fresh365 delivery update", messages[next], { type: `FRESH365_DELIVERY_${next}`, deliveryId: String(delivery._id), status: next }, "FRESH365");
+  res.json(ok({ delivery }, "Fresh365 delivery updated"));
 });
 
 fresh365Router.post("/admin/slots", requireAuth, adminOnly, async (req: AuthedRequest, res) => {

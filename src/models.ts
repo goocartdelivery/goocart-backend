@@ -1401,6 +1401,7 @@ const notificationSchema = new Schema(
     data: { type: Schema.Types.Mixed, default: null },
     channel: { type: String, default: "GENERAL" },
     readAt: { type: Date, default: null },
+    archivedAt: { type: Date, default: null },
   },
   opts,
 );
@@ -2051,11 +2052,22 @@ const fresh365DeliverySchema = new Schema({
   customerId: { type: Schema.Types.ObjectId, ref: "User", required: true, index: true },
   deliveryDate: { type: Date, required: true },
   slotKey: { type: String, default: null },
+  storeId: { type: Schema.Types.ObjectId, ref: "Fresh365Store", default: null, index: true },
+  selectionId: { type: Schema.Types.ObjectId, ref: "Fresh365Selection", default: null, index: true },
   packageCode: { type: String, required: true, unique: true },
   qrTokenHash: { type: String, required: true },
   items: { type: Schema.Types.Mixed, default: [] },
+  inventoryReservationIds: { type: [{ type: Schema.Types.ObjectId, ref: "Reservation" }], default: [] },
+  stockReservationState: { type: String, enum: ["NONE", "RESERVING", "ALLOCATED", "RELEASED", "CONSUMED"], default: "NONE", index: true },
   partnerId: { type: Schema.Types.ObjectId, ref: "User", default: null },
-  status: { type: String, enum: ["PLANNED", "PACKED", "ASSIGNED", "PICKED_UP", "DELIVERED", "FAILED", "REDISPATCH"], default: "PLANNED", index: true },
+  status: { type: String, enum: ["SCHEDULED", "CONFIRMED", "PACKING", "PACKED", "READY_FOR_PICKUP", "ASSIGNED", "PICKED_UP", "OUT_FOR_DELIVERY", "DELIVERED", "FAILED", "CANCELLED", "REDISPATCH"], default: "SCHEDULED", index: true },
+  packedItems: { type: Schema.Types.Mixed, default: [] },
+  customerOtpHash: { type: String, default: null },
+  customerOtpExpiresAt: { type: Date, default: null },
+  customerOtpAttempts: { type: Number, default: 0 },
+  customerOtpVerifiedAt: { type: Date, default: null },
+  failedReason: { type: String, default: null },
+  redeliveryOf: { type: Schema.Types.ObjectId, ref: "Fresh365Delivery", default: null },
   proofOfDelivery: { type: Schema.Types.Mixed, default: null },
 }, { timestamps: true, versionKey: false });
 fresh365DeliverySchema.index({ subscriptionId: 1, deliveryDate: 1 }, { unique: true });
@@ -2071,6 +2083,23 @@ const fresh365DeliverySlotSchema = new Schema({
 }, { timestamps: true, versionKey: false });
 fresh365DeliverySlotSchema.index({ branchId: 1, key: 1 }, { unique: true });
 
+const fresh365FulfillmentSchema = new Schema({
+  tenantId: { type: String, required: true, index: true },
+  branchId: { type: Schema.Types.ObjectId, ref: "Branch", required: true, index: true },
+  storeId: { type: Schema.Types.ObjectId, ref: "Fresh365Store", default: null, index: true },
+  customerId: { type: Schema.Types.ObjectId, ref: "User", required: true, index: true },
+  subscriptionId: { type: Schema.Types.ObjectId, ref: "Fresh365Subscription", required: true, index: true },
+  deliveryId: { type: Schema.Types.ObjectId, ref: "Fresh365Delivery", required: true, unique: true },
+  deliveryDate: { type: Date, required: true, index: true },
+  items: { type: Schema.Types.Mixed, default: [] },
+  reservationIds: { type: [{ type: Schema.Types.ObjectId, ref: "Reservation" }], default: [] },
+  paymentClassification: { type: String, enum: ["PREPAID_SUBSCRIPTION"], default: "PREPAID_SUBSCRIPTION" },
+  status: { type: String, enum: ["SCHEDULED", "CONFIRMED", "PACKING", "PACKED", "READY_FOR_PICKUP", "PICKED_UP", "OUT_FOR_DELIVERY", "DELIVERED", "FAILED", "CANCELLED"], default: "SCHEDULED", index: true },
+  orderReference: { type: String, required: true, unique: true },
+  completedAt: { type: Date, default: null },
+}, { timestamps: true, versionKey: false });
+fresh365FulfillmentSchema.index({ subscriptionId: 1, deliveryDate: 1 }, { unique: true });
+
 const fresh365EventSchema = new Schema({
   tenantId: { type: String, required: true, index: true },
   eventKey: { type: String, required: true, unique: true },
@@ -2081,6 +2110,39 @@ const fresh365EventSchema = new Schema({
   payload: { type: Schema.Types.Mixed, default: {} },
   lastError: { type: String, default: null },
 }, { timestamps: true, versionKey: false });
+
+// Fresh365 catalog mapping is additive: it points at the existing Product
+// records instead of copying product names, prices or images into a second
+// catalog. This keeps inventory and media owned by the normal catalog flow.
+const fresh365StoreSchema = new Schema({
+  tenantId: { type: String, required: true, index: true },
+  branchId: { type: Schema.Types.ObjectId, ref: "Branch", required: true, index: true },
+  name: { type: String, required: true, trim: true, maxlength: 120 },
+  active: { type: Boolean, default: true, index: true },
+  latitude: { type: Number, required: true, min: -90, max: 90 },
+  longitude: { type: Number, required: true, min: -180, max: 180 },
+  radiusKm: { type: Number, default: 3, min: 0.1, max: 100 },
+  schedule: { type: Schema.Types.Mixed, default: {} },
+  holidays: { type: [String], default: [] },
+  capacityPerDay: { type: Number, default: null, min: 1 },
+}, { timestamps: true, versionKey: false });
+fresh365StoreSchema.index({ tenantId: 1, branchId: 1, active: 1 });
+
+const fresh365ProductRuleSchema = new Schema({
+  tenantId: { type: String, required: true, index: true },
+  branchId: { type: Schema.Types.ObjectId, ref: "Branch", required: true, index: true },
+  planVersionId: { type: Schema.Types.ObjectId, ref: "Fresh365PlanVersion", required: true, index: true },
+  productId: { type: Schema.Types.ObjectId, ref: "Product", required: true, index: true },
+  package: { type: String, enum: ["DUO", "FAMILY", "PLUS", "GRAND"], required: true },
+  tier: { type: String, enum: ["GOLD", "PLATINUM"], required: true },
+  dayOfWeek: { type: Number, min: 0, max: 6, default: null },
+  quantityGrams: { type: Number, required: true, min: 1 },
+  complimentary: { type: Boolean, default: false },
+  active: { type: Boolean, default: true, index: true },
+  effectiveFrom: { type: Date, default: Date.now },
+  effectiveTo: { type: Date, default: null },
+}, { timestamps: true, versionKey: false });
+fresh365ProductRuleSchema.index({ tenantId: 1, branchId: 1, planVersionId: 1, productId: 1, dayOfWeek: 1 }, { unique: true });
 
 // Defense in depth for tenant data access. Route handlers keep their existing
 // ownership checks; this query guard additionally scopes every query/aggregate
@@ -2185,7 +2247,7 @@ function installTenantQueryGuard(schema: mongoose.Schema) {
   });
 }
 
-for (const schema of [userSchema, restaurantSchema, foodItemSchema, couponSchema, orderSchema, productSchema, catalogCategorySchema, catalogServiceCategorySchema, bannerSchema, comboOfferSchema, serviceOrderSchema, vendorOfferSchema, pricingRuleSchema, reservationSchema, auditLogSchema, orderRatingSchema, supportTicketSchema, vendorSettlementSchema, partnerSettlementSchema, fresh365PlanVersionSchema, fresh365SubscriptionSchema, fresh365MemberSchema, fresh365BenefitRuleSchema, fresh365EntitlementPeriodSchema, fresh365BenefitCampaignSchema, fresh365BenefitAssignmentSchema, fresh365LedgerEntrySchema, fresh365SelectionSchema, fresh365DeliverySchema, fresh365DeliverySlotSchema, fresh365EventSchema]) {
+for (const schema of [userSchema, restaurantSchema, foodItemSchema, couponSchema, orderSchema, productSchema, catalogCategorySchema, catalogServiceCategorySchema, bannerSchema, comboOfferSchema, serviceOrderSchema, vendorOfferSchema, pricingRuleSchema, reservationSchema, auditLogSchema, orderRatingSchema, supportTicketSchema, vendorSettlementSchema, partnerSettlementSchema, fresh365PlanVersionSchema, fresh365SubscriptionSchema, fresh365MemberSchema, fresh365BenefitRuleSchema, fresh365EntitlementPeriodSchema, fresh365BenefitCampaignSchema, fresh365BenefitAssignmentSchema, fresh365LedgerEntrySchema, fresh365SelectionSchema, fresh365DeliverySchema, fresh365DeliverySlotSchema, fresh365FulfillmentSchema, fresh365EventSchema, fresh365StoreSchema, fresh365ProductRuleSchema]) {
   installTenantQueryGuard(schema);
 }
 
@@ -2240,7 +2302,10 @@ export const Fresh365LedgerEntry = model("Fresh365LedgerEntry", fresh365LedgerEn
 export const Fresh365Selection = model("Fresh365Selection", fresh365SelectionSchema);
 export const Fresh365Delivery = model("Fresh365Delivery", fresh365DeliverySchema);
 export const Fresh365DeliverySlot = model("Fresh365DeliverySlot", fresh365DeliverySlotSchema);
+export const Fresh365Fulfillment = model("Fresh365Fulfillment", fresh365FulfillmentSchema);
 export const Fresh365Event = model("Fresh365Event", fresh365EventSchema);
+export const Fresh365Store = model("Fresh365Store", fresh365StoreSchema);
+export const Fresh365ProductRule = model("Fresh365ProductRule", fresh365ProductRuleSchema);
 
 
 export type UserDoc = InferSchemaType<typeof userSchema> & { _id: mongoose.Types.ObjectId };

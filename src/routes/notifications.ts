@@ -55,7 +55,7 @@ notificationsRouter.post("/unregister-device", async (req: AuthedRequest, res) =
 notificationsRouter.get("/", async (req: AuthedRequest, res) => {
   try {
     const limit = Math.min(Number(req.query.limit) || 50, 200);
-    const rows = await Notification.find({ userId: req.user!._id }).sort({ createdAt: -1 }).limit(limit).lean();
+    const rows = await Notification.find({ userId: req.user!._id, archivedAt: null }).sort({ createdAt: -1 }).limit(limit).lean();
     res.json(
       ok({
         notifications: rows.map((n: any) => ({ id: String(n._id), title: n.title, body: n.body, data: n.data ?? null, channel: n.channel, read: Boolean(n.readAt), at: n.createdAt })),
@@ -66,6 +66,11 @@ notificationsRouter.get("/", async (req: AuthedRequest, res) => {
   }
 });
 
+notificationsRouter.get("/unread-count", async (req: AuthedRequest, res) => {
+  const count = await Notification.countDocuments({ userId: req.user!._id, readAt: null, archivedAt: null });
+  res.json(ok({ count }));
+});
+
 notificationsRouter.post("/:id/read", async (req: AuthedRequest, res) => {
   try {
     await Notification.updateOne({ _id: req.params.id, userId: req.user!._id }, { $set: { readAt: new Date() } });
@@ -73,4 +78,14 @@ notificationsRouter.post("/:id/read", async (req: AuthedRequest, res) => {
   } catch (e) {
     res.status(500).json(fail("NOTIFICATION_UPDATE_FAILED", e instanceof Error ? e.message : "Could not update this notification"));
   }
+});
+
+notificationsRouter.post("/read-all", async (req: AuthedRequest, res) => {
+  await Notification.updateMany({ userId: req.user!._id, readAt: null }, { $set: { readAt: new Date() } });
+  res.json(ok(null, "Notifications marked as read"));
+});
+
+notificationsRouter.post("/:id/archive", async (req: AuthedRequest, res) => {
+  await Notification.updateOne({ _id: req.params.id, userId: req.user!._id }, { $set: { archivedAt: new Date() } });
+  res.json(ok(null, "Notification archived"));
 });
