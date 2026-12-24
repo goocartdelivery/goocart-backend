@@ -236,6 +236,23 @@ fresh365Router.post("/admin/plans", requireAuth, adminOnly, async (req: AuthedRe
   res.status(201).json(ok({ plan }, "Fresh365 plan version created"));
 });
 
+fresh365Router.patch("/admin/plans/:id", requireAuth, adminOnly, async (req: AuthedRequest, res) => {
+  const tenantId = tenantFor(req); const id = oid(req.params.id);
+  if (!tenantId || !id) return res.status(400).json(fail("INVALID_PLAN", "A valid plan is required."));
+  const plan: any = await Fresh365PlanVersion.findOne({ _id: id, tenantId });
+  if (!plan) return res.status(404).json(fail("PLAN_NOT_FOUND", "Fresh365 plan not found."));
+  if (plan.lifecycle !== "DRAFT") return res.status(409).json(fail("PUBLISHED_PLAN_IMMUTABLE", "Published plans cannot be edited. Create a new draft version."));
+  const body = req.body ?? {};
+  if (body.package !== undefined && !["DUO", "FAMILY", "PLUS", "GRAND"].includes(String(body.package))) return res.status(400).json(fail("INVALID_PLAN", "Invalid package."));
+  if (body.tier !== undefined && !["GOLD", "PLATINUM"].includes(String(body.tier))) return res.status(400).json(fail("INVALID_PLAN", "Invalid tier."));
+  if (body.memberLimit !== undefined && (!Number.isSafeInteger(body.memberLimit) || body.memberLimit < 1)) return res.status(400).json(fail("INVALID_PLAN", "memberLimit must be a positive integer."));
+  if (body.pricePaise !== undefined && (!Number.isSafeInteger(body.pricePaise) || body.pricePaise < 0)) return res.status(400).json(fail("INVALID_PLAN", "pricePaise must be a non-negative integer."));
+  if (body.validityDays !== undefined && (!Number.isSafeInteger(body.validityDays) || body.validityDays < 1)) return res.status(400).json(fail("INVALID_PLAN", "validityDays must be a positive integer."));
+  for (const key of ["package", "tier", "memberLimit", "pricePaise", "validityDays", "benefits"]) if (body[key] !== undefined) plan[key] = body[key];
+  await plan.save(); await auditFresh365(req, "fresh365.plan.update", plan._id, tenantId);
+  res.json(ok({ plan }, "Fresh365 draft updated"));
+});
+
 fresh365Router.post("/subscriptions", requireAuth, async (req: AuthedRequest, res) => {
   const tenantId = tenantFor(req); const planVersionId = oid(req.body?.planVersionId); const key = String(req.body?.idempotencyKey ?? "").trim().slice(0, 128);
   if (!tenantId || !planVersionId || !key) return res.status(400).json(fail("INVALID_SUBSCRIPTION", "Plan, franchise scope and idempotencyKey are required."));
