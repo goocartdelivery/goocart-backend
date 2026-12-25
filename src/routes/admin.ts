@@ -25,7 +25,7 @@ import { notifyUser, notifyUsers } from "../lib/push.js";
 import { unassignPartner, broadcastDeliveryOffer, adminAssignPartner } from "../lib/delivery.js";
 import { calculateBill } from "../lib/pricing.js";
 import { COUPON_SERVICES, COUPON_TYPES, RIDE_COUPON_SERVICES, STORE_COUPON_SERVICES, type CouponService, type CouponType } from "../lib/coupons.js";
-import { getPricingSettings, updatePricingSettings } from "../lib/pricingSettings.js";
+import { getPricingSettings, getServicePricing, updatePricingSettings } from "../lib/pricingSettings.js";
 import { getRecSettings, updateRecSettings } from "../lib/recommendations.js";
 import { getAutomationSettings, updateAutomationSettings } from "../lib/automationSettings.js";
 import { getPartnerRatingSummaries, getRestaurantRatingSummaries } from "../lib/ratings.js";
@@ -60,7 +60,7 @@ function isTenantAdminAllowed(role: string, method: string, path: string): boole
   // only. All other approved routes operate on tenant-keyed collections and
   // are constrained by the model query guards in the request context.
   if (["/store-location", "/pricing-settings", "/recommendations-settings", "/automation/settings", "/service-pricing"].some((p) => path === p || path.startsWith(`${p}/`))) return false;
-  if (/^\/(customers(?:\/[^/]+(?:\/status)?)?|restaurants(?:\/[^/]+(?:\/(?:status|manual-acceptance|automation|owner|users(?:\/[^/]+(?:\/reset-access)?)?|menu(?:\/[^/]+)?|offers(?:\/[^/]+)?)?)?)?|vendors|partners(?:\/eligibility-report|\/[^/]+(?:\/(?:approval|status))?)?|orders\/live|orders\/[^/]+\/detail|orders\/[^/]+\/(?:assign-partner|reassign-partner)|service-orders\/[^/]+\/(?:assign-partner|reassign-partner)|audit-logs|support-tickets(?:\/[^/]+\/status)?|finance(?:\/partner-settlements(?:\/[^/]+)?)?|coupons(?:\/[^/]+)?|catalog-categories(?:\/[^/]+)?|product-categories(?:\/[^/]+)?|products(?:\/[^/]+)?|food-items|banners(?:\/[^/]+)?|combo-offers(?:\/[^/]+)?|uploads\/(?:banner|catalog-image))$/.test(path)) {
+  if (/^\/(customers(?:\/[^/]+(?:\/status)?)?|restaurants(?:\/[^/]+(?:\/(?:status|manual-acceptance|automation|owner|users(?:\/[^/]+(?:\/reset-access)?)?|menu(?:\/[^/]+)?|offers(?:\/[^/]+)?)?)?)?|vendors|partners(?:\/eligibility-report|\/[^/]+(?:\/(?:approval|status))?)?|orders\/live|orders\/[^/]+\/detail|orders\/[^/]+\/(?:assign-partner|reassign-partner)|service-orders\/(?:place|[^/]+\/(?:assign-partner|reassign-partner))|audit-logs|support-tickets(?:\/[^/]+\/status)?|finance(?:\/partner-settlements(?:\/[^/]+)?)?|coupons(?:\/[^/]+)?|catalog-categories(?:\/[^/]+)?|product-categories(?:\/[^/]+)?|products(?:\/[^/]+)?|food-items|banners(?:\/[^/]+)?|combo-offers(?:\/[^/]+)?|uploads\/(?:banner|catalog-image))$/.test(path)) {
     if (path === "/customers" || /^\/customers\/[^/]+$/.test(path)) { if (m !== "GET") return false; }
     if (/^\/customers\/[^/]+\/status$/.test(path)) return false;
     if (role === "BRANCH_ADMIN" && ["POST", "DELETE"].includes(m) && (/^\/(?:restaurants|partners|coupons|catalog-categories|product-categories|banners|combo-offers)(?:\/|$)/.test(path))) return false;
@@ -1904,6 +1904,68 @@ adminRouter.post("/orders/:id/assign-partner", async (req: AuthedRequest, res) =
     res.json(ok({ order: toOrderDTO(fresh, req.user!) }, "Delivery partner assigned"));
   } catch (e) {
     res.status(500).json(fail("ASSIGN_FAILED", e instanceof Error ? e.message : "Could not assign partner"));
+  }
+});
+
+/** Place a non-food phone order from the same Admin order desk. */
+adminRouter.post("/service-orders/place", async (req: AuthedRequest, res) => {
+  try {
+    const body = req.body ?? {};
+    const service = String(body.service ?? "").trim();
+    const storeServices = ["Grocery", "Vegetables", "Mart", "Medicine", "Meat"];
+    if (![...storeServices, "Bike Taxi", "Parcel"].includes(service)) return res.status(400).json(fail("INVALID_SERVICE", "Choose a store service, Bike Taxi, or Parcel."));
+    const paymentMethod = String(body.paymentMethod ?? "COD").toUpperCase();
+    if (!ADMIN_PAYMENT_METHODS.includes(paymentMethod)) return res.status(400).json(fail("INVALID_PAYMENT_METHOD", "Choose a valid payment method."));
+    const { customer, created: customerCreated } = await resolveOrCreatePhoneCustomer({ customerId: body.customerId ? String(body.customerId) : undefined, name: body.customerName, phone: body.customerPhone });
+    const tenantId = String((req.user as any)?.tenantId ?? body.tenantId ?? "").trim().toLowerCase();
+    const requestedBranch = String(body.branchId ?? (req.user as any)?.branchId ?? "").trim();
+    if (!tenantId || !requestedBranch) return res.status(400).json(fail("BRANCH_REQUIRED", "Choose a franchise branch before placing this order."));
+    const branch: any = await Branch.findOne({ _id: requestedBranch, tenantId, status: "ACTIVE" }).lean().catch(() => null);
+    if (!branch) return res.status(400).json(fail("INVALID_BRANCH", "Choose an active branch in your authorized franchise."));
+
+    let total = 0;
+    let vendorId: any = null;
+    let vendorName = service === "Bike Taxi" ? "Goocart Bike" : service === "Parcel" ? "Goocart Parcel" : "Goocart Store";
+    const details: Record<string, any> = { source: "ADMIN_PHONE_ORDER", service };
+    if (storeServices.includes(service)) {
+      const requested = Array.isArray(body.items) ? body.items : [];
+      if (!requested.length) return res.status(400).json(fail("EMPTY_CART", "Add at least one store product."));
+      const rows: any[] = [];
+      for (const entry of requested) {
+        const quantity = Math.floor(Number(entry.quantity));
+        if (!Number.isInteger(quantity) || quantity < 1 || quantity > 50) return res.status(400).json(fail("INVALID_QUANTITY", "Product quantity must be between 1 and 50."));
+        const product: any = await Product.findOne({ _id: entry.productId, service, tenantId, branchId: branch._id }).lean().catch(() => null);
+        if (!product || Number(product.stock ?? 0) < quantity) return res.status(409).json(fail("PRODUCT_UNAVAILABLE", "A selected product is unavailable in this branch."));
+        if (vendorId && String(vendorId) !== String(product.vendorId)) return res.status(409).json(fail("MULTI_VENDOR_CART", "Choose products from one store only."));
+        vendorId = product.vendorId; vendorName = product.vendorName || vendorName;
+        const unitPrice = Number(product.price);
+        total += unitPrice * quantity;
+        rows.push({ productId: String(product._id), name: product.name, imageUrl: product.imageUrl ?? null, quantity, unitPrice, lineTotal: unitPrice * quantity, service });
+      }
+      const { address: deliveryAddress } = await buildDeliveryAddress({ deliveryAddress: { ...(body.deliveryAddress ?? {}), contactName: body.customerName || customer.name, contactPhone: body.customerPhone || customer.phone } });
+      details.items = rows; details.address = deliveryAddress; details.services = [service];
+    } else {
+      const pickup = String(body.pickup ?? "").trim(); const drop = String(body.drop ?? "").trim();
+      const pickupLatitude = Number(body.pickupLatitude); const pickupLongitude = Number(body.pickupLongitude); const dropLatitude = Number(body.dropLatitude); const dropLongitude = Number(body.dropLongitude);
+      if (pickup.length < 3 || drop.length < 3 || !isValidCoordinate(pickupLatitude, pickupLongitude) || !isValidCoordinate(dropLatitude, dropLongitude)) return res.status(400).json(fail("INVALID_LOCATION", "Pickup and drop addresses with valid coordinates are required."));
+      const distanceKm = haversineKm({ latitude: pickupLatitude, longitude: pickupLongitude }, { latitude: dropLatitude, longitude: dropLongitude });
+      const rule: any = await getServicePricing(service);
+      if (!rule) return res.status(409).json(fail("PRICING_UNAVAILABLE", `${service} pricing has not been configured.`));
+      const fare = Math.round(Number(rule.baseFare) + Number(rule.perKm) * distanceKm); total = fare + Number(rule.platformFee ?? 0);
+      details.pickup = pickup; details.drop = drop; details.pickupLatitude = pickupLatitude; details.pickupLongitude = pickupLongitude; details.dropLatitude = dropLatitude; details.dropLongitude = dropLongitude; details.distanceKm = distanceKm; details.fare = fare; details.platformFee = Number(rule.platformFee ?? 0); details.packageType = service === "Parcel" ? String(body.packageType ?? "Small Package") : undefined;
+    }
+    const seq = await nextSequence("serviceOrderNumber");
+    const reference = `GOO-${service === "Bike Taxi" ? "RIDE" : service === "Parcel" ? "PCL" : "ST"}-${new Date().getFullYear()}-${String(seq).padStart(6, "0")}`;
+    const order = await ServiceOrder.create({ tenantId, branchId: branch._id, reference, service, vendorId, vendorName, customerId: customer._id, customerName: customer.name, status: "READY_FOR_PICKUP", total: Math.round(total), paymentMethod, paymentStatus: paymentMethod === "COD" ? "NOT_APPLICABLE" : "PAID", details });
+    await audit(req, "service_order.phone_place", "service_order", String(order._id), null, { reference, service, total });
+    if (body.partnerId) {
+      const partner: any = await User.findOne({ _id: body.partnerId, role: "DELIVERY_PARTNER" });
+      if (partner) await adminAssignPartner(String(order._id), partner, req.user!._id);
+    } else await broadcastDeliveryOffer(order._id);
+    res.json(ok({ order: order.toObject(), customer: { id: String(customer._id), name: customer.name, phone: customer.phone ?? null, created: customerCreated } }, `${service} phone order placed`));
+  } catch (e: any) {
+    if (e?.code && e?.status) return res.status(e.status).json(fail(e.code, e.message));
+    res.status(500).json(fail("SERVICE_PHONE_ORDER_FAILED", e instanceof Error ? e.message : "Could not place service order"));
   }
 });
 
