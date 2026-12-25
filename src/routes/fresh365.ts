@@ -20,9 +20,11 @@ const oid = (value: unknown): Types.ObjectId | null => Types.ObjectId.isValid(St
 // branch admins. Super Admin may explicitly select a tenant for platform
 // operations; all other roles must never be able to spoof this scope.
 const tenantFor = (req: AuthedRequest): string | null => {
+  const scopedTenant = currentTenantScope()?.tenantId;
+  if (req.user?.role === "CUSTOMER" && scopedTenant) return scopedTenant;
   if (req.user?.tenantId) return String(req.user.tenantId);
   if (req.user?.role === "SUPER_ADMIN") return String(req.query?.tenantId ?? req.body?.tenantId ?? "").trim().toLowerCase() || null;
-  return currentTenantScope()?.tenantId ?? null;
+  return scopedTenant ?? null;
 };
 const fresh365Date = (value: unknown): Date | null => {
   const raw = String(value ?? "").trim();

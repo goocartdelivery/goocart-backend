@@ -110,7 +110,10 @@ app.use(async (req: any, res, next) => {
     if (["FRANCHISE_ADMIN", "BRANCH_ADMIN"].includes(user.role)) return res.status(403).json(fail("TENANT_SCOPE_MISSING", "This administrator is not assigned to a franchise."));
     return runWithTenantScope({ tenantId: null, role: user.role, branchIds: [], userId: String(user._id), legacyOnly: true }, next);
   }
-  if (user?.tenantId) {
+  // Customer accounts may retain a legacy tenantId from before location-based
+  // branch selection. For customers, the verified x-goocart-branch context
+  // below is authoritative; Admin/vendor/partner accounts remain strict.
+  if (user?.tenantId && user.role !== "CUSTOMER") {
     try {
       const tenant: any = await Tenant.findOne({ tenantId: user.tenantId }).lean();
       if (!tenant) return res.status(403).json(fail("TENANT_INVALID", "This account is not assigned to a valid franchise."));
