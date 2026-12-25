@@ -3583,7 +3583,7 @@ adminRouter.post("/products", async (req: AuthedRequest, res) => {
       ...(tenantId ? { tenantId, branchId } : {}),
       service,
       vendorId: req.user!._id,
-      vendorName: body.vendorName || "Goocart",
+      vendorName: "Goocart Local Store",
       name,
       description: body.description ?? "",
       imageUrl: body.imageUrl || null,

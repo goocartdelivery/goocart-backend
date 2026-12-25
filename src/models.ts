@@ -1443,7 +1443,7 @@ const productSchema = new Schema(
     branchId: { type: Schema.Types.ObjectId, ref: "Branch", default: null, index: true },
     service: { type: String, required: true, index: true },
     vendorId: { type: Schema.Types.ObjectId, ref: "User", required: true, index: true },
-    vendorName: { type: String, required: true },
+    vendorName: { type: String, required: true, default: "Goocart Local Store" },
     name: { type: String, required: true },
     description: { type: String, default: "" },
     imageUrl: { type: String, default: null },
