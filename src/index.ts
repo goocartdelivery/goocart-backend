@@ -44,6 +44,7 @@ import { serviceabilityRouter } from "./routes/serviceability.js";
 import { verifyServiceabilityProof } from "./lib/serviceabilityProof.js";
 import { isBranchOpen } from "./lib/branchSchedule.js";
 import { fresh365Router } from "./routes/fresh365.js";
+import { syncRouter } from "./routes/sync.js";
 
 dotenv.config();
 // Local secrets can be split from the Atlas connection file. Both files are
@@ -252,6 +253,7 @@ app.use("/api/v1/operations", operations);
 app.use("/api/v1/tenants", tenantsRouter);
 app.use("/api/v1/configuration", configurationRouter);
 app.use("/api/v1/fresh365", fresh365Router);
+app.use("/api/v1/sync", syncRouter);
 
 // Vendor / delivery-partner / admin web portal. Kept on the legacy
 // /api/goocart path so the existing UI needs no change.
