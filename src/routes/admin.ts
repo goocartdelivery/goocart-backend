@@ -60,7 +60,7 @@ function isTenantAdminAllowed(role: string, method: string, path: string): boole
   // only. All other approved routes operate on tenant-keyed collections and
   // are constrained by the model query guards in the request context.
   if (["/store-location", "/pricing-settings", "/recommendations-settings", "/automation/settings", "/service-pricing"].some((p) => path === p || path.startsWith(`${p}/`))) return false;
-  if (/^\/(customers(?:\/[^/]+(?:\/status)?)?|restaurants(?:\/[^/]+(?:\/(?:status|manual-acceptance|automation|owner|users(?:\/[^/]+(?:\/reset-access)?)?|menu(?:\/[^/]+)?|offers(?:\/[^/]+)?)?)?)?|vendors|partners(?:\/eligibility-report|\/[^/]+(?:\/(?:approval|status))?)?|orders\/live|orders\/[^/]+\/detail|orders\/[^/]+\/(?:assign-partner|reassign-partner)|service-orders\/(?:place|[^/]+\/(?:assign-partner|reassign-partner))|audit-logs|support-tickets(?:\/[^/]+\/status)?|finance(?:\/partner-settlements(?:\/[^/]+)?)?|coupons(?:\/[^/]+)?|catalog-categories(?:\/[^/]+)?|product-categories(?:\/[^/]+)?|products(?:\/[^/]+)?|food-items|banners(?:\/[^/]+)?|combo-offers(?:\/[^/]+)?|uploads\/(?:banner|catalog-image))$/.test(path)) {
+  if (/^\/(customers(?:\/[^/]+(?:\/status)?)?|restaurants(?:\/[^/]+(?:\/(?:status|manual-acceptance|automation|owner|users(?:\/[^/]+(?:\/reset-access)?)?|menu(?:\/[^/]+)?|offers(?:\/[^/]+)?)?)?)?|vendors|partners(?:\/eligibility-report|\/[^/]+(?:\/(?:approval|status))?)?|orders\/live|orders\/[^/]+\/detail|orders\/[^/]+\/(?:assign-partner|reassign-partner)|service-orders\/(?:place|[^/]+\/(?:assign-partner|reassign-partner))|campaigns(?:\/[^/]+\/(?:send|pause))?|audit-logs|support-tickets(?:\/[^/]+\/status)?|finance(?:\/partner-settlements(?:\/[^/]+)?)?|coupons(?:\/[^/]+)?|catalog-categories(?:\/[^/]+)?|product-categories(?:\/[^/]+)?|products(?:\/[^/]+)?|food-items|banners(?:\/[^/]+)?|combo-offers(?:\/[^/]+)?|uploads\/(?:banner|catalog-image))$/.test(path)) {
     if (path === "/customers" || /^\/customers\/[^/]+$/.test(path)) { if (m !== "GET") return false; }
     if (/^\/customers\/[^/]+\/status$/.test(path)) return false;
     if (role === "BRANCH_ADMIN" && ["POST", "DELETE"].includes(m) && (/^\/(?:restaurants|partners|coupons|catalog-categories|product-categories|banners|combo-offers)(?:\/|$)/.test(path))) return false;
@@ -2760,17 +2760,27 @@ function validateCouponTypeForService(type: string, service: CouponService) {
 
 const PUSH_CAMPAIGN_AUDIENCES = ["ALL", "NEW_30_DAYS", "WITH_ORDERS", "NO_ORDERS"] as const;
 
-adminRouter.get("/campaigns", async (_req, res) => {
+function campaignScope(req: AuthedRequest) {
+  const user: any = req.user;
+  const tenantId = user?.role === "SUPER_ADMIN" ? String(req.query.tenantId ?? "").trim().toLowerCase() || null : user?.tenantId ?? null;
+  const requestedBranch = String(req.query.branchId ?? "").trim();
+  const branchId = requestedBranch || (user?.role === "BRANCH_ADMIN" ? String(user.branchId ?? "") : "") || null;
+  return { tenantId, branchId };
+}
+
+adminRouter.get("/campaigns", async (req: AuthedRequest, res) => {
   try {
-    const campaigns = await PushCampaign.find().sort({ createdAt: -1 }).limit(200).lean();
+    const scope = campaignScope(req);
+    const campaigns = await PushCampaign.find({ ...(scope.tenantId ? { tenantId: scope.tenantId } : {}), ...(scope.branchId ? { branchId: scope.branchId } : {}) }).sort({ createdAt: -1 }).limit(200).lean();
     res.json(ok({ campaigns: campaigns.map((c: any) => ({ ...c, id: String(c._id) })) }));
   } catch (e) { res.status(500).json(fail("CAMPAIGNS_UNAVAILABLE", e instanceof Error ? e.message : "Could not load campaigns")); }
 });
 
-adminRouter.get("/campaigns/audience-counts", async (_req, res) => {
+adminRouter.get("/campaigns/audience-counts", async (req: AuthedRequest, res) => {
   try {
-    const customerFilter = { role: "CUSTOMER", status: { $ne: "SUSPENDED" } };
-    const withOrders = await Order.distinct("customerId", { status: { $nin: ["CANCELLED_BY_ADMIN", "CANCELLED_BY_CUSTOMER", "VENDOR_REJECTED", "AUTO_CANCELLED"] } });
+    const scope = campaignScope(req);
+    const customerFilter: any = { role: "CUSTOMER", status: { $ne: "SUSPENDED" }, ...(scope.tenantId ? { tenantId: scope.tenantId } : {}), ...(scope.branchId ? { branchId: scope.branchId } : {}) };
+    const withOrders = await Order.distinct("customerId", { ...(scope.tenantId ? { tenantId: scope.tenantId } : {}), ...(scope.branchId ? { branchId: scope.branchId } : {}), status: { $nin: ["CANCELLED_BY_ADMIN", "CANCELLED_BY_CUSTOMER", "VENDOR_REJECTED", "AUTO_CANCELLED"] } });
     const [all, recent, ordered, notOrdered] = await Promise.all([
       User.countDocuments(customerFilter),
       User.countDocuments({ ...customerFilter, createdAt: { $gte: new Date(Date.now() - 30 * 86400000) } }),
@@ -2795,14 +2805,17 @@ adminRouter.post("/campaigns", async (req: AuthedRequest, res) => {
     if (scheduledAt && (Number.isNaN(scheduledAt.getTime()) || scheduledAt.getTime() <= Date.now())) return res.status(400).json(fail("INVALID_SCHEDULE", "Scheduled time must be in the future."));
     if (body.sendNow && scheduledAt) return res.status(400).json(fail("INVALID_SEND_TIME", "Choose send now or schedule for later, not both."));
     const appType=body.appType??"customer";
-    const tenantId=body.tenantId??null, branchId=body.branchId??null;
+    const requestedScope = campaignScope(req);
+    const tenantId= req.user!.role === "SUPER_ADMIN" ? (body.tenantId ?? null) : requestedScope.tenantId;
+    const branchId= req.user!.role === "SUPER_ADMIN" ? (body.branchId ?? null) : (body.branchId ?? requestedScope.branchId);
     const cooldownHours=body.cooldownHours??0;
-    if ((appType!=="customer" || tenantId || branchId) && req.user!.role!=="SUPER_ADMIN") return res.status(403).json(fail("FORBIDDEN","Only Super Admin can choose the app or franchise."));
+    if (appType!=="customer" && req.user!.role!=="SUPER_ADMIN") return res.status(403).json(fail("FORBIDDEN","Only Super Admin can target vendor or partner apps."));
     if (!["customer","vendor","partner"].includes(appType) || !Number.isInteger(cooldownHours)||cooldownHours<0||cooldownHours>8760 ||
       (appType!=="customer" && !["ALL","NEW_30_DAYS"].includes(audience)) || (tenantId && audience==="NO_ORDERS") ||
       (tenantId!=null && (typeof tenantId!=="string" || !tenantId.trim())) || (branchId!=null && (!tenantId || typeof branchId!=="string" || !/^[a-f0-9]{24}$/i.test(branchId))))
       return res.status(400).json(fail("INVALID_TARGET","Check app, audience, location and cooldown."));
     const {Tenant,Branch}=await import("../models.js");
+    if (req.user!.role === "BRANCH_ADMIN" && branchId && !(req.user as any).assignedBranchIds?.map(String).includes(String(branchId))) return res.status(403).json(fail("FORBIDDEN", "This branch is outside your assignment."));
     if ((tenantId && !await Tenant.exists({tenantId,status:"ACTIVE"})) || (branchId && !await Branch.exists({_id:branchId,tenantId,status:"ACTIVE"}))) return res.status(400).json(fail("INVALID_LOCATION","Choose an active franchise and branch."));
     const campaign: any = await PushCampaign.create({
       tenantId,branchId,appType,cooldownHours,
