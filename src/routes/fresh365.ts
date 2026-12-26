@@ -80,7 +80,8 @@ async function auditFresh365(req: AuthedRequest, action: string, entityId: unkno
 fresh365Router.get("/plans", requireAuth, async (req: AuthedRequest, res) => {
   const tenantId = tenantFor(req);
   if (!tenantId) return res.status(400).json(fail("TENANT_REQUIRED", "Fresh365 requires a franchise scope."));
-  res.json(ok({ plans: await Fresh365PlanVersion.find({ tenantId, active: true, lifecycle: "PUBLISHED" }).sort({ package: 1, tier: 1, version: -1 }).lean() }));
+  res.setHeader("Cache-Control", "private, max-age=30, stale-while-revalidate=60");
+  res.json(ok({ plans: await Fresh365PlanVersion.find({ tenantId, active: true, lifecycle: "PUBLISHED" }).select("_id tenantId code package tier memberLimit pricePaise validityDays benefits version publishedAt").sort({ package: 1, tier: 1, version: -1 }).lean() }));
 });
 
 // Store and product mappings deliberately reference the existing branch and
@@ -92,6 +93,7 @@ fresh365Router.get("/stores", requireAuth, async (req: AuthedRequest, res) => {
   const branchId = oid(req.query.branchId);
   const filter: any = { tenantId, active: true };
   if (branchId) filter.branchId = branchId;
+  res.setHeader("Cache-Control", "private, max-age=30, stale-while-revalidate=60");
   res.json(ok({ stores: await Fresh365Store.find(filter).sort({ name: 1 }).lean() }));
 });
 
@@ -147,6 +149,7 @@ fresh365Router.get("/products", requireAuth, async (req: AuthedRequest, res) => 
   const productIds = planVersionId ? (await Fresh365ProductRule.find({ tenantId, branchId, planVersionId, active: true }).distinct("productId")) : null;
   if (productIds) filter._id = { $in: productIds };
   const products = await Product.find(filter).select("_id name description imageUrl price mrp unit variants category stock vendorId vendorName").sort({ name: 1 }).limit(200).lean();
+  res.setHeader("Cache-Control", "private, max-age=15, stale-while-revalidate=45");
   res.json(ok({ products }));
 });
 
@@ -398,13 +401,23 @@ fresh365Router.post("/subscriptions/quote", requireAuth, async (req: AuthedReque
 });
 
 fresh365Router.post("/subscriptions/:id/payment-order", requireAuth, async (req: AuthedRequest, res) => {
-  const subscription: any = await Fresh365Subscription.findOne({ _id: req.params.id, customerId: req.user!._id, status: "PENDING_PAYMENT" }).lean(); if (!subscription) return res.status(404).json(fail("SUBSCRIPTION_NOT_FOUND", "Pending Fresh365 subscription not found."));
+  let subscription: any = await Fresh365Subscription.findOne({ _id: req.params.id, customerId: req.user!._id }).lean();
+  // Recover a stale payment screen after app reinstall, login on another
+  // device, or an admin/test activation. Never create a second payment order.
+  if (!subscription) subscription = await Fresh365Subscription.findOne({ customerId: req.user!._id, status: "ACTIVE" }).sort({ createdAt: -1 }).lean();
+  if (!subscription) return res.status(404).json(fail("SUBSCRIPTION_NOT_FOUND", "Fresh365 subscription not found."));
+  // Payment screens can be resumed after a successful payment, app restart,
+  // or a test/admin activation. Treat an already active membership as an
+  // idempotent success instead of creating a second Razorpay order.
+  if (subscription.status === "ACTIVE") return res.json(ok({ payment: null, completed: true, subscription }, "Fresh365 subscription is already active"));
+  if (subscription.status !== "PENDING_PAYMENT") return res.status(409).json(fail("SUBSCRIPTION_NOT_PAYABLE", "This Fresh365 subscription is not awaiting payment."));
   try { const prepared = await createRazorpayPaymentIntent({ customerId: req.user!._id, scope: "SERVICE", amountRupees: Number(subscription.quoteSnapshot?.amountPaise ?? subscription.planSnapshot?.pricePaise ?? 0) / 100, idempotencyKey: `FRESH365:${subscription._id}`, payload: { fresh365SubscriptionId: String(subscription._id), amountPaise: subscription.quoteSnapshot?.amountPaise } }); await Fresh365Subscription.updateOne({ _id: subscription._id }, { $set: { paymentIntentId: prepared.payment?.intentId ? new Types.ObjectId(prepared.payment.intentId) : null } }); res.json(ok({ payment: prepared.payment, completed: prepared.completed })); }
   catch (e: any) { res.status(e.status ?? 503).json(fail(e.code ?? "PAYMENT_UNAVAILABLE", e.message ?? "Payment is unavailable.")); }
 });
 
 fresh365Router.post("/subscriptions/:id/payment-confirm", requireAuth, async (req: AuthedRequest, res) => {
-  const subscription: any = await Fresh365Subscription.findOne({ _id: req.params.id, customerId: req.user!._id, status: "PENDING_PAYMENT" });
+  const subscription: any = await Fresh365Subscription.findOne({ _id: req.params.id, customerId: req.user!._id });
+  if (subscription?.status === "ACTIVE") return res.json(ok({ subscription: subscription.toObject ? subscription.toObject() : subscription, alreadyActive: true }, "Fresh365 subscription is already active"));
   if (!subscription || !subscription.paymentIntentId) return res.status(404).json(fail("PAYMENT_NOT_FOUND", "Create a payment order first."));
   try {
     const intent: any = await findRazorpayIntent(String(subscription.paymentIntentId), req.user!._id, "SERVICE"); if (!intent) return res.status(404).json(fail("PAYMENT_NOT_FOUND", "Payment intent not found."));
