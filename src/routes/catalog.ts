@@ -54,19 +54,6 @@ const RESTAURANT_CARD_FIELDS = {
   },
 };
 
-const FOOD_CARD_FIELDS = {
-  _id: 1, restaurantId: 1, categoryKey: 1, name: 1, description: 1,
-  price: 1, discountPercent: 1, veg: 1, rating: 1, ratingCount: 1,
-  bestseller: 1, available: 1, variants: 1, addonGroups: 1,
-  imageUrl: {
-    $cond: [
-      { $eq: [{ $type: "$imageUrl" }, "string"] },
-      { $cond: [{ $lte: [{ $strLenBytes: "$imageUrl" }, 2048] }, "$imageUrl", null] },
-      null,
-    ],
-  },
-};
-
 function boundedLimit(value: unknown, fallback: number, maximum: number): number {
   const parsed = Number(value);
   return Number.isFinite(parsed) && parsed > 0 ? Math.min(Math.floor(parsed), maximum) : fallback;

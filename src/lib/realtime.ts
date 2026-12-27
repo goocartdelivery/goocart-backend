@@ -68,6 +68,13 @@ export function initRealtime(httpServer: HttpServer): Server {
         const branch: any = await Branch.findById(String(socket.handshake.auth.branchId)).lean();
         const tenant = branch ? await Tenant.findOne({ tenantId: branch.tenantId }, { status: 1 }).lean() as any : null;
         if (branch?.status !== "ACTIVE" || tenant?.status !== "ACTIVE") return next(new Error("BRANCH_UNAVAILABLE"));
+        // A customer account that has already been assigned to a franchise
+        // cannot use a client-supplied socket branch from another franchise.
+        // Location changes must first be resolved by the serviceability API;
+        // the socket handshake is not an authority for tenant ownership.
+        if ((user as any).tenantId && String((user as any).tenantId) !== String(branch.tenantId)) {
+          return next(new Error("BRANCH_SCOPE_INVALID"));
+        }
         s.data.tenantId = branch.tenantId;
         s.data.branchIds = [String(branch._id)];
       }

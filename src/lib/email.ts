@@ -66,7 +66,7 @@ function buildRawMessage(from: string, to: string, subject: string, html: string
   return `${headers}\r\n\r\n${body}`;
 }
 
-export async function sendEmail(to: string, subject: string, html: string, text: string): Promise<EmailResult> {
+export async function sendEmail(to: string, subject: string, html: string, _text: string): Promise<EmailResult> {
   const config = configured();
   if (!config) {
     if (process.env.NODE_ENV !== "production") {

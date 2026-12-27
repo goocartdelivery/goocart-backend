@@ -10,7 +10,31 @@ export async function audienceUsers(campaign: {audience:string,tenantId?:string,
   if (!["customer","vendor","partner"].includes(appType) || (branchId && !tenantId)) return [];
   if (tenantId && !await Tenant.exists({tenantId,status:"ACTIVE"})) return [];
   if (branchId && !await Branch.exists({tenantId,_id:branchId,status:"ACTIVE"})) return [];
-  if (appType!=="customer") {
+  if (appType==="customer") {
+    // Customer campaign scope is owned by the customer's tenant/branch
+    // assignment, not by whether that customer has already placed an order.
+    // The previous implementation only applied tenant/branch through the
+    // order-history branch below, which made an ALL campaign resolve to zero
+    // recipients for newly onboarded customers with no order in that branch.
+    if (tenantId) base.tenantId=tenantId;
+    if (branchId) base.branchId=branchId;
+
+    // Legacy customers may not have been backfilled with tenantId/branchId,
+    // but an order already scoped to this branch is an authoritative
+    // relationship. Keep those customers eligible without making unscoped
+    // platform users visible to a franchise campaign.
+    if (tenantId && branchId) {
+      const orderFilter = {
+        tenantId,
+        branchId,
+        status: { $nin: ["CANCELLED", "CANCELLED_BY_ADMIN", "CANCELLED_BY_CUSTOMER", "VENDOR_REJECTED", "AUTO_CANCELLED"] },
+      };
+      const historyIds = [...await Order.distinct("customerId", orderFilter), ...await ServiceOrder.distinct("customerId", orderFilter)];
+      base.$or = [{ tenantId, branchId }, { _id: { $in: historyIds } }];
+      delete base.tenantId;
+      delete base.branchId;
+    }
+  } else {
     base.role=appType==="vendor"?{$in:["VENDOR_OWNER","VENDOR_MANAGER","VENDOR_STAFF"]}:"DELIVERY_PARTNER";
     if (tenantId) base.tenantId=tenantId;
     if (branchId) base.$or=[{branchId},{assignedBranchIds:branchId}];
@@ -20,11 +44,15 @@ export async function audienceUsers(campaign: {audience:string,tenantId?:string,
     base.$and=[{_id:{$nin:recent}}];
   }
   if (audience === "NEW_30_DAYS") base.createdAt = { $gte: new Date(Date.now() - 30 * 86400000) };
-  if (appType==="customer" && (tenantId || audience==="WITH_ORDERS" || audience==="NO_ORDERS")) {
-    if (tenantId && audience==="NO_ORDERS") return [];
+  if (appType==="customer" && (audience==="WITH_ORDERS" || audience==="NO_ORDERS")) {
     const filter={...(tenantId?{tenantId}:{}),...(branchId?{branchId}:{}),status:{$nin:["CANCELLED","CANCELLED_BY_ADMIN","CANCELLED_BY_CUSTOMER","VENDOR_REJECTED","AUTO_CANCELLED"]}};
     const ids=[...await Order.distinct("customerId",filter),...await ServiceOrder.distinct("customerId",filter)];
-    base._id=audience==="NO_ORDERS"?{$nin:ids}:{$in:ids};
+    if (audience==="NO_ORDERS") {
+      base._id={$nin:ids};
+    } else {
+      base._id={$in:ids};
+      delete base.$or;
+    }
   }
   return User.find(base, { _id: 1 }).lean();
 }

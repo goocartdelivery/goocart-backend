@@ -159,6 +159,20 @@ app.use(async (req: any, res, next) => {
     const ownedOrder = foodOrder ?? serviceOrder;
     if (ownedOrder?.branchId) requestedBranch = String(ownedOrder.branchId);
   }
+  // Authenticated customers that already have an assigned branch (for
+  // example, after onboarding or a verified location selection) should not
+  // silently fall back to the legacy unscoped catalog when the client omits
+  // the branch header. The branch is still revalidated below for active
+  // tenant/plan state, and checkout independently revalidates serviceability.
+  // This preserves tenant isolation while keeping older clients compatible
+  // with the branch-aware API contract.
+  if (!requestedBranch && user?.role === "CUSTOMER" && user.tenantId && user.branchId) {
+    const assignedBranch = await Branch.findOne({ _id: user.branchId, tenantId: user.tenantId }).lean().catch(() => null);
+    if (!assignedBranch) {
+      return res.status(403).json(fail("BRANCH_SCOPE_INVALID", "This account is not assigned to a valid branch."));
+    }
+    requestedBranch = String(assignedBranch._id);
+  }
   if (requestedBranch) {
     if (clientSelectedBranch) {
       const proof = verifyServiceabilityProof(String(req.get("x-goocart-serviceability") ?? ""));

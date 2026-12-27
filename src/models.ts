@@ -1187,7 +1187,7 @@ const orderSchema = new Schema(
     cityId: { type: Schema.Types.ObjectId, ref: "City", default: null, index: true },
     configVersion: { type: Number, default: null },
     pricingSnapshot: { type: Schema.Types.Mixed, default: null },
-    customerId: { type: Schema.Types.ObjectId, ref: "User", required: true, index: true },
+    customerId: { type: Schema.Types.ObjectId, ref: "User", required: true },
     customerName: String,
     restaurantId: { type: Schema.Types.ObjectId, ref: "Restaurant", required: true, index: true },
     restaurantName: String,
@@ -1494,6 +1494,22 @@ const catalogServiceCategorySchema = new Schema({
 }, opts);
 catalogServiceCategorySchema.index({ key: 1 }, { unique: true });
 
+// Durable catalog deletion events consumed by Smart Storage delta sync. This
+// collection intentionally has no tenant query guard: every reader must pass
+// an explicit tenant/branch/service scope, while tombstones survive the source
+// document being removed.
+const catalogChangeSchema = new Schema({
+  tenantId: { type: String, default: null, index: true },
+  branchId: { type: Schema.Types.ObjectId, ref: "Branch", default: null, index: true },
+  service: { type: String, required: true, index: true },
+  collectionName: { type: String, required: true, index: true },
+  recordId: { type: Schema.Types.ObjectId, required: true },
+  event: { type: String, enum: ["DELETED"], required: true },
+  occurredAt: { type: Date, default: Date.now, index: true },
+}, { versionKey: false });
+catalogChangeSchema.index({ tenantId: 1, branchId: 1, service: 1, occurredAt: 1 });
+catalogChangeSchema.index({ collectionName: 1, recordId: 1, occurredAt: -1 });
+
 // A home-screen promo carousel admin can manage directly — distinct from
 // Coupon, which is a functional discount code rather than a display banner.
 // `service` scopes banners to the matching customer home tab (Food, Grocery, …).
@@ -1624,6 +1640,7 @@ const serviceOrderSchema = new Schema(
   opts,
 );
 serviceOrderSchema.index({ createdAt: -1 });
+serviceOrderSchema.index({ customerId: 1, createdAt: -1 });
 serviceOrderSchema.index({ customerId: 1, clientIdempotencyKey: 1 }, { unique: true, partialFilterExpression: { clientIdempotencyKey: { $type: "string" } } });
 serviceOrderSchema.index(
   { customerId: 1 },
@@ -1718,7 +1735,7 @@ const reservationSchema = new Schema(
     productId: { type: Schema.Types.ObjectId, ref: "Product", required: true, index: true },
     vendorId: { type: Schema.Types.ObjectId, ref: "User", required: true, index: true },
     quantity: { type: Number, required: true, min: 1 },
-    customerId: { type: Schema.Types.ObjectId, ref: "User", required: true, index: true },
+    customerId: { type: Schema.Types.ObjectId, ref: "User", required: true },
     orderId: { type: Schema.Types.ObjectId, ref: "ServiceOrder", default: null, index: true },
     // RESERVED: stock held, not yet tied to a confirmed order.
     // CONSUMED: the order this hold was for was confirmed; stock stays decremented.
@@ -2259,6 +2276,7 @@ for (const schema of [userSchema, restaurantSchema, foodItemSchema, couponSchema
 export const Product = model("Product", productSchema);
 export const CatalogCategory = model("CatalogCategory", catalogCategorySchema);
 export const CatalogServiceCategory = model("CatalogServiceCategory", catalogServiceCategorySchema);
+export const CatalogChange = model("CatalogChange", catalogChangeSchema);
 export const Banner = model("Banner", bannerSchema);
 export const ComboOffer = model("ComboOffer", comboOfferSchema);
 export const Reservation = model("Reservation", reservationSchema);

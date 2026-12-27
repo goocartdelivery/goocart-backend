@@ -260,7 +260,7 @@ export type RecommendationItem = {
 
 type RecOutput = { personalized: boolean; basedOn: string[]; items: RecommendationItem[] };
 
-function reasonFor(refs: PreferenceModel["refs"], matchedRef: { eventType: string } | null, usedSearchTokens: boolean): string {
+function reasonFor(matchedRef: { eventType: string } | null, usedSearchTokens: boolean): string {
   const byReason = new Map<string, number>();
   if (matchedRef) {
     const event = matchedRef.eventType;
@@ -323,7 +323,7 @@ async function recommendProducts(userId: unknown, category: Exclude<RecCategory,
     vendorId: String(p.vendorId),
     vendorName: p.vendorName ?? "",
     eta: p.eta ?? null,
-    reason: reasonFor(pref.refs, directRef ?? null, usedSearch),
+    reason: reasonFor(directRef ?? null, usedSearch),
   }));
 
   return {
@@ -384,7 +384,7 @@ async function recommendFood(userId: unknown, settings: RecSettingsShape): Promi
     veg: i.veg,
     restaurantId: String(i.restaurantId),
     restaurantName: r?.name ?? "",
-    reason: reasonFor(pref.refs, directRef ?? null, usedSearch),
+    reason: reasonFor(directRef ?? null, usedSearch),
   }));
 
   return {

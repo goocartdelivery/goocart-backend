@@ -1,6 +1,6 @@
 import { Router } from "express";
 import { AuditLog, Banner, Branch, FoodItem, Order, Restaurant, SubscriptionPlan, Tenant, User, nextSequence } from "../models.js";
-import { calculateBill, calculateDistanceDeliveryFee, type CouponRule } from "../lib/pricing.js";
+import { calculateBill, type CouponRule } from "../lib/pricing.js";
 import { assertCouponEligible, loadActiveCoupon, resolveFoodGiftLines, toCouponRule, CouponError } from "../lib/coupons.js";
 import { getPricingSnapshotForVendor } from "../lib/pricingSettings.js";
 import { getPricingSettings } from "../lib/pricingSettings.js";

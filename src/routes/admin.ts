@@ -1,5 +1,4 @@
 import { Router } from "express";
-import mongoose from "mongoose";
 import multer from "multer";
 import crypto from "node:crypto";
 import { AuditLog, Banner, Branch, CatalogCategory, CatalogServiceCategory, City, ComboOffer, Coupon, DeviceToken, FoodItem, Order, PartnerSettlement, PricingRule, Product, PushCampaign, Restaurant, ServiceOrder, Session, Setting, SubscriptionPlan, SupportTicket, Tenant, TenantConfigHistory, User, VendorSettlement, nextSequence } from "../models.js";
@@ -30,13 +29,14 @@ import { getRecSettings, updateRecSettings } from "../lib/recommendations.js";
 import { getAutomationSettings, updateAutomationSettings } from "../lib/automationSettings.js";
 import { getPartnerRatingSummaries, getRestaurantRatingSummaries } from "../lib/ratings.js";
 import { createFoodItem, updateFoodItem, MenuItemError } from "../lib/menuItems.js";
-import { EMAIL_RE, PHONE_RE, escapeRegex, normalizePhoneNumber } from "../lib/http.js";
+import { EMAIL_RE, escapeRegex, normalizePhoneNumber } from "../lib/http.js";
 import { sendWelcomeEmail } from "../lib/email.js";
 import { writeAuditLog } from "../lib/audit.js";
 import { getPartnerWorkload, hasPartnerCapacity, refreshPartnerBusy, withPartnerCapacityLock } from "../lib/partnerCapacity.js";
 import { financialsForVendorOrders, orderDeliveredAt, settlementPeriod, type SettlementFrequency } from "../lib/vendorSettlement.js";
 import { sendPushCampaign } from "../lib/pushCampaigns.js";
 import { runWithAuthorizedCustomerIds } from "../lib/tenantContext.js";
+import { recordCatalogDeletion } from "../lib/catalogChanges.js";
 
 export const adminRouter = Router();
 
@@ -764,6 +764,7 @@ adminRouter.delete("/restaurants/:id", async (req: AuthedRequest, res) => {
 
     const restaurant = await Restaurant.findByIdAndDelete(req.params.id);
     if (!restaurant) return res.status(404).json(fail("RESTAURANT_NOT_FOUND", "Restaurant not found"));
+    await recordCatalogDeletion({ tenantId: restaurant.tenantId, branchId: restaurant.branchId, service: "Food", collection: "restaurants", recordId: restaurant._id });
     await audit(req, "vendor.delete", "restaurant", req.params.id, restaurant.toObject(), null);
     res.json(ok({ deleted: true }, "Vendor deleted"));
   } catch (e) {
@@ -3163,6 +3164,7 @@ adminRouter.delete("/restaurants/:id/menu/:itemId", async (req: AuthedRequest, r
   try {
     const item = await FoodItem.findOneAndDelete({ _id: req.params.itemId, restaurantId: req.params.id });
     if (!item) return res.status(404).json(fail("ITEM_NOT_FOUND", "Menu item not found"));
+    await recordCatalogDeletion({ tenantId: item.tenantId, branchId: item.branchId, service: "Food", collection: "menus", recordId: item._id });
     await audit(req, "menu_item.delete", "food_item", req.params.itemId, { name: item.name }, null);
     res.json(ok({ deleted: true }, "Menu item removed"));
   } catch (e) {
@@ -3545,6 +3547,7 @@ adminRouter.delete("/product-categories/:id", async (req: AuthedRequest, res) =>
     await Product.updateMany({ service, category: key }, { $set: { category: "" } });
     if (service === "Food") await FoodItem.updateMany({ categoryKey: key }, { $set: { categoryKey: "" } });
     if (service === "Food") await updateRestaurantCuisineKey(key, null);
+    if (category) await recordCatalogDeletion({ tenantId: category.tenantId, service: category.service, collection: "categories", recordId: category._id });
     await audit(req, "product_category.delete", "product_category", req.params.id, category ? catalogCategoryDTO(category) : { service, key, source: "product" }, null);
     res.json(ok({ deleted: true }, "Category deleted"));
   } catch (e) {
@@ -3736,6 +3739,7 @@ adminRouter.delete("/products/:id", async (req: AuthedRequest, res) => {
   try {
     const product = await Product.findByIdAndDelete(req.params.id);
     if (!product) return res.status(404).json(fail("PRODUCT_NOT_FOUND", "Product not found"));
+    await recordCatalogDeletion({ tenantId: product.tenantId, branchId: product.branchId, service: product.service, collection: "products", recordId: product._id });
     await audit(req, "product.delete", "product", req.params.id, { name: product.name }, null);
     res.json(ok({ deleted: true }, "Product deleted"));
   } catch (e) {
@@ -4160,6 +4164,7 @@ adminRouter.delete("/banners/:id", async (req: AuthedRequest, res) => {
   try {
     const banner = await Banner.findByIdAndDelete(req.params.id);
     if (!banner) return res.status(404).json(fail("BANNER_NOT_FOUND", "Banner not found"));
+    await recordCatalogDeletion({ tenantId: banner.tenantId, branchId: banner.branchId, service: banner.service, collection: "banners", recordId: banner._id });
     await audit(req, "banner.delete", "banner", req.params.id, { title: banner.title }, null);
     res.json(ok({ deleted: true }, "Banner deleted"));
   } catch (e) {
@@ -4302,6 +4307,7 @@ adminRouter.delete("/combo-offers/:id", async (req: AuthedRequest, res) => {
   try {
     const offer = await ComboOffer.findByIdAndDelete(req.params.id);
     if (!offer) return res.status(404).json(fail("COMBO_OFFER_NOT_FOUND", "Combo offer not found"));
+    await recordCatalogDeletion({ tenantId: offer.tenantId, branchId: offer.branchId, service: offer.service, collection: "combos", recordId: offer._id });
     await audit(req, "combo_offer.delete", "combo_offer", req.params.id, { title: offer.title }, null);
     res.json(ok({ deleted: true }, "Combo offer deleted"));
   } catch (e) {

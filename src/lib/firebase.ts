@@ -12,8 +12,6 @@ import { getAuth, type DecodedIdToken } from "firebase-admin/auth";
  * verifyIdToken() call will throw a clear message.
  */
 
-let initialised = false;
-
 function parseServiceAccount(rawJson: string): ServiceAccount {
   let cleaned = rawJson.trim();
   // Strip outer quotes if the environment manager (e.g. Render/Docker) preserved them
@@ -43,7 +41,6 @@ function parseServiceAccount(rawJson: string): ServiceAccount {
 function ensureApp(): void {
   const existingApps = getApps();
   if (existingApps.length > 0) {
-    initialised = true;
     return;
   }
 
@@ -51,14 +48,12 @@ function ensureApp(): void {
   if (keyJson) {
     const serviceAccount = parseServiceAccount(keyJson);
     initializeApp({ credential: cert(serviceAccount) });
-    initialised = true;
     return;
   }
 
   // Fallback to GOOGLE_APPLICATION_CREDENTIALS file path if provided
   if (process.env.GOOGLE_APPLICATION_CREDENTIALS) {
     initializeApp();
-    initialised = true;
     return;
   }
 

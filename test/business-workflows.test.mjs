@@ -237,9 +237,12 @@ test("marketing audience requires branch history and respects opt-out",async ()=
   const {audienceUsers}=await import("../dist/lib/pushCampaigns.js");
   const audience=branchId=>audienceUsers({tenantId,branchId,audience:"ALL"});
   assert.deepEqual((await audience(branch.id)).map(u=>String(u._id)),[customer.id]);
+  const scopedCustomer=await db.User.create({email:"scoped-buyer@test.local",name:"Scoped buyer",role:"CUSTOMER",status:"ACTIVE",tenantId,branchId:branch._id});
+  assert.ok((await audience(branch.id)).map(u=>String(u._id)).includes(String(scopedCustomer._id)),"ALL campaigns include branch customers before their first order");
   assert.deepEqual(await audience(other.id),[]);
   await db.User.updateOne({_id:customer._id},{$set:{promotionsEnabled:false}});
-  assert.deepEqual(await audience(branch.id),[]);
+  const afterOptOut=(await audience(branch.id)).map(u=>String(u._id));
+  assert.deepEqual(afterOptOut,[String(scopedCustomer._id)]);
 });
 test("assigning a restricted operations role revokes the existing session",async ()=>{
   const role=success(await post("/roles",{label:"Inventory view",permissions:["stock.read"],active:true}));

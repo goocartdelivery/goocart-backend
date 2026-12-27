@@ -105,7 +105,7 @@ async function seed(): Promise<void> {
   console.log(`service items  ${SEED_PRODUCTS.length}`);
 
   const vendorOwnerPassword = await hashPassword("Goocart@123");
-  const paradiseOwner = await User.findOneAndUpdate(
+  await User.findOneAndUpdate(
     { email: "vendor@goocart.com" },
     {
       $set: {

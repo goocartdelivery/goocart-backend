@@ -1,7 +1,7 @@
 import { Router } from "express";
 import crypto from "node:crypto";
 import mongoose from "mongoose";
-import { Banner, Branch, CatalogCategory, ComboOffer, FoodItem, Fresh365PlanVersion, Fresh365ProductRule, Product, Restaurant } from "../models.js";
+import { Banner, Branch, CatalogCategory, CatalogChange, ComboOffer, FoodItem, Fresh365PlanVersion, Fresh365ProductRule, Product, Restaurant } from "../models.js";
 import { fail, ok } from "../lib/http.js";
 import { currentTenantScope } from "../lib/tenantContext.js";
 import { CustomerLocationError, withCustomerLocationScope } from "../lib/customerLocationScope.js";
@@ -63,10 +63,16 @@ function etag(value: unknown): string {
   return `W/\"${crypto.createHash("sha1").update(JSON.stringify(value)).digest("hex")}\"`;
 }
 
-function setSyncHeaders(res: any, body: unknown) {
+function setSyncHeaders(res: any, body: unknown, req?: any): boolean {
+  const tag = etag(body);
   res.setHeader("Cache-Control", "private, max-age=30, stale-while-revalidate=60");
   res.setHeader("Vary", "Authorization, x-goocart-branch, x-goocart-service, x-goocart-serviceability");
-  res.setHeader("ETag", etag(body));
+  res.setHeader("ETag", tag);
+  if (req?.get("if-none-match") === tag) {
+    res.status(304).end();
+    return true;
+  }
+  return false;
 }
 
 async function resolveScope(req: any, service: string, callback: (scope: SyncScope) => Promise<any>) {
@@ -115,7 +121,7 @@ async function loadDelta(scope: SyncScope, after: Date) {
   const changed = { $gt: after };
   const isFood = scope.service === "Food";
   const product = PRODUCT_SERVICES.has(scope.service);
-  const [restaurants, menus, products, categories, banners, combos, plans, rules] = await Promise.all([
+  const [restaurants, menus, products, categories, banners, combos, plans, rules, tombstones] = await Promise.all([
     isFood ? Restaurant.find({ ...exact, updatedAt: changed }).limit(MAX_ROWS).lean() : Promise.resolve([]),
     isFood ? FoodItem.find({ ...exact, updatedAt: changed }).limit(MAX_ROWS).lean() : Promise.resolve([]),
     product ? Product.find({ ...exact, service: scope.service, updatedAt: changed }).limit(MAX_ROWS).lean() : Promise.resolve([]),
@@ -124,14 +130,16 @@ async function loadDelta(scope: SyncScope, after: Date) {
     ComboOffer.find({ ...exact, service: scope.service, updatedAt: changed }).limit(MAX_ROWS).lean(),
     Fresh365PlanVersion.find({ tenantId: scope.tenantId, updatedAt: changed }).limit(100).lean(),
     Fresh365ProductRule.find({ tenantId: scope.tenantId, branchId: exact.branchId, updatedAt: changed }).limit(MAX_ROWS).lean(),
+    CatalogChange.find({ tenantId: scope.tenantId, service: scope.service, branchId: { $in: [exact.branchId, null] }, occurredAt: changed }, { collectionName: 1, recordId: 1, event: 1, occurredAt: 1 }).sort({ occurredAt: 1 }).limit(MAX_ROWS).lean(),
   ]);
+  const deletes: Record<string, string[]> = { restaurants: [], menus: [], products: [], categories: [], banners: [], combos: [], fresh365Plans: [], fresh365Rules: [] };
+  for (const tombstone of tombstones as any[]) {
+    if (Object.prototype.hasOwnProperty.call(deletes, tombstone.collectionName)) deletes[tombstone.collectionName].push(String(tombstone.recordId));
+  }
   return {
     upserts: { restaurants, menus, products, categories, banners, combos, fresh365Plans: plans, fresh365Rules: rules },
-    // Existing catalog deletes are hard deletes. The API reports this
-    // explicitly so a client can request a bootstrap instead of retaining a
-    // stale row when a cursor is no longer trustworthy.
-    deletes: { restaurants: [], menus: [], products: [], categories: [], banners: [], combos: [], fresh365Plans: [], fresh365Rules: [] },
-    deletesSupported: false,
+    deletes,
+    deletesSupported: true,
   };
 }
 
@@ -155,8 +163,8 @@ syncRouter.get("/manifest", async (req, res) => {
       const latest = [branch?.updatedAt, restaurants.updatedAt, menus.updatedAt, products.updatedAt, categories.updatedAt, banners.updatedAt, combos.updatedAt, fresh365Plans.updatedAt, fresh365Rules.updatedAt].filter(Boolean).map((x) => new Date(x as any).getTime()).reduce((a, b) => Math.max(a, b), Date.now());
       const counts = { restaurants: restaurants.count, menus: menus.count, products: products.count, categories: categories.count, banners: banners.count, combos: combos.count, fresh365Plans: fresh365Plans.count, fresh365Rules: fresh365Rules.count };
       const cursor = encodeCursor({ v: 1, at: new Date(latest).toISOString(), tenantId: scope.tenantId, branchId: scope.branchId, service: scope.service, counts });
-      const body = ok({ schemaVersion: 1, tenantId: scope.tenantId, branchId: scope.branchId, service: scope.service, branch, generatedAt: new Date().toISOString(), cursor, collections: { restaurants, menus, products, categories, banners, combos }, fullResyncRequired: false, deltaSupported: true, deletesSupported: false });
-      setSyncHeaders(res, body);
+      const body = ok({ schemaVersion: 1, tenantId: scope.tenantId, branchId: scope.branchId, service: scope.service, branch, generatedAt: new Date().toISOString(), cursor, collections: { restaurants, menus, products, categories, banners, combos }, fullResyncRequired: false, deltaSupported: true, deletesSupported: true });
+      if (setSyncHeaders(res, body, req)) return;
       res.json(body);
     });
   } catch (e) {
@@ -174,7 +182,7 @@ syncRouter.get("/bootstrap", async (req, res) => {
       const generatedAt = new Date().toISOString();
       const cursor = encodeCursor({ v: 1, at: generatedAt, tenantId: scope.tenantId, branchId: scope.branchId, service: scope.service, counts: { restaurants: snapshot.restaurants.length, menus: snapshot.menus.length, products: snapshot.products.length, categories: snapshot.categories.length, banners: snapshot.banners.length, combos: snapshot.combos.length, fresh365Plans: snapshot.fresh365Plans.length, fresh365Rules: snapshot.fresh365Rules.length } });
       const body = ok({ schemaVersion: 1, tenantId: scope.tenantId, branchId: scope.branchId, service: scope.service, generatedAt, cursor, fullResync: true, ...snapshot });
-      setSyncHeaders(res, body);
+      if (setSyncHeaders(res, body, req)) return;
       res.json(body);
     });
   } catch (e) {
@@ -205,7 +213,7 @@ syncRouter.get("/delta", async (req, res) => {
       const generatedAt = new Date().toISOString();
       const nextCursor = encodeCursor({ v: 1, at: generatedAt, tenantId: scope.tenantId, branchId: scope.branchId, service: scope.service, counts: Object.fromEntries(countNames.map((name, index) => [name, currentCounts[index].count])) });
       const body = ok({ schemaVersion: 1, tenantId: scope.tenantId, branchId: scope.branchId, service: scope.service, generatedAt, cursor: nextCursor, hasMore: false, fullResyncRequired: deletionDetected, ...changes });
-      setSyncHeaders(res, body);
+      if (setSyncHeaders(res, body, req)) return;
       res.json(body);
     });
   } catch (e) {

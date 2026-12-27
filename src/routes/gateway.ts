@@ -1,6 +1,6 @@
 import { createHmac,timingSafeEqual } from "node:crypto";
 import { type RequestHandler } from "express";
-import mongoose,{Schema,model,type ClientSession} from "mongoose";
+import mongoose,{Schema,model} from "mongoose";
 import { PaymentIntent } from "../models.js";
 import { fail,ok } from "../lib/http.js";
 

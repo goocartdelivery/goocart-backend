@@ -5,8 +5,8 @@ This is the persistent checkpoint record for the B01–B25 master task. Update a
 | ID | Priority | Checkpoint | Status | Dependencies | Evidence / files | Tests / remaining work |
 |---|---:|---|---|---|---|---|
 | B01 | P0 | Foundation and test environment | PARTIAL | None | `src/lib/requestLog.ts`, `src/index.ts`, `test/harness.mjs`, focused tests. Build passes; request-ID and query-redaction tests pass 2/2. | Full test suite, environment validation, pagination standards, reliable worker shutdown, readiness integration tests, and complete isolated database suite remain. |
-| B02 | P0 | Multi-tenant database architecture | PARTIAL | B01 | `src/models.ts`, tenant middleware and tenant query guards; audit references in `docs/DATABASE_AUDIT.md`. | Relationship coverage and cross-entity enforcement are incomplete; production indexes/data remain unverified. |
-| B03 | P0 | Legacy data ownership | PARTIAL | B02 | `scripts/report-tenant-ownership.mjs` counts missing/unknown tenant refs, cross-tenant branch/city refs, and duplicate unique-index groups without outputting identifiers. | No live database report or reviewed ownership mapping exists; intentional global/legacy rows require classification. |
+| B02 | P0 | Multi-tenant database architecture | PARTIAL | B01 | `src/models.ts`, tenant middleware and tenant query guards; `src/index.ts` now rejects an authenticated customer whose stored branch assignment belongs to another tenant; `test/serviceability-proof.test.mjs` covers stale cross-tenant fallback rejection and valid fallback. | Relationship coverage and cross-entity enforcement are incomplete; production indexes/data remain unverified. |
+| B03 | P0 | Legacy data ownership | PARTIAL | B02 | `scripts/report-tenant-ownership.mjs` counts missing/unknown tenant refs, cross-tenant branch/city refs, and duplicate unique-index groups without outputting identifiers. `src/lib/catalogChanges.ts` and the admin catalog delete routes now persist branch-scoped tombstones; `src/routes/sync.ts` exposes them through `deletesSupported`. | No live database report or reviewed ownership mapping exists; intentional global/legacy rows require classification; remaining mutation paths need tombstone coverage. |
 | B04 | P0 | Safe database migration | PARTIAL | B02, B03 | `scripts/migrations/run-tenant-owner-migration.mjs`, `scripts/migrations/README.md`; read-only default, explicit mapping, local disposable DB-only writes/rollback, journal and resume behavior. | No synthetic DB apply/rollback run yet; no approved production mapping or operational migration authorization. |
 | B05 | P0 | Complete tenant isolation | PARTIAL | B02–B04 | Selected-model query guards and one isolation integration test exist. | Cover routes, raw operations, aggregates, transactions, workers, exports, file access and negative tests. |
 | B06 | P0 | Dynamic roles and permissions | PARTIAL | B01, B05 | Static platform roles and vendor permission arrays exist. | Role/permission CRUD, delegated authority, history, invalidation and legacy compatibility. |
@@ -29,6 +29,30 @@ This is the persistent checkpoint record for the B01–B25 master task. Update a
 | B23 | P1 | Taxi/parcel | PARTIAL | B10, B16, B20–B22 | Service-order/fare/partner job foundations exist. | Separate complete ride/parcel lifecycle and finance. |
 | B24 | P1 | Notifications/support/reports | PARTIAL | B05–B07, B19–B22 | Expo push, campaigns, tickets, ratings and analytics exist. | Scoped audiences/preferences/retries, support workflow and reconciled reports/exports. |
 | B25 | P0 | Complete verification | PARTIAL | B01–B24 | `npm run test` passed on 2026-12-20: TypeScript build and full isolated suite 69/69; final dispatch/pickup regression subset 6/6. Production `GET /health/ready` returned ready/connected; no production records were changed. See `docs/BACKEND_TEST_REPORT.md`. | Full phase completion, Admin/mobile responsive and role-based E2E, production code parity, provider integrations, migration/rollback rehearsal and final release review remain. |
+
+## V06 B02 continuation — 2026-12-27
+
+- Preserved the five B01 modified files and added a customer branch-assignment security check in `src/index.ts`.
+- A customer account with a stale or cross-tenant stored `branchId` now receives `BRANCH_SCOPE_INVALID` instead of silently entering that branch's catalog scope.
+- Added regression coverage for both rejection and valid assigned-branch fallback in `test/serviceability-proof.test.mjs`.
+- Verification: `npm.cmd run build` passed; focused serviceability/branch-security tests passed 2/2.
+- No production data, Git remote, or deployment was changed.
+- Socket.IO customer handshakes now reject a supplied branch from a different stored tenant (`BRANCH_SCOPE_INVALID`); serviceability remains the authority for public location changes.
+- B02 remains PARTIAL because the complete relationship matrix, raw-operation review, export/retention/offboarding controls, and production index verification are still open.
+
+## V06 B03 continuation — 2026-12-27
+
+- Added durable catalog deletion tombstones in `CatalogChange` (`src/models.ts`, `src/lib/catalogChanges.ts`). The stored field is `collectionName` to avoid Mongoose reserved-path behavior.
+- Restaurant, menu, category, product, banner, and combo-offer admin deletes record the tenant, branch, service, record ID, event, and timestamp before the response completes.
+- Sync delta responses now return `deletesSupported: true` and scoped deletion IDs after the caller's cursor. Tenant-wide tombstones are visible to the selected branch; other tenants remain excluded.
+- Verification: TypeScript typecheck passed; the full isolated suite passed 83/83 before the reserved-path rename, and `git diff --check` passed after the rename. No production database, Git remote, or deployment was changed.
+- Added a regression test in `test/serviceability-proof.test.mjs` proving that a deletion tombstone preserves tenant, branch, normalized service, collection name, record ID, and event.
+- B03 remains PARTIAL because soft deletes and other catalog mutation paths still need explicit tombstone coverage, plus an HTTP sync-delta deletion integration test and live ownership classification.
+
+## V06 completion status — 2026-12-27
+
+- The V06 B02/B03 changes in this workspace are implemented and type-safe, but the full B02–B10 program is not complete. The remaining checkpoints require provider credentials, deployment infrastructure, migration rehearsal, and additional application code; they are not marked PASS without evidence.
+- A full-suite rerun was attempted twice. The test runner could not start because Windows returned `TS5033/EPERM` while rewriting files under `dist/`; this is an environment file-lock issue, not a reported TypeScript diagnostic. The last completed isolated suite before that lock passed 83/83 tests.
 
 ## Progress update rules
 

@@ -135,12 +135,12 @@ async function eligiblePartnersNear(latitude: number, longitude: number, radiusK
     .map((partner: any) => {
       const distanceKm = Math.round((partner.distanceMeters / 1000) * 100) / 100;
       const rating = ratingSummaries.get(String(partner._id))?.rating ?? 0;
-      return scorePartner({ ...partner, partnerRating: rating, currentLatitude: partner.currentLatitude, currentLongitude: partner.currentLongitude }, latitude, longitude, radiusKm, distanceKm, automation);
+      return scorePartner({ ...partner, partnerRating: rating, currentLatitude: partner.currentLatitude, currentLongitude: partner.currentLongitude }, radiusKm, distanceKm, automation);
     })
     .sort((a, b) => b.score - a.score);
 }
 
-function scorePartner(partner: any, latitude: number, longitude: number, radiusKm: number, distanceKm: number, settings: AutomationSettings): ScoredPartner {
+function scorePartner(partner: any, radiusKm: number, distanceKm: number, settings: AutomationSettings): ScoredPartner {
   const etaToStoreMinutes = Math.round((distanceKm / settings.dispatch.averageCitySpeedKmph) * 60);
   const now = Date.now();
   const idleMinutes = partner.partnerLastAssignedAt ? Math.max(0, (now - new Date(partner.partnerLastAssignedAt).getTime()) / 60_000) : 60;

@@ -7,7 +7,7 @@ import { haversineKm, isValidCoordinate } from "../lib/geo.js";
 import { geocodeAddress } from "../lib/geocode.js";
 import { autocompletePlaces, drivingDistanceKm, getDirections, getPlaceDetails } from "../lib/googlePlaces.js";
 import { getOSRMDirections } from "../lib/osrm.js";
-import { getCurrentBusinessConfig, getPricingSnapshot, getPricingSnapshotForVendor, getServicePricing, isServiceEnabled } from "../lib/pricingSettings.js";
+import { getPricingSnapshot, getPricingSnapshotForVendor, getServicePricing, isServiceEnabled } from "../lib/pricingSettings.js";
 import { calculateDistanceDeliveryFee } from "../lib/pricing.js";
 import {
   applyRideCouponFare,
