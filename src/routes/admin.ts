@@ -1957,12 +1957,13 @@ adminRouter.post("/service-orders/place", async (req: AuthedRequest, res) => {
     }
     const seq = await nextSequence("serviceOrderNumber");
     const reference = `GOO-${service === "Bike Taxi" ? "RIDE" : service === "Parcel" ? "PCL" : "ST"}-${new Date().getFullYear()}-${String(seq).padStart(6, "0")}`;
-    const order = await ServiceOrder.create({ tenantId, branchId: branch._id, reference, service, vendorId, vendorName, customerId: customer._id, customerName: customer.name, status: "READY_FOR_PICKUP", total: Math.round(total), paymentMethod, paymentStatus: paymentMethod === "COD" ? "NOT_APPLICABLE" : "PAID", details });
+    const storeService = ["Grocery", "Vegetables", "Mart", "Medicine", "Meat"].includes(service);
+    const order = await ServiceOrder.create({ tenantId, branchId: branch._id, reference, service, vendorId, vendorName, customerId: customer._id, customerName: customer.name, status: storeService ? "PLACED" : "READY_FOR_PICKUP", total: Math.round(total), paymentMethod, paymentStatus: paymentMethod === "COD" ? "NOT_APPLICABLE" : "PAID", details });
     await audit(req, "service_order.phone_place", "service_order", String(order._id), null, { reference, service, total });
-    if (body.partnerId) {
+    if (body.partnerId && !storeService) {
       const partner: any = await User.findOne({ _id: body.partnerId, role: "DELIVERY_PARTNER" });
       if (partner) await adminAssignPartner(String(order._id), partner, req.user!._id);
-    } else await broadcastDeliveryOffer(order._id);
+    } else if (!storeService) await broadcastDeliveryOffer(order._id);
     res.json(ok({ order: order.toObject(), customer: { id: String(customer._id), name: customer.name, phone: customer.phone ?? null, created: customerCreated } }, `${service} phone order placed`));
   } catch (e: any) {
     if (e?.code && e?.status) return res.status(e.status).json(fail(e.code, e.message));
@@ -1977,7 +1978,7 @@ adminRouter.post("/service-orders/:id/assign-partner", async (req: AuthedRequest
 
     const job: any = await ServiceOrder.findById(req.params.id).lean();
     if (!job) return res.status(404).json(fail("SERVICE_ORDER_NOT_FOUND", "Bike Taxi or Parcel request not found."));
-    if (!["Bike Taxi", "Parcel"].includes(job.service)) return res.status(400).json(fail("INVALID_SERVICE", "Manual rider assignment is only available for Bike Taxi and Parcel."));
+    if (!["Food", "Grocery", "Vegetables", "Mart", "Medicine", "Meat", "Bike Taxi", "Parcel"].includes(job.service)) return res.status(400).json(fail("INVALID_SERVICE", "This service cannot be assigned to a delivery partner."));
     if (["DELIVERED", "COMPLETED", "CANCELLED_BY_ADMIN", "CANCELLED_BY_CUSTOMER", "AUTO_CANCELLED"].includes(job.status)) return res.status(409).json(fail("SERVICE_ORDER_FINISHED", "This request is already finished."));
     if (job.partnerId) return res.status(409).json(fail("SERVICE_ORDER_ALREADY_ASSIGNED", "A delivery partner has already accepted this request."));
     if (job.status !== "READY_FOR_PICKUP") return res.status(409).json(fail("SERVICE_ORDER_NOT_READY", "This request is not waiting for a rider."));
@@ -1985,7 +1986,7 @@ adminRouter.post("/service-orders/:id/assign-partner", async (req: AuthedRequest
     const [automation] = await Promise.all([getAutomationSettings()]);
     const reservation = await withPartnerCapacityLock(partnerId, async (partner) => {
       const workload = await getPartnerWorkload(partnerId);
-      const capacityType = job.service === "Parcel" ? "PARCEL" : "RIDE";
+      const capacityType = job.service === "Parcel" ? "PARCEL" : job.service === "Bike Taxi" ? "RIDE" : "FOOD";
       if (!hasPartnerCapacity(workload, capacityType, automation.dispatch.maxConcurrentFoodOrders)) return { kind: "capacity" as const };
       const assigned = await ServiceOrder.findOneAndUpdate(
         { _id: job._id, service: job.service, partnerId: null, status: "READY_FOR_PICKUP" },
@@ -2015,14 +2016,14 @@ adminRouter.post("/service-orders/:id/reassign-partner", async (req: AuthedReque
     if (!partnerId) return res.status(400).json(fail("PARTNER_REQUIRED", "Choose the replacement delivery partner."));
     const job: any = await ServiceOrder.findById(req.params.id).lean();
     if (!job) return res.status(404).json(fail("SERVICE_ORDER_NOT_FOUND", "Ride or parcel request not found."));
-    if (!["Bike Taxi", "Parcel"].includes(job.service)) return res.status(400).json(fail("INVALID_SERVICE", "Only ride and parcel requests can be reassigned here."));
+    if (!["Food", "Grocery", "Vegetables", "Mart", "Medicine", "Meat", "Bike Taxi", "Parcel"].includes(job.service)) return res.status(400).json(fail("INVALID_SERVICE", "This service cannot be reassigned here."));
     if (["DELIVERED", "COMPLETED", "CANCELLED_BY_ADMIN", "CANCELLED_BY_CUSTOMER", "AUTO_CANCELLED"].includes(job.status)) return res.status(409).json(fail("SERVICE_ORDER_FINISHED", "This request is already finished."));
     if (!job.partnerId) return res.status(409).json(fail("SERVICE_ORDER_UNASSIGNED", "This request has no current partner; use Assign partner instead."));
     if (String(job.partnerId) === partnerId) return res.status(400).json(fail("SAME_PARTNER", "Choose a different partner."));
 
     const reservation = await withPartnerCapacityLock(partnerId, async (partner) => {
       const workload = await getPartnerWorkload(partnerId);
-      const type = job.service === "Parcel" ? "PARCEL" : "RIDE";
+      const type = job.service === "Parcel" ? "PARCEL" : job.service === "Bike Taxi" ? "RIDE" : "FOOD";
       const automation = await getAutomationSettings();
       if (!hasPartnerCapacity(workload, type, automation.dispatch.maxConcurrentFoodOrders)) return { kind: "capacity" as const };
       const reassigned = await ServiceOrder.findOneAndUpdate(

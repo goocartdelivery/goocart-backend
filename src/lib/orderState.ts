@@ -56,15 +56,18 @@ const TRANSITIONS: Record<string, Partial<Record<OrderStatus, OrderStatus[]>>> =
     READY_FOR_PICKUP: ["CANCELLED_BY_CUSTOMER"],
   },
   admin: {
-    PLACED: ["CANCELLED_BY_ADMIN", "VENDOR_ACCEPTED"],
+    // Admin/operations can perform the same vendor and dispatch actions as
+    // the vendor/partner apps when a branch needs an intervention. Assignment
+    // itself still goes through the guarded assign-partner endpoint.
+    PLACED: ["CANCELLED_BY_ADMIN", "VENDOR_ACCEPTED", "VENDOR_REJECTED"],
     VENDOR_ACCEPTED: ["CANCELLED_BY_ADMIN", "PREPARING"],
     PREPARING: ["CANCELLED_BY_ADMIN", "READY_FOR_PICKUP"],
     READY_FOR_PICKUP: ["CANCELLED_BY_ADMIN"],
-    DELIVERY_PARTNER_ASSIGNED: ["CANCELLED_BY_ADMIN"],
-    GOING_TO_VENDOR: ["CANCELLED_BY_ADMIN"],
-    ARRIVED_AT_VENDOR: ["CANCELLED_BY_ADMIN"],
-    PICKED_UP: ["CANCELLED_BY_ADMIN"],
-    ON_THE_WAY: ["CANCELLED_BY_ADMIN"],
+    DELIVERY_PARTNER_ASSIGNED: ["CANCELLED_BY_ADMIN", "GOING_TO_VENDOR"],
+    GOING_TO_VENDOR: ["CANCELLED_BY_ADMIN", "ARRIVED_AT_VENDOR"],
+    ARRIVED_AT_VENDOR: ["CANCELLED_BY_ADMIN", "PICKED_UP"],
+    PICKED_UP: ["CANCELLED_BY_ADMIN", "ON_THE_WAY"],
+    ON_THE_WAY: ["CANCELLED_BY_ADMIN", "ARRIVED"],
     ARRIVED: ["CANCELLED_BY_ADMIN", "DELIVERED"],
   },
 };

@@ -65,6 +65,7 @@ async function audit(user: any, action: string, entityType: string, entityId: st
  */
 function foodOrderToLegacy(o: any, viewer: any) {
   const seesOtp = String(viewer._id) === String(o.customerId);
+  const seesOpsOtp = seesOtp || canAdmin(viewer) || canTelecaller(viewer);
   const requiredCodeStep = canPartner(viewer)
     ? o.status === "ARRIVED_AT_VENDOR" ? "PICKUP" : o.status === "ARRIVED" ? "DELIVERY" : null
     : null;
@@ -86,6 +87,7 @@ function foodOrderToLegacy(o: any, viewer: any) {
       items: (o.items ?? []).map((i: any) => ({ name: i.variant ? `${i.name} (${i.variant.name})` : i.name, qty: i.quantity })),
       address: [addr.line1, addr.city].filter(Boolean).join(", ") || "Customer address",
       ...(seesOtp ? { verificationCode: o.deliveryOtp } : {}),
+      ...(seesOpsOtp ? { pickupOtp: o.pickupOtp, deliveryOtp: o.deliveryOtp } : {}),
     },
     created_at: o.createdAt,
     updated_at: o.updatedAt,
@@ -94,7 +96,7 @@ function foodOrderToLegacy(o: any, viewer: any) {
 }
 
 function serviceOrderToLegacy(o: any, viewer: any) {
-  const seesOtp = String(viewer._id) === String(o.customerId);
+  const seesOtp = String(viewer._id) === String(o.customerId) || canAdmin(viewer) || canTelecaller(viewer);
   const requiredCodeStep = canPartner(viewer)
     ? o.service === "Parcel"
       ? o.status === "PARTNER_ASSIGNED" ? "PICKUP" : o.status === "IN_TRANSIT" ? "DELIVERY" : o.status === "RETURNING" ? "RETURN" : null
@@ -627,7 +629,9 @@ portalRouter.post("/", requireAuth, async (req: AuthedRequest, res) => {
             vendorName: lines[0].product.vendorName,
             customerId: user._id,
             customerName: user.name,
-            status: "READY_FOR_PICKUP",
+            // Store orders follow the vendor acceptance/preparation flow;
+            // rides and parcels begin at the pickup queue instead.
+            status: ["Grocery", "Vegetables", "Mart", "Medicine", "Meat"].includes(service) ? "PLACED" : "READY_FOR_PICKUP",
             total,
             details: {
               items: lines.map((l) => ({ name: l.product.name, qty: l.qty, price: l.product.price })),
@@ -704,7 +708,23 @@ async function transitionDoc(
   group: string | null,
 ): Promise<TransitionResult> {
   if (!group) return { ok: false, status: 403, code: "FORBIDDEN", message: "This order is outside your scope" };
-  if (!canTransition(group, from as OrderStatus, to)) {
+  // Bike Taxi and Parcel use the ServiceOrder state machine. Admins need the
+  // same operational controls as the partner app for branch interventions;
+  // assignment remains separately guarded by the assign-partner endpoint.
+  const service = Model === ServiceOrder ? String(doc.service) : "";
+  const serviceTransitions: Record<string, Record<string, string[]>> = {
+    "Bike Taxi": {
+      PARTNER_ASSIGNED: ["ARRIVING"], ARRIVING: ["IN_PROGRESS"], IN_PROGRESS: ["COMPLETED"],
+    },
+    Parcel: {
+      PARTNER_ASSIGNED: ["PICKED_UP"], PICKED_UP: ["IN_TRANSIT"], IN_TRANSIT: ["DELIVERED", "DELIVERY_FAILED"],
+      DELIVERY_FAILED: ["IN_TRANSIT", "RETURNING"], RETURNING: ["RETURNED"],
+    },
+  };
+  const serviceAllowed = group === "admin" && Model === ServiceOrder
+    ? (serviceTransitions[service]?.[from] ?? []).includes(String(to))
+    : canTransition(group, from as OrderStatus, to);
+  if (!serviceAllowed) {
     return { ok: false, status: 409, code: "INVALID_TRANSITION", message: `${from} cannot move to ${to}` };
   }
 
@@ -781,6 +801,8 @@ async function transitionDoc(
   }
   if (Model === Order) {
     update.$push = { statusHistory: { status: to, actorId: user._id, actorRole: user.role, at: new Date() } };
+  } else if (group === "admin") {
+    update.$push = { "details.statusHistory": { from, to, at: new Date(), actor: user._id, actorRole: user.role } };
   }
 
   // Guarded on the prior status so two partners racing cannot both win.
