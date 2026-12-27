@@ -7,7 +7,10 @@ import { seedActiveFranchise, scopedRestaurantFields } from "./franchise-fixture
 // a Vendor App login — this is the fix for "vendors adding is live but
 // can't add menu items and products".
 test("admin can create, edit, and delete menu items and legacy products directly", async (t) => {
-  const mongo = await MongoMemoryServer.create({ instance: { launchTimeout: 30_000 } });
+  // The full serial suite can have several MongoDB child processes shutting
+  // down immediately before this test. Give the next instance enough time to
+  // start instead of turning a healthy test into a flaky timeout.
+  const mongo = await MongoMemoryServer.create({ instance: { launchTimeout: 120_000 } });
   process.env.MONGODB_URI = mongo.getUri();
   process.env.MONGODB_DB = "goocart-admin-menu-test";
   process.env.AWS_LAMBDA_FUNCTION_NAME = "test";
@@ -28,7 +31,7 @@ test("admin can create, edit, and delete menu items and legacy products directly
   t.after(async () => {
     await new Promise((resolve) => server.close(resolve));
     await disconnectDb();
-    await mongo.stop();
+    await mongo.stop({ force: true });
   });
 
   async function request(path, { token, method = "GET", body } = {}) {

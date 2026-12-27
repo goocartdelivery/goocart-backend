@@ -43,7 +43,11 @@ test("admin can onboard a vendor and a delivery partner with the new fields, and
     globalThis.fetch = realFetch;
     await new Promise((resolve) => server.close(resolve));
     await disconnectDb();
-    await mongo.stop();
+    // mongodb-memory-server can leave the child process in a half-closed
+    // state on Windows/CI after the HTTP server has already been closed.
+    // Force cleanup here so a passing onboarding test is not reported as a
+    // suite failure during teardown.
+    await mongo.stop({ force: true });
   });
 
   async function request(path, { token, method = "GET", body } = {}) {

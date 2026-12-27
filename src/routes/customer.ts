@@ -376,8 +376,15 @@ const serviceOrderDTO = (o: any, partnerMap?: Map<string, any>) => {
 customerRouter.get("/services", async (_req, res) => {
   try {
     const [configs, pricing] = await Promise.all([ServiceConfig.find().lean(), PricingRule.find().lean()]);
-    const services = await Promise.all(Object.entries(SERVICE_NAMES).map(async ([key, name]) => ({ key, name, enabled: await isServiceEnabled(name, (configs as any[]).find((row) => row._id === name)?.enabled !== false) })));
     const pricingRows = await Promise.all((pricing as any[]).map(async (row) => ({ ...row, ...(await getServicePricing(row._id) ?? {}) })));
+    const configuredFareServices = new Set(
+      (await Promise.all(["Bike Taxi", "Parcel"].map(async (name) => (await getServicePricing(name)) ? name : null))).filter(Boolean),
+    );
+    const services = await Promise.all(Object.entries(SERVICE_NAMES).map(async ([key, name]) => {
+      const platformEnabled = (configs as any[]).find((row) => row._id === name)?.enabled !== false;
+      const fareConfigured = !["Bike Taxi", "Parcel"].includes(name) || configuredFareServices.has(name);
+      return { key, name, enabled: fareConfigured && await isServiceEnabled(name, platformEnabled), pricingConfigured: fareConfigured };
+    }));
     res.json(ok({
       services,
       pricing: pricingRows.map((row) => ({ service: row._id, baseFare: row.baseFare, perKm: row.perKm, platformFee: row.platformFee, partnerPayoutPercent: row.partnerPayoutPercent ?? 80, ...(row._id === "Bike Taxi" ? { firstRidePromoEnabled: row.firstRidePromoEnabled !== false, firstRidePromoTotal: row.firstRidePromoTotal ?? 9, firstRidePromoMaxKm: row.firstRidePromoMaxKm ?? 3 } : {}) })),
