@@ -150,6 +150,15 @@ app.use(async (req: any, res, next) => {
       if (!selected) return res.status(403).json(fail("BRANCH_SCOPE_FORBIDDEN", "This branch is not part of your franchise."));
       selectedBranchIds = [String(selected._id)];
     }
+    // A single-branch franchise has an unambiguous working scope. Resolve it
+    // server-side as a compatibility fallback for older Admin bundles or
+    // reverse proxies that do not forward x-goocart-branch yet. Do not make
+    // this fallback for multi-branch franchises, where explicit selection is
+    // required to prevent cross-branch order access.
+    if (user.role === "FRANCHISE_ADMIN" && !selectedBranchIds) {
+      const onlyBranches: any[] = await Branch.find({ tenantId: user.tenantId, status: "ACTIVE" }, { _id: 1 }).limit(2).lean();
+      if (onlyBranches.length === 1) selectedBranchIds = [String(onlyBranches[0]._id)];
+    }
     const roleBranches = user.role === "BRANCH_ADMIN"
       ? (selectedBranchIds ?? assigned)
       : user.role === "CUSTOMER"
