@@ -12,6 +12,7 @@ import { AuditLog } from "../models.js";
 import { notifyUser } from "../lib/push.js";
 import { releaseReservationsInSession, reserveLinesInSession } from "../lib/inventory.js";
 import { Reservation } from "../models.js";
+import { assertCouponEligible, computeAmountDiscount, CouponError, loadActiveCoupon } from "../lib/coupons.js";
 
 export const fresh365Router = Router();
 const adminOnly = requireRole((u) => canAdmin(u) || ["FRANCHISE_ADMIN", "BRANCH_ADMIN"].includes(u.role), "Fresh365 Admin access required");
@@ -205,7 +206,39 @@ fresh365Router.get("/admin/subscriptions", requireAuth, adminOnly, async (req: A
     Fresh365Subscription.find(filter).sort({ createdAt: -1 }).skip((page - 1) * limit).limit(limit).lean(),
     Fresh365Subscription.countDocuments(filter),
   ]);
-  res.json(ok({ subscriptions: items, pagination: { page, limit, total, pages: Math.ceil(total / limit) } }));
+  const customers = await User.find({ _id: { $in: items.map((item: any) => item.customerId) } })
+    .select("name email phone")
+    .lean();
+  const customerById = new Map(customers.map((customer: any) => [String(customer._id), customer]));
+  res.json(ok({
+    subscriptions: items.map((item: any) => ({ ...item, customer: customerById.get(String(item.customerId)) ?? null })),
+    pagination: { page, limit, total, pages: Math.ceil(total / limit) },
+  }));
+});
+
+// Fresh365 has a separate operational order stream. Each delivery is one
+// fulfilment order, enriched with its subscription and customer contact so
+// Admin does not need to join records manually or mix these with food orders.
+fresh365Router.get("/admin/orders", requireAuth, adminOnly, async (req: AuthedRequest, res) => {
+  const tenantId = tenantFor(req); if (!tenantId) return res.status(400).json(fail("TENANT_REQUIRED", "Fresh365 requires a franchise scope."));
+  const page = Math.max(1, Number(req.query.page) || 1); const limit = Math.min(100, Math.max(1, Number(req.query.limit) || 25));
+  const filter: any = { tenantId };
+  for (const key of ["status", "branchId", "partnerId"]) if (req.query[key]) filter[key] = String(req.query[key]);
+  const [deliveries, total] = await Promise.all([
+    Fresh365Delivery.find(filter).sort({ deliveryDate: -1, createdAt: -1 }).skip((page - 1) * limit).limit(limit).lean(),
+    Fresh365Delivery.countDocuments(filter),
+  ]);
+  const subscriptionIds = deliveries.map((delivery: any) => delivery.subscriptionId);
+  const subscriptions = await Fresh365Subscription.find({ _id: { $in: subscriptionIds }, tenantId }).select("customerId planSnapshot status").lean();
+  const customerIds = subscriptions.map((subscription: any) => subscription.customerId);
+  const customers = await User.find({ _id: { $in: customerIds } }).select("name email phone").lean();
+  const subscriptionsById = new Map(subscriptions.map((subscription: any) => [String(subscription._id), subscription]));
+  const customersById = new Map(customers.map((customer: any) => [String(customer._id), customer]));
+  const orders = deliveries.map((delivery: any) => {
+    const subscription: any = subscriptionsById.get(String(delivery.subscriptionId));
+    return { ...delivery, subscription, customer: subscription ? customersById.get(String(subscription.customerId)) ?? null : null };
+  });
+  res.json(ok({ orders, pagination: { page, limit, total, pages: Math.ceil(total / limit) } }));
 });
 
 fresh365Router.get("/admin/subscriptions/:id", requireAuth, adminOnly, async (req: AuthedRequest, res) => {
@@ -264,10 +297,34 @@ fresh365Router.post("/subscriptions", requireAuth, async (req: AuthedRequest, re
   const previous = await Fresh365Subscription.findOne({ customerId: req.user!._id, idempotencyKey: key }).lean(); if (previous) return res.json(ok({ subscription: previous, paymentRequired: previous.status === "PENDING_PAYMENT" }, "Subscription request already exists"));
   const plan: any = await Fresh365PlanVersion.findOne({ _id: planVersionId, tenantId, lifecycle: "PUBLISHED", active: true }).lean(); if (!plan) return res.status(404).json(fail("PLAN_NOT_FOUND", "Published Fresh365 plan not found."));
   const resolved = await resolveFresh365Branch(tenantId, req.body?.address, req.body?.branchId); if (!resolved) return res.status(409).json(fail("OUT_OF_ZONE", "Fresh365 is not available at this address."));
+  let freeCoupon: any = null;
+  if (req.body?.couponCode) {
+    try {
+      freeCoupon = await loadActiveCoupon(String(req.body.couponCode));
+      if (freeCoupon.tenantId && freeCoupon.tenantId !== tenantId) throw new CouponError("COUPON_NOT_APPLICABLE", "This coupon is not valid for this franchise.");
+      await assertCouponEligible(freeCoupon, { service: "Fresh365", userId: String(req.user!._id), subtotal: Number(plan.pricePaise) / 100 });
+    } catch (error) {
+      if (error instanceof CouponError) return res.status(error.status).json(fail(error.code, error.message));
+      throw error;
+    }
+  }
   const members = Array.isArray(req.body?.members) ? req.body.members : []; if (members.length > Number(plan.memberLimit)) return res.status(409).json(fail("MEMBER_LIMIT", "Too many family members for this package."));
-  const subscription = await Fresh365Subscription.create({ tenantId, branchId: resolved.branch._id, customerId: req.user!._id, planVersionId: plan._id, planSnapshot: plan, quoteSnapshot: { amountPaise: plan.pricePaise, currency: "INR" }, deliveryAddress: req.body.address, idempotencyKey: key, status: "PENDING_PAYMENT" });
-  for (const member of members) await Fresh365Member.create({ tenantId, subscriptionId: subscription._id, customerId: req.user!._id, name: String(member.name ?? "").trim(), phone: member.phone ?? null, email: member.email ?? null, status: "PENDING" });
-  res.status(201).json(ok({ subscription, paymentRequired: true }, "Fresh365 subscription created; verified payment is required"));
+  const now = new Date();
+  const originalAmountPaise = Number(plan.pricePaise);
+  const discountPaise = freeCoupon
+    ? freeCoupon.type === "FREE_SUBSCRIPTION"
+      ? originalAmountPaise
+      : Math.min(originalAmountPaise, Math.round(computeAmountDiscount(freeCoupon, originalAmountPaise / 100) * 100))
+    : 0;
+  const amountPaise = Math.max(0, originalAmountPaise - discountPaise);
+  const noPayment = amountPaise === 0;
+  const subscription = await Fresh365Subscription.create({ tenantId, branchId: resolved.branch._id, customerId: req.user!._id, planVersionId: plan._id, planSnapshot: plan, quoteSnapshot: { amountPaise, originalAmountPaise, discountPaise, currency: "INR", couponCode: freeCoupon?.code ?? null }, deliveryAddress: req.body.address, idempotencyKey: key, status: noPayment ? "ACTIVE" : "PENDING_PAYMENT", ...(noPayment ? { startsAt: now, endsAt: addDays(now, Number(plan.validityDays)), activatedAt: now } : {}) });
+  for (const member of members) await Fresh365Member.create({ tenantId, subscriptionId: subscription._id, customerId: req.user!._id, name: String(member.name ?? "").trim(), phone: member.phone ?? null, email: member.email ?? null, status: noPayment ? "ACTIVE" : "PENDING" });
+  if (noPayment) {
+    await createPeriods(subscription);
+    await Fresh365LedgerEntry.create({ tenantId, subscriptionId: subscription._id, customerId: req.user!._id, type: "ACTIVATION", amountPaise: 0, metadata: { couponCode: freeCoupon?.code ?? null, originalAmountPaise, discountPaise } });
+  }
+  res.status(201).json(ok({ subscription, paymentRequired: !noPayment, coupon: freeCoupon ? { code: freeCoupon.code, type: freeCoupon.type, discountPaise } : null }, noPayment ? "Fresh365 subscription activated with coupon" : "Fresh365 subscription created; verified payment is required"));
 });
 
 fresh365Router.get("/subscriptions/me", requireAuth, async (req: AuthedRequest, res) => {
@@ -361,6 +418,14 @@ fresh365Router.post("/members", requireAuth, async (req: AuthedRequest, res) => 
   if (count >= Number(subscription.planSnapshot?.memberLimit ?? 1)) return res.status(409).json(fail("MEMBER_LIMIT", "This Fresh365 plan has reached its member limit."));
   const member = await Fresh365Member.create({ ...req.body, tenantId: subscription.tenantId, subscriptionId: subscription._id, customerId: req.user!._id });
   res.status(201).json(ok({ member }));
+});
+
+// Admin plan directory includes drafts and archived versions. The customer
+// `/plans` route above intentionally exposes published versions only.
+fresh365Router.get("/admin/plans", requireAuth, adminOnly, async (req: AuthedRequest, res) => {
+  const tenantId = tenantFor(req); if (!tenantId) return res.status(400).json(fail("TENANT_REQUIRED", "Fresh365 requires a franchise scope."));
+  const plans = await Fresh365PlanVersion.find({ tenantId }).sort({ code: 1, version: -1 }).lean();
+  res.json(ok({ plans }));
 });
 
 // Versioned plan lifecycle and the customer-facing Fresh365 engine.
