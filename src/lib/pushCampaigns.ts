@@ -1,5 +1,6 @@
 import { Expo, type ExpoPushMessage } from "expo-server-sdk";
 import { Branch, Tenant, DeviceToken, Notification, Order, ServiceOrder, PushCampaign, User } from "../models.js";
+import { sendExpoMessagesSafely } from "./push.js";
 
 const expo = new Expo();
 const batchSize = 100;
@@ -73,7 +74,11 @@ export async function sendPushCampaign(campaignId: unknown, alreadyClaimed = fal
     const tokens = userIds.length
       ? await DeviceToken.find({ userId: { $in: userIds }, appType: campaign.appType ?? "customer", active: { $ne: false } }).lean()
       : [];
-    const valid = tokens.filter((token) => Expo.isExpoPushToken(token.token));
+    const valid = [...new Map(
+      tokens
+        .filter((token) => Expo.isExpoPushToken(token.token))
+        .map((token) => [token.token, token]),
+    ).values()];
     const data = {
       type: "PROMOTIONAL_CAMPAIGN",
       campaignId: String(campaign._id),
@@ -98,7 +103,7 @@ export async function sendPushCampaign(campaignId: unknown, alreadyClaimed = fal
         ...(campaign.imageUrl ? { richContent: { image: campaign.imageUrl } } : {}),
       } as ExpoPushMessage));
       if (process.env.GOOCART_QA === "1") throw new Error("External push disabled during QA");
-      const tickets = await expo.sendPushNotificationsAsync(messages);
+      const tickets = await sendExpoMessagesSafely(messages);
       for (const ticket of tickets) ticket.status === "ok" ? accepted++ : failed++;
     }
 
