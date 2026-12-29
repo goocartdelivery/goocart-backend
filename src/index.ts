@@ -45,6 +45,7 @@ import { verifyServiceabilityProof } from "./lib/serviceabilityProof.js";
 import { isBranchOpen } from "./lib/branchSchedule.js";
 import { fresh365Router } from "./routes/fresh365.js";
 import { syncRouter } from "./routes/sync.js";
+import { reviewsRouter, adminReviewsRouter } from "./routes/reviews.js";
 
 dotenv.config();
 // Local secrets can be split from the Atlas connection file. Both files are
@@ -255,9 +256,11 @@ app.use("/api/v1/orders", ordersRouter);
 // Admin web app, and online-status for the Delivery Partner app. Each is
 // gated to its role by requireRole() inside the router itself.
 app.use("/api/v1/vendor", vendorRouter);
+app.use("/api/v1/admin/reviews", adminReviewsRouter);
 app.use("/api/v1/admin", adminRouter);
 app.use("/api/v1/partner", partnerRouter);
 app.use("/api/v1/customer", customerRouter);
+app.use("/api/v1/customer/reviews", reviewsRouter);
 // Personalization lives under the same customer namespace so a single auth
 // context serves both the store/food APIs and the recommendation engine.
 app.use("/api/v1/customer", recommendationsRouter);

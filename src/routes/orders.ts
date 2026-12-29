@@ -726,6 +726,9 @@ ordersRouter.post("/:id/transition", requireAuth, async (req: AuthedRequest, res
 
     emitOrderUpdate(updated, "order:update", { orderId: String(updated._id), status: to, eventType: eventTypeForStatus(to) });
     void sendTransitionPush(updated, to, group);
+    if (to === "DELIVERED") {
+      void notifyUser(updated.customerId, "How was your order?", "Your order was delivered. Tap to rate the products and delivery.", { type: "REVIEW_REMINDER", orderId: String(updated._id) }, "ORDER");
+    }
 
     if (group === "vendor" && to === "VENDOR_ACCEPTED") {
       void notifyNearbyPartnersOrderAccepted(updated.toObject()).catch((error) => console.error("[delivery] partner pre-alert failed", error));

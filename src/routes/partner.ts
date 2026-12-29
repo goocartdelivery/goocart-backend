@@ -1,4 +1,5 @@
 import { Router } from "express";
+import { notifyUser } from "../lib/push.js";
 import { randomInt } from "node:crypto";
 import { Order, PartnerSettlement, ServiceOrder, User } from "../models.js";
 import { requireRole, canPartner, type AuthedRequest } from "../lib/auth.js";
@@ -379,6 +380,9 @@ partnerRouter.post("/service-jobs/:id/status", async (req: AuthedRequest, res) =
       {$set:changes,$push:{"details.statusHistory":{from:job.status,to,at:new Date(),reason,actor:req.user!._id}}},{new:true});
     if(!updated)return res.status(409).json(fail("JOB_CHANGED","Refresh this job before continuing."));
     if (["COMPLETED", "DELIVERED","RETURNED"].includes(to)) await refreshPartnerBusy(req.user!._id);
+    if (to === "DELIVERED" || (job.service === "Bike Taxi" && to === "COMPLETED")) {
+      void notifyUser(updated.customerId, "How was your service?", `Your ${job.service} service is complete. Tap to rate it.`, { type: "REVIEW_REMINDER", orderId: String(updated._id), service: job.service }, "ORDER");
+    }
     res.json(ok({ job: serviceJobDTO(updated.toObject()) }, "Job updated"));
   } catch (e) {
     res.status(500).json(fail("JOB_UPDATE_FAILED", e instanceof Error ? e.message : "Could not update this job"));

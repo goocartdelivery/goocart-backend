@@ -777,6 +777,9 @@ fresh365Router.post("/deliveries/:id/status", requireAuth, async (req: AuthedReq
   await auditFresh365(req, `fresh365.delivery.${next.toLowerCase()}`, delivery._id, delivery.tenantId);
   const messages: Record<string, string> = { CONFIRMED: "Your Fresh365 box is confirmed.", PACKING: "Your Fresh365 box is being packed.", PACKED: "Your Fresh365 box has been packed.", READY_FOR_PICKUP: "Your Fresh365 box is ready for pickup.", ASSIGNED: "Your Fresh365 box has been assigned for delivery.", OUT_FOR_DELIVERY: "Your Fresh365 box is out for delivery.", DELIVERED: "Your Fresh365 box was delivered.", FAILED: "Your Fresh365 delivery needs attention.", REDISPATCH: "Your Fresh365 box will be redelivered." };
   if (messages[next]) await notifyUser(delivery.customerId, "Fresh365 delivery update", messages[next], { type: `FRESH365_DELIVERY_${next}`, deliveryId: String(delivery._id), status: next }, "FRESH365");
+  if (next === "DELIVERED") {
+    void notifyUser(delivery.customerId, "Rate your Fresh365 box", "Your Fresh365 box was delivered. Tell us about your fresh box experience.", { type: "REVIEW_REMINDER", subjectType: "FRESH365_DELIVERY", deliveryId: String(delivery._id) }, "FRESH365");
+  }
   res.json(ok({ delivery }, "Fresh365 delivery updated"));
 });
 

@@ -1766,6 +1766,41 @@ const orderRatingSchema = new Schema(
 );
 orderRatingSchema.index({ orderId: 1, customerId: 1 }, { unique: true });
 
+// Unified verified reviews for catalog products, Fresh365 experiences, and
+// Bike Taxi/Parcel service orders. Existing OrderRating remains unchanged for
+// restaurant and partner stars; this collection is additive and moderated.
+const reviewSchema = new Schema(
+  {
+    tenantId: { type: String, default: null, index: true },
+    branchId: { type: Schema.Types.ObjectId, ref: "Branch", default: null, index: true },
+    subjectType: { type: String, required: true, enum: ["PRODUCT", "FRESH365_DELIVERY", "FRESH365_SUBSCRIPTION", "SERVICE_ORDER"] },
+    subjectId: { type: Schema.Types.ObjectId, required: true, index: true },
+    productId: { type: Schema.Types.ObjectId, ref: "Product", default: null, index: true },
+    service: { type: String, default: null, index: true },
+    vendorId: { type: Schema.Types.ObjectId, ref: "User", default: null, index: true },
+    orderId: { type: Schema.Types.ObjectId, ref: "ServiceOrder", default: null, index: true },
+    customerId: { type: Schema.Types.ObjectId, ref: "User", required: true, index: true },
+    stars: { type: Number, required: true, min: 1, max: 5 },
+    description: { type: String, default: "", maxlength: 2000 },
+    tags: { type: [String], default: [] },
+    photos: { type: [String], default: [] },
+    status: { type: String, enum: ["PENDING", "APPROVED", "REJECTED", "HIDDEN"], default: "PENDING", index: true },
+    helpfulCount: { type: Number, default: 0, min: 0 },
+    helpfulVoterIds: { type: [{ type: Schema.Types.ObjectId, ref: "User" }], default: [] },
+    reportCount: { type: Number, default: 0, min: 0 },
+    reports: { type: [{ customerId: { type: Schema.Types.ObjectId, ref: "User" }, reason: String, createdAt: { type: Date, default: Date.now } }], default: [] },
+    vendorResponse: { type: { text: String, createdAt: Date, vendorId: { type: Schema.Types.ObjectId, ref: "User" } }, default: null, _id: false },
+    moderatedBy: { type: Schema.Types.ObjectId, ref: "User", default: null },
+    moderatedAt: { type: Date, default: null },
+    moderationReason: { type: String, default: "" },
+  },
+  opts,
+);
+reviewSchema.index({ customerId: 1, orderId: 1, subjectType: 1, subjectId: 1 }, { unique: true });
+reviewSchema.index({ tenantId: 1, branchId: 1, subjectType: 1, status: 1, createdAt: -1 });
+reviewSchema.index({ productId: 1, status: 1, createdAt: -1 });
+reviewSchema.index({ vendorId: 1, status: 1, createdAt: -1 });
+
 const supportTicketSchema = new Schema(
   {
     tenantId: { type: String, default: null, index: true },
@@ -2270,7 +2305,7 @@ function installTenantQueryGuard(schema: mongoose.Schema) {
   });
 }
 
-for (const schema of [userSchema, restaurantSchema, foodItemSchema, couponSchema, orderSchema, productSchema, catalogCategorySchema, catalogServiceCategorySchema, bannerSchema, comboOfferSchema, serviceOrderSchema, vendorOfferSchema, pricingRuleSchema, reservationSchema, auditLogSchema, orderRatingSchema, supportTicketSchema, vendorSettlementSchema, partnerSettlementSchema, fresh365PlanVersionSchema, fresh365SubscriptionSchema, fresh365MemberSchema, fresh365BenefitRuleSchema, fresh365EntitlementPeriodSchema, fresh365BenefitCampaignSchema, fresh365BenefitAssignmentSchema, fresh365LedgerEntrySchema, fresh365SelectionSchema, fresh365DeliverySchema, fresh365DeliverySlotSchema, fresh365FulfillmentSchema, fresh365EventSchema, fresh365StoreSchema, fresh365ProductRuleSchema]) {
+for (const schema of [userSchema, restaurantSchema, foodItemSchema, couponSchema, orderSchema, productSchema, catalogCategorySchema, catalogServiceCategorySchema, bannerSchema, comboOfferSchema, serviceOrderSchema, vendorOfferSchema, pricingRuleSchema, reservationSchema, auditLogSchema, orderRatingSchema, reviewSchema, supportTicketSchema, vendorSettlementSchema, partnerSettlementSchema, fresh365PlanVersionSchema, fresh365SubscriptionSchema, fresh365MemberSchema, fresh365BenefitRuleSchema, fresh365EntitlementPeriodSchema, fresh365BenefitCampaignSchema, fresh365BenefitAssignmentSchema, fresh365LedgerEntrySchema, fresh365SelectionSchema, fresh365DeliverySchema, fresh365DeliverySlotSchema, fresh365FulfillmentSchema, fresh365EventSchema, fresh365StoreSchema, fresh365ProductRuleSchema]) {
   installTenantQueryGuard(schema);
 }
 
@@ -2306,6 +2341,7 @@ export const DeviceToken = model("DeviceToken", deviceTokenSchema);
 export const Notification = model("Notification", notificationSchema);
 export const PushCampaign = model("PushCampaign", pushCampaignSchema);
 export const OrderRating = model("OrderRating", orderRatingSchema);
+export const Review = model("Review", reviewSchema);
 export const SupportTicket = model("SupportTicket", supportTicketSchema);
 export const UserSearchHistory = model("UserSearchHistory", userSearchHistorySchema);
 export const UserBehaviorEvent = model("UserBehaviorEvent", userBehaviorEventSchema);
