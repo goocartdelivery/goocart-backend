@@ -28,6 +28,7 @@ export const portalRouter = Router();
 const COMMERCE = ["Food", "Grocery", "Vegetables", "Mart", "Medicine", "Meat"];
 const PARTNER_LOCATION_MAX_AGE_MS = 90_000;
 const SERVICES = [...COMMERCE, "Bike Taxi", "Parcel"];
+const canTenantAdmin = (user: { role?: string }) => user.role === "FRANCHISE_ADMIN" || user.role === "BRANCH_ADMIN";
 
 // Keep the permission vocabulary returned to Admin in one place. The Admin
 // client uses this to hide pages before rendering them; the API remains the
@@ -686,7 +687,7 @@ async function ownerGroupForFood(user: any, o: any): Promise<string | null> {
   if (String(user._id) === String(o.customerId)) return "customer";
   if (canVendor(user) && (await Restaurant.exists({ _id: o.restaurantId, ownerUserId: user._id }))) return "vendor";
   if (canPartner(user) && (!o.partnerId || String(o.partnerId) === String(user._id))) return "partner";
-  if (canAdmin(user) || canTelecaller(user)) return "admin";
+  if (canAdmin(user) || canTenantAdmin(user) || canTelecaller(user)) return "admin";
   return null;
 }
 
@@ -694,7 +695,7 @@ function ownerGroupForService(user: any, o: any): string | null {
   if (String(user._id) === String(o.customerId)) return "customer";
   if (canVendor(user) && String(o.vendorId) === String(user._id)) return "vendor";
   if (canPartner(user) && (!o.partnerId || String(o.partnerId) === String(user._id))) return "partner";
-  if (canAdmin(user) || canTelecaller(user)) return "admin";
+  if (canAdmin(user) || canTenantAdmin(user) || canTelecaller(user)) return "admin";
   return null;
 }
 
