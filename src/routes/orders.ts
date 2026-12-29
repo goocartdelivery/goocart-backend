@@ -624,6 +624,9 @@ const VENDOR_STATUS_PERMISSION: Partial<Record<OrderStatus, string>> = {
 ordersRouter.post("/:id/transition", requireAuth, async (req: AuthedRequest, res) => {
   try {
     const user = req.user!;
+    if (canTenantAdmin(user) && !currentTenantScope()?.branchIds?.length) {
+      return res.status(409).json(fail("BRANCH_CONTEXT_REQUIRED", "Select an authorized branch before changing a live order."));
+    }
     const to = String(req.body?.to ?? "") as OrderStatus;
     const order: any = await Order.findById(req.params.id).catch(() => null);
     if (!order) return res.status(403).json(fail("FORBIDDEN", "This delivery is outside your scope"));
@@ -752,6 +755,9 @@ ordersRouter.post("/:id/transition", requireAuth, async (req: AuthedRequest, res
 ordersRouter.post("/:id/cancel", requireAuth, async (req: AuthedRequest, res) => {
   try {
     const user = req.user!;
+    if (canTenantAdmin(user) && !currentTenantScope()?.branchIds?.length) {
+      return res.status(409).json(fail("BRANCH_CONTEXT_REQUIRED", "Select an authorized branch before cancelling a live order."));
+    }
     const order: any = await Order.findById(req.params.id);
     if (!order) return res.status(404).json(fail("ORDER_NOT_FOUND", "Order not found"));
 
@@ -821,6 +827,9 @@ ordersRouter.post("/:id/cancel", requireAuth, async (req: AuthedRequest, res) =>
 ordersRouter.post("/:id/release-partner", requireAuth, async (req: AuthedRequest, res) => {
   try {
     const user = req.user!;
+    if (canTenantAdmin(user) && !currentTenantScope()?.branchIds?.length) {
+      return res.status(409).json(fail("BRANCH_CONTEXT_REQUIRED", "Select an authorized branch before releasing a live order."));
+    }
     const order: any = await Order.findById(req.params.id).lean();
     if (!order) return res.status(404).json(fail("ORDER_NOT_FOUND", "Order not found"));
     const isOwnJob = canPartner(user) && String(order.partnerId) === String(user._id);

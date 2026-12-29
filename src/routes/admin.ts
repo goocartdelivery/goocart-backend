@@ -35,10 +35,21 @@ import { writeAuditLog } from "../lib/audit.js";
 import { getPartnerWorkload, hasPartnerCapacity, refreshPartnerBusy, withPartnerCapacityLock } from "../lib/partnerCapacity.js";
 import { financialsForVendorOrders, orderDeliveredAt, settlementPeriod, type SettlementFrequency } from "../lib/vendorSettlement.js";
 import { sendPushCampaign } from "../lib/pushCampaigns.js";
-import { runWithAuthorizedCustomerIds } from "../lib/tenantContext.js";
+import { currentTenantScope, runWithAuthorizedCustomerIds } from "../lib/tenantContext.js";
 import { recordCatalogDeletion } from "../lib/catalogChanges.js";
 
 export const adminRouter = Router();
+
+function hasSelectedBranchScope(req: AuthedRequest): boolean {
+  if (!req.user || !["FRANCHISE_ADMIN", "BRANCH_ADMIN"].includes(req.user.role)) return true;
+  return Boolean(currentTenantScope()?.branchIds?.length);
+}
+
+function requireSelectedBranchScope(req: AuthedRequest, res: any): boolean {
+  if (hasSelectedBranchScope(req)) return true;
+  res.status(409).json(fail("BRANCH_CONTEXT_REQUIRED", "Select an authorized branch before viewing or changing live orders."));
+  return false;
+}
 
 /** Paths telecallers may use for phone-order placement (lookups + order ops). */
 function isTelecallerAllowed(method: string, path: string): boolean {
@@ -1446,8 +1457,9 @@ adminRouter.delete("/telecallers/:id", async (req: AuthedRequest, res) => {
 
 // --- Live Orders (spec sections 36-38) --------------------------------------
 
-adminRouter.get("/orders/live", async (_req, res) => {
+adminRouter.get("/orders/live", async (req: AuthedRequest, res) => {
   try {
+    if (!requireSelectedBranchScope(req, res)) return;
     const orders = await Order.find({ status: { $nin: TERMINAL_STATUSES } }).sort({ createdAt: -1 }).limit(300).lean();
     const partnerIds = orders.map((o: any) => o.partnerId).filter(Boolean);
     const partners = partnerIds.length ? await User.find({ _id: { $in: partnerIds } }, { currentLatitude: 1, currentLongitude: 1, locationUpdatedAt: 1 }).lean() : [];
@@ -1485,6 +1497,7 @@ adminRouter.get("/orders/live", async (_req, res) => {
 
 adminRouter.get("/orders/:id/detail", async (req: AuthedRequest, res) => {
   try {
+    if (!requireSelectedBranchScope(req, res)) return;
     const order: any = await Order.findById(req.params.id).lean();
     if (!order) return res.status(404).json(fail("ORDER_NOT_FOUND", "Order not found"));
 
@@ -1874,6 +1887,7 @@ adminRouter.post("/orders/place", async (req: AuthedRequest, res) => {
 
 adminRouter.post("/orders/:id/assign-partner", async (req: AuthedRequest, res) => {
   try {
+    if (!requireSelectedBranchScope(req, res)) return;
     const partnerId = String(req.body?.partnerId ?? "");
     if (!partnerId) return res.status(400).json(fail("PARTNER_REQUIRED", "Choose a delivery partner."));
 
@@ -1973,6 +1987,7 @@ adminRouter.post("/service-orders/place", async (req: AuthedRequest, res) => {
 
 adminRouter.post("/service-orders/:id/assign-partner", async (req: AuthedRequest, res) => {
   try {
+    if (!requireSelectedBranchScope(req, res)) return;
     const partnerId = String(req.body?.partnerId ?? "");
     if (!partnerId) return res.status(400).json(fail("PARTNER_REQUIRED", "Choose a delivery partner."));
 
@@ -2012,6 +2027,7 @@ adminRouter.post("/service-orders/:id/assign-partner", async (req: AuthedRequest
 
 adminRouter.post("/service-orders/:id/reassign-partner", async (req: AuthedRequest, res) => {
   try {
+    if (!requireSelectedBranchScope(req, res)) return;
     const partnerId = String(req.body?.partnerId ?? "");
     if (!partnerId) return res.status(400).json(fail("PARTNER_REQUIRED", "Choose the replacement delivery partner."));
     const job: any = await ServiceOrder.findById(req.params.id).lean();
@@ -2051,6 +2067,7 @@ adminRouter.post("/service-orders/:id/reassign-partner", async (req: AuthedReque
 
 adminRouter.post("/orders/:id/reassign-partner", async (req: AuthedRequest, res) => {
   try {
+    if (!requireSelectedBranchScope(req, res)) return;
     const order: any = await Order.findById(req.params.id).lean();
     if (!order) return res.status(404).json(fail("ORDER_NOT_FOUND", "Order not found"));
     if (TERMINAL_STATUSES.includes(order.status)) return res.status(409).json(fail("ORDER_TERMINAL", "This order is already finished."));

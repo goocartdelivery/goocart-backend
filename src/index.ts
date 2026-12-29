@@ -132,8 +132,26 @@ app.use(async (req: any, res, next) => {
     }
     const assigned = (user.assignedBranchIds ?? []).map((id: unknown) => String(id));
     if (user.role === "BRANCH_ADMIN" && assigned.length === 0) return res.status(403).json(fail("BRANCH_SCOPE_MISSING", "No branches are assigned to this account."));
+    // Franchise admins are tenant-wide by default, but the Admin console can
+    // select a working branch. Honour that server-side selection so every
+    // subsequent model query and mutation (including live orders) is scoped to
+    // the selected branch. Never trust a branch from the client until it has
+    // been verified against the authenticated tenant and branch assignments.
+    const selectedAdminBranch = [
+      req.get("x-goocart-branch"),
+      req.query?.branchId,
+    ].map((value) => String(value ?? "").trim()).find(Boolean) ?? "";
+    let selectedBranchIds: string[] | null = null;
+    if (["FRANCHISE_ADMIN", "BRANCH_ADMIN"].includes(user.role) && selectedAdminBranch) {
+      if (user.role === "BRANCH_ADMIN" && !assigned.includes(selectedAdminBranch)) {
+        return res.status(403).json(fail("BRANCH_SCOPE_FORBIDDEN", "This branch is not assigned to your account."));
+      }
+      const selected = await Branch.findOne({ _id: selectedAdminBranch, tenantId: user.tenantId, status: "ACTIVE" }, { _id: 1 }).lean().catch(() => null);
+      if (!selected) return res.status(403).json(fail("BRANCH_SCOPE_FORBIDDEN", "This branch is not part of your franchise."));
+      selectedBranchIds = [String(selected._id)];
+    }
     const roleBranches = user.role === "BRANCH_ADMIN"
-      ? assigned
+      ? (selectedBranchIds ?? assigned)
       : user.role === "CUSTOMER"
         ? [...new Set([...assigned, ...(user.branchId ? [String(user.branchId)] : [])])]
       : ["VENDOR_OWNER", "VENDOR_MANAGER", "VENDOR_STAFF", "DELIVERY_PARTNER"].includes(user.role)
