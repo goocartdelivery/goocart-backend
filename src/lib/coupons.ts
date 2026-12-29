@@ -1,13 +1,13 @@
 // Shared coupon load + eligibility for food orders, store carts, and rides.
 // Clients may preview discounts; only server-side resolution is authoritative.
 
-import { Coupon, FoodItem, Order, Product, ServiceOrder } from "../models.js";
+import { Coupon, FoodItem, Fresh365Subscription, Order, Product, ServiceOrder } from "../models.js";
 import type { CouponRule } from "./pricing.js";
 
-export const COUPON_SERVICES = ["Food", "Grocery", "Vegetables", "Mart", "Medicine", "Meat", "Bike Taxi", "Parcel"] as const;
+export const COUPON_SERVICES = ["Food", "Grocery", "Vegetables", "Mart", "Medicine", "Meat", "Bike Taxi", "Parcel", "Fresh365"] as const;
 export type CouponService = (typeof COUPON_SERVICES)[number];
 
-export const COUPON_TYPES = ["PERCENT", "FLAT", "FREE_DELIVERY", "FREE_ITEM", "FIXED_FARE"] as const;
+export const COUPON_TYPES = ["PERCENT", "FLAT", "FREE_DELIVERY", "FREE_ITEM", "FIXED_FARE", "FREE_SUBSCRIPTION"] as const;
 export type CouponType = (typeof COUPON_TYPES)[number];
 
 export const STORE_COUPON_SERVICES = new Set<CouponService>(["Grocery", "Vegetables", "Mart", "Medicine", "Meat"]);
@@ -42,6 +42,7 @@ export type CouponDoc = {
   targetRestaurantIds?: unknown[];
   targetFoodItemIds?: unknown[];
   targetProductIds?: unknown[];
+  targetCustomerIds?: unknown[];
   triggerCategoryKeys?: string[];
   giftFoodItemIds?: unknown[];
   giftProductIds?: unknown[];
@@ -49,6 +50,7 @@ export type CouponDoc = {
   giftQuantity?: number;
   giftCategoryKey?: string;
   showOnHome?: boolean;
+  tenantId?: string | null;
 };
 
 export type CartLineContext = {
@@ -93,6 +95,9 @@ async function hasPriorOrder(userId: string, service: CouponService): Promise<bo
   if (RIDE_COUPON_SERVICES.has(service)) {
     return Boolean(await ServiceOrder.exists({ customerId: userId, service }));
   }
+  if (service === "Fresh365") {
+    return Boolean(await Fresh365Subscription.exists({ customerId: userId }));
+  }
   return Boolean(await ServiceOrder.exists({ customerId: userId, service: { $in: [...STORE_COUPON_SERVICES] } }));
 }
 
@@ -135,6 +140,10 @@ export async function assertCouponEligible(doc: CouponDoc, input: EligibilityInp
       throw new CouponError("COUPON_NOT_APPLICABLE", "This offer is only for first-time users.");
     }
   }
+  const targetedCustomers = (doc.targetCustomerIds ?? []).map(String);
+  if (targetedCustomers.length && (!input.userId || !targetedCustomers.includes(String(input.userId)))) {
+    throw new CouponError("COUPON_NOT_APPLICABLE", "This coupon is not assigned to this customer.");
+  }
 
   if (doc.maxDistanceKm != null && Number.isFinite(Number(doc.maxDistanceKm))) {
     const distance = Number(input.distanceKm);
@@ -144,6 +153,11 @@ export async function assertCouponEligible(doc: CouponDoc, input: EligibilityInp
   }
 
   const lines = input.lines ?? [];
+  if (couponService === "Fresh365") {
+    if (!(doc.type === "FREE_SUBSCRIPTION" || doc.type === "PERCENT" || doc.type === "FLAT")) throw new CouponError("COUPON_NOT_APPLICABLE", "This coupon cannot be used on a Fresh365 subscription.");
+    if (Number(doc.minOrder || 0) > 0 && input.subtotal < Number(doc.minOrder)) throw new CouponError("COUPON_NOT_APPLICABLE", `This offer requires a plan value of at least ₹${doc.minOrder}.`);
+    return { eligibleLines: [], eligibleSubtotal: input.subtotal };
+  }
   const eligibleLines = RIDE_COUPON_SERVICES.has(couponService) ? lines : matchingLines(doc, lines, input.restaurantId);
   if (!RIDE_COUPON_SERVICES.has(couponService) && !eligibleLines.length) {
     throw new CouponError("COUPON_NOT_APPLICABLE", "Add an eligible item to use this offer.");
@@ -159,7 +173,7 @@ export async function assertCouponEligible(doc: CouponDoc, input: EligibilityInp
 }
 
 export function toCouponRule(doc: CouponDoc, eligibleSubtotal: number): CouponRule | null {
-  if (doc.type === "FREE_ITEM" || doc.type === "FIXED_FARE") return null;
+  if (doc.type === "FREE_ITEM" || doc.type === "FIXED_FARE" || doc.type === "FREE_SUBSCRIPTION") return null;
   return {
     code: doc.code,
     type: doc.type as CouponRule["type"],

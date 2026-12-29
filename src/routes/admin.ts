@@ -2674,6 +2674,7 @@ const couponDTO = (c: any) => ({
   targetRestaurantIds: (c.targetRestaurantIds ?? []).map(String),
   targetFoodItemIds: (c.targetFoodItemIds ?? []).map(String),
   targetProductIds: (c.targetProductIds ?? []).map(String),
+  targetCustomerIds: (c.targetCustomerIds ?? []).map(String),
   triggerCategoryKeys: c.triggerCategoryKeys ?? [],
   giftFoodItemIds: (c.giftFoodItemIds ?? []).map(String),
   giftProductIds: (c.giftProductIds ?? []).map(String),
@@ -2694,12 +2695,31 @@ async function validateCouponTargets(body: Record<string, unknown>, service: Cou
   const targetRestaurantIds = [...new Set(Array.isArray(body.targetRestaurantIds) ? body.targetRestaurantIds.map(String).filter(Boolean) : [])];
   const targetFoodItemIds = [...new Set(Array.isArray(body.targetFoodItemIds) ? body.targetFoodItemIds.map(String).filter(Boolean) : [])];
   const targetProductIds = [...new Set(Array.isArray(body.targetProductIds) ? body.targetProductIds.map(String).filter(Boolean) : [])];
+  const targetCustomerIds = [...new Set(Array.isArray(body.targetCustomerIds) ? body.targetCustomerIds.map(String).filter(Boolean) : [])];
+  const targetCustomerPhones: string[] = [];
+  if (Array.isArray(body.targetCustomerPhones)) {
+    for (const value of body.targetCustomerPhones) {
+      const normalized = normalizePhoneNumber(String(value));
+      if (!normalized.valid) throw new Error(normalized.error);
+      if (!targetCustomerPhones.includes(normalized.normalized)) targetCustomerPhones.push(normalized.normalized);
+    }
+  }
   const triggerCategoryKeys = [...new Set(Array.isArray(body.triggerCategoryKeys) ? body.triggerCategoryKeys.map((k) => String(k).trim()).filter(Boolean) : [])];
   const giftFoodItemIds = [...new Set(Array.isArray(body.giftFoodItemIds) ? body.giftFoodItemIds.map(String).filter(Boolean) : [])];
   const giftProductIds = [...new Set(Array.isArray(body.giftProductIds) ? body.giftProductIds.map(String).filter(Boolean) : [])];
   const giftLabel = String(body.giftLabel ?? "").trim();
   const giftQuantity = Math.max(1, Math.floor(Number(body.giftQuantity) || 1));
   const giftCategoryKey = String(body.giftCategoryKey ?? "").trim();
+
+  if (targetCustomerPhones.length) {
+    const customers = await User.find({ role: "CUSTOMER", phone: { $in: targetCustomerPhones } }, { _id: 1, phone: 1 }).lean();
+    if (customers.length !== targetCustomerPhones.length) throw new Error("One or more target customer mobile numbers were not found.");
+    targetCustomerIds.push(...customers.map((customer: any) => String(customer._id)));
+  }
+  if (targetCustomerIds.length) {
+    const customers = await User.find({ _id: { $in: targetCustomerIds }, role: "CUSTOMER" }, { _id: 1 }).lean();
+    if (customers.length !== targetCustomerIds.length) throw new Error("One or more target customer IDs were not found.");
+  }
 
   if (service === "Food") {
     const restaurants = targetRestaurantIds.length ? await Restaurant.find({ _id: { $in: targetRestaurantIds } }, { _id: 1 }).lean() : [];
@@ -2736,6 +2756,7 @@ async function validateCouponTargets(body: Record<string, unknown>, service: Cou
     targetRestaurantIds: service === "Food" ? targetRestaurantIds : [],
     targetFoodItemIds: service === "Food" ? targetFoodItemIds : [],
     targetProductIds: STORE_COUPON_SERVICES.has(service) ? targetProductIds : [],
+    targetCustomerIds: [...new Set(targetCustomerIds)],
     triggerCategoryKeys,
     giftFoodItemIds: service === "Food" ? giftFoodItemIds : [],
     giftProductIds: STORE_COUPON_SERVICES.has(service) ? giftProductIds : [],
@@ -2747,8 +2768,10 @@ async function validateCouponTargets(body: Record<string, unknown>, service: Cou
 
 function validateCouponTypeForService(type: string, service: CouponService) {
   if (!(COUPON_TYPES as readonly string[]).includes(type)) {
-    throw new Error("Type must be PERCENT, FLAT, FREE_DELIVERY, FREE_ITEM or FIXED_FARE.");
+    throw new Error("Type must be PERCENT, FLAT, FREE_DELIVERY, FREE_ITEM, FIXED_FARE or FREE_SUBSCRIPTION.");
   }
+  if (type === "FREE_SUBSCRIPTION" && service !== "Fresh365") throw new Error("FREE_SUBSCRIPTION coupons are only for Fresh365.");
+  if (service === "Fresh365" && !["FREE_SUBSCRIPTION", "PERCENT", "FLAT"].includes(type)) throw new Error("Fresh365 coupons support FREE_SUBSCRIPTION, PERCENT or FLAT only.");
   if (type === "FIXED_FARE" && !RIDE_COUPON_SERVICES.has(service)) {
     throw new Error("FIXED_FARE coupons are only for Bike Taxi or Parcel.");
   }

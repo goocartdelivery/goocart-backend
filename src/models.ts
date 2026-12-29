@@ -1097,8 +1097,8 @@ const foodItemSchema = new Schema(
 foodItemSchema.index({ name: "text" });
 foodItemSchema.index({ tenantId: 1, branchId: 1, restaurantId: 1, available: 1, bestseller: -1 });
 
-const COUPON_SERVICES = ["Food", "Grocery", "Vegetables", "Mart", "Medicine", "Meat", "Bike Taxi", "Parcel"] as const;
-const COUPON_TYPES = ["PERCENT", "FLAT", "FREE_DELIVERY", "FREE_ITEM", "FIXED_FARE"] as const;
+const COUPON_SERVICES = ["Food", "Grocery", "Vegetables", "Mart", "Medicine", "Meat", "Bike Taxi", "Parcel", "Fresh365"] as const;
+const COUPON_TYPES = ["PERCENT", "FLAT", "FREE_DELIVERY", "FREE_ITEM", "FIXED_FARE", "FREE_SUBSCRIPTION"] as const;
 
 const couponSchema = new Schema(
   {
@@ -1123,6 +1123,7 @@ const couponSchema = new Schema(
     targetRestaurantIds: { type: [Schema.Types.ObjectId], ref: "Restaurant", default: [] },
     targetFoodItemIds: { type: [Schema.Types.ObjectId], ref: "FoodItem", default: [] },
     targetProductIds: { type: [Schema.Types.ObjectId], ref: "Product", default: [] },
+    targetCustomerIds: { type: [Schema.Types.ObjectId], ref: "User", default: [] },
     triggerCategoryKeys: { type: [String], default: [] },
     giftFoodItemIds: { type: [Schema.Types.ObjectId], ref: "FoodItem", default: [] },
     giftProductIds: { type: [Schema.Types.ObjectId], ref: "Product", default: [] },
