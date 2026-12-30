@@ -24,6 +24,7 @@ import { notifyUser, notifyUsers } from "../lib/push.js";
 import { unassignPartner, broadcastDeliveryOffer, adminAssignPartner } from "../lib/delivery.js";
 import { calculateBill } from "../lib/pricing.js";
 import { COUPON_SERVICES, COUPON_TYPES, RIDE_COUPON_SERVICES, STORE_COUPON_SERVICES, type CouponService, type CouponType } from "../lib/coupons.js";
+import { applyRideCouponFare, assertCouponEligible, computeAmountDiscount, loadActiveCoupon, toCouponRule, CouponError } from "../lib/coupons.js";
 import { getPricingSettings, getServicePricing, updatePricingSettings } from "../lib/pricingSettings.js";
 import { getRecSettings, updateRecSettings } from "../lib/recommendations.js";
 import { getAutomationSettings, updateAutomationSettings } from "../lib/automationSettings.js";
@@ -1691,12 +1692,31 @@ adminRouter.post("/orders/place", async (req: AuthedRequest, res) => {
     });
 
     const lines = await priceAdminMenuLines(String(restaurant._id), body.items ?? []);
+    let appliedCoupon: any = null;
+    if (body.couponCode) {
+      try {
+        appliedCoupon = await loadActiveCoupon(String(body.couponCode));
+        const subtotal = lines.reduce((sum: number, line: any) => sum + Number(line.lineTotal || 0), 0);
+        const eligibility = await assertCouponEligible(appliedCoupon, {
+          service: "Food",
+          userId: String(customer._id),
+          subtotal,
+          restaurantId: String(restaurant._id),
+          lines: lines.map((line: any) => ({ id: String(line.foodItemId), lineTotal: Number(line.lineTotal || 0), restaurantId: String(restaurant._id) })),
+        });
+        if (appliedCoupon.type === "FREE_ITEM" || appliedCoupon.type === "FREE_SUBSCRIPTION") throw new CouponError("COUPON_NOT_APPLICABLE", "This coupon cannot be used for a phone food order.");
+        appliedCoupon = { ...appliedCoupon, rule: toCouponRule(appliedCoupon, eligibility.eligibleSubtotal) };
+      } catch (error) {
+        if (error instanceof CouponError) return res.status(error.status).json(fail(error.code, error.message));
+        throw error;
+      }
+    }
     const pricingSettings = await getPricingSettings();
     const phoneOrderDistanceKm = isValidCoordinate(deliveryAddress.latitude, deliveryAddress.longitude)
       && isValidCoordinate(Number(restaurant.latitude), Number(restaurant.longitude))
       ? haversineKm({ latitude: deliveryAddress.latitude, longitude: deliveryAddress.longitude }, { latitude: Number(restaurant.latitude), longitude: Number(restaurant.longitude) })
       : null;
-    const bill = calculateBill(lines, null, Number(body.tip) || 0, pricingSettings, phoneOrderDistanceKm);
+    const bill = calculateBill(lines, appliedCoupon?.rule ?? null, Number(body.tip) || 0, pricingSettings, phoneOrderDistanceKm);
     const orderNumber = generateOrderNumber(await nextSequence("orderNumber"));
     const now = new Date();
     const noteLines = Array.isArray(body.instructions) ? body.instructions.map(String) : [];
@@ -1785,7 +1805,7 @@ adminRouter.post("/orders/place", async (req: AuthedRequest, res) => {
         status: initialStatus,
         paymentMethod,
         paymentStatus: paymentMethod === "COD" ? "NOT_APPLICABLE" : "PAID",
-        couponCode: null,
+        couponCode: appliedCoupon?.code ?? null,
         instructions: noteLines,
         bill,
         deliveryAddress,
@@ -1939,6 +1959,8 @@ adminRouter.post("/service-orders/place", async (req: AuthedRequest, res) => {
     if (!branch) return res.status(400).json(fail("INVALID_BRANCH", "Choose an active branch in your authorized franchise."));
 
     let total = 0;
+    let appliedCouponCode: string | null = null;
+    let couponDiscount = 0;
     let vendorId: any = null;
     let vendorName = service === "Bike Taxi" ? "Goocart Bike" : service === "Parcel" ? "Goocart Parcel" : "Goocart Store";
     const details: Record<string, any> = { source: "ADMIN_PHONE_ORDER", service };
@@ -1959,6 +1981,20 @@ adminRouter.post("/service-orders/place", async (req: AuthedRequest, res) => {
       }
       const { address: deliveryAddress } = await buildDeliveryAddress({ deliveryAddress: { ...(body.deliveryAddress ?? {}), contactName: body.customerName || customer.name, contactPhone: body.customerPhone || customer.phone } });
       details.items = rows; details.address = deliveryAddress; details.services = [service];
+      if (body.couponCode) {
+        try {
+          const coupon = await loadActiveCoupon(String(body.couponCode));
+          const eligibility = await assertCouponEligible(coupon, { service: service as CouponService, userId: String(customer._id), subtotal: total, lines: rows.map((line) => ({ id: String(line.productId), lineTotal: Number(line.lineTotal || 0) })) });
+          if (!toCouponRule(coupon, eligibility.eligibleSubtotal)) throw new CouponError("COUPON_NOT_APPLICABLE", "This coupon type cannot be used for a store phone order.");
+          couponDiscount = computeAmountDiscount(coupon, eligibility.eligibleSubtotal);
+          appliedCouponCode = coupon.code;
+          total = Math.max(0, total - couponDiscount);
+          details.couponCode = appliedCouponCode; details.couponDiscount = couponDiscount; details.originalTotal = total + couponDiscount;
+        } catch (error) {
+          if (error instanceof CouponError) return res.status(error.status).json(fail(error.code, error.message));
+          throw error;
+        }
+      }
     } else {
       const pickup = String(body.pickup ?? "").trim(); const drop = String(body.drop ?? "").trim();
       const pickupLatitude = Number(body.pickupLatitude); const pickupLongitude = Number(body.pickupLongitude); const dropLatitude = Number(body.dropLatitude); const dropLongitude = Number(body.dropLongitude);
@@ -1968,6 +2004,18 @@ adminRouter.post("/service-orders/place", async (req: AuthedRequest, res) => {
       if (!rule) return res.status(409).json(fail("PRICING_UNAVAILABLE", `${service} pricing has not been configured.`));
       const fare = Math.round(Number(rule.baseFare) + Number(rule.perKm) * distanceKm); total = fare + Number(rule.platformFee ?? 0);
       details.pickup = pickup; details.drop = drop; details.pickupLatitude = pickupLatitude; details.pickupLongitude = pickupLongitude; details.dropLatitude = dropLatitude; details.dropLongitude = dropLongitude; details.distanceKm = distanceKm; details.fare = fare; details.platformFee = Number(rule.platformFee ?? 0); details.packageType = service === "Parcel" ? String(body.packageType ?? "Small Package") : undefined;
+      if (body.couponCode) {
+        try {
+          const coupon = await loadActiveCoupon(String(body.couponCode));
+          await assertCouponEligible(coupon, { service: service as CouponService, userId: String(customer._id), subtotal: total, distanceKm, lines: [{ id: service, lineTotal: total }] });
+          const reduced = applyRideCouponFare(coupon, total);
+          couponDiscount = reduced.discount; total = reduced.total; appliedCouponCode = coupon.code;
+          details.couponCode = appliedCouponCode; details.couponDiscount = couponDiscount; details.originalTotal = total + couponDiscount;
+        } catch (error) {
+          if (error instanceof CouponError) return res.status(error.status).json(fail(error.code, error.message));
+          throw error;
+        }
+      }
     }
     const seq = await nextSequence("serviceOrderNumber");
     const reference = `GOO-${service === "Bike Taxi" ? "RIDE" : service === "Parcel" ? "PCL" : "ST"}-${new Date().getFullYear()}-${String(seq).padStart(6, "0")}`;
