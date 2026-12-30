@@ -2,7 +2,7 @@ import { Router } from "express";
 import multer from "multer";
 import crypto from "node:crypto";
 import { AuditLog, Banner, Branch, CatalogCategory, CatalogServiceCategory, City, ComboOffer, Coupon, DeviceToken, FoodItem, Order, PartnerSettlement, PricingRule, Product, PushCampaign, Restaurant, ServiceOrder, Session, Setting, SubscriptionPlan, SupportTicket, Tenant, TenantConfigHistory, User, VendorSettlement, nextSequence } from "../models.js";
-import { canAdmin, canTelecaller, hashPassword, revokeAllSessions, type AuthedRequest } from "../lib/auth.js";
+import { canAdmin, canTelecaller, hasVendorPermission, hashPassword, revokeAllSessions, type AuthedRequest } from "../lib/auth.js";
 import { ok, fail } from "../lib/http.js";
 import { isBannerService, uploadBannerImage, uploadCatalogImage } from "../lib/s3.js";
 import { bannerDealLabel, parseBannerDeal } from "../lib/bannerOffers.js";
@@ -1832,10 +1832,15 @@ adminRouter.post("/orders/place", async (req: AuthedRequest, res) => {
       approximateAddress: approximate,
     });
 
-    const dto = toOrderDTO(order.toObject(), req.user!);
-    emitOrderUpdate(order, fulfillmentMode === "RIDER" ? "order:update" : "order:new", {
+    // Use the persisted document for the realtime event. The tenant/branch
+    // model hooks add the active scope during save, so emitting the in-memory
+    // object here could omit the room keys used by the vendor and branch apps.
+    const persistedOrder: any = await Order.findById(order._id).lean();
+    const dto = toOrderDTO((persistedOrder ?? order.toObject()) as any, req.user!);
+    emitOrderUpdate((persistedOrder ?? order) as any, fulfillmentMode === "RIDER" ? "order:update" : "order:new", {
       order: dto,
       eventType: fulfillmentMode === "RIDER" ? "READY_FOR_PICKUP" : "ORDER_CREATED",
+      source: "ADMIN_PHONE_ORDER",
     });
     emitToAdmin("order:phone_placed", { orderId: String(order._id), orderNumber, fulfillmentMode });
 
@@ -1848,15 +1853,32 @@ adminRouter.post("/orders/place", async (req: AuthedRequest, res) => {
     );
 
     if (fulfillmentMode === "VENDOR") {
-      const owners = await User.find({
-        $or: [{ _id: restaurant.ownerUserId }, { vendorId: restaurant._id, role: { $in: ["VENDOR_OWNER", "VENDOR_MANAGER", "VENDOR_STAFF"] } }],
-        status: "ACTIVE",
-      }).lean();
+      // Match the customer checkout path: notify the owner and every vendor
+      // staff account, including accounts whose status field is legacy/missing.
+      // The previous status=ACTIVE filter silently excluded those accounts,
+      // leaving phone orders absent from the vendor app's live flow.
+      const vendorUsers: any[] = await User.find(
+        { vendorId: restaurant._id },
+        { _id: 1, role: 1, vendorPermissions: 1 },
+      ).lean();
+      if (restaurant.ownerUserId && !vendorUsers.some((u) => String(u._id) === String(restaurant.ownerUserId))) {
+        const owner = await User.findById(restaurant.ownerUserId, { _id: 1, role: 1, vendorPermissions: 1 }).lean();
+        if (owner) vendorUsers.push(owner);
+      }
+      const actionable = vendorUsers.filter((u) => hasVendorPermission(u, "CAN_ACCEPT_ORDER"));
+      const viewOnly = vendorUsers.filter((u) => !hasVendorPermission(u, "CAN_ACCEPT_ORDER"));
       void notifyUsers(
-        owners.map((o: any) => o._id),
+        actionable.map((u) => u._id),
         manualAcceptanceRequired ? "New phone order — Accept required" : "New phone order",
         `${orderNumber} • ₹${bill.total} • ${lines.length} items`,
-        { type: "ORDER_NEW", orderId: String(order._id), phoneOrder: true },
+        { type: "ORDER_NEW", orderId: String(order._id), phoneOrder: true, actionable: true, source: "ADMIN_PHONE_ORDER" },
+        "VENDOR",
+      );
+      void notifyUsers(
+        viewOnly.map((u) => u._id),
+        "New phone order received",
+        `${orderNumber} • ₹${bill.total} • ${lines.length} items`,
+        { type: "ORDER_NEW", orderId: String(order._id), phoneOrder: true, actionable: false, source: "ADMIN_PHONE_ORDER" },
         "VENDOR",
       );
     }
