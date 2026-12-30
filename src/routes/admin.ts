@@ -2044,6 +2044,17 @@ adminRouter.post("/service-orders/place", async (req: AuthedRequest, res) => {
     const storeService = ["Grocery", "Vegetables", "Mart", "Medicine", "Meat"].includes(service);
     const order = await ServiceOrder.create({ tenantId, branchId: branch._id, reference, service, vendorId, vendorName, customerId: customer._id, customerName: customer.name, status: storeService ? "PLACED" : "READY_FOR_PICKUP", total: Math.round(total), paymentMethod, paymentStatus: paymentMethod === "COD" ? "NOT_APPLICABLE" : "PAID", details });
     await audit(req, "service_order.phone_place", "service_order", String(order._id), null, { reference, service, total });
+    if (storeService && vendorId) {
+      // Store-service phone orders are also vendor work. Without this
+      // notification they were visible only after a manual portal refresh.
+      void notifyUser(
+        vendorId,
+        "New phone order — Accept required",
+        `${reference} • ₹${Math.round(total)} • ${service}`,
+        { type: "SERVICE_ORDER_NEW", service, orderId: String(order._id), reference, phoneOrder: true, actionable: true, source: "ADMIN_PHONE_ORDER" },
+        "VENDOR",
+      );
+    }
     if (body.partnerId && !storeService) {
       const partner: any = await User.findOne({ _id: body.partnerId, role: "DELIVERY_PARTNER" });
       if (partner) await adminAssignPartner(String(order._id), partner, req.user!._id);
