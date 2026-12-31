@@ -1463,7 +1463,7 @@ adminRouter.get("/orders/live", async (req: AuthedRequest, res) => {
     if (!requireSelectedBranchScope(req, res)) return;
     const orders = await Order.find({ status: { $nin: TERMINAL_STATUSES } }).sort({ createdAt: -1 }).limit(300).lean();
     const partnerIds = orders.map((o: any) => o.partnerId).filter(Boolean);
-    const partners = partnerIds.length ? await User.find({ _id: { $in: partnerIds } }, { currentLatitude: 1, currentLongitude: 1, locationUpdatedAt: 1 }).lean() : [];
+    const partners = partnerIds.length ? await User.find({ _id: { $in: partnerIds } }, { name: 1, currentLatitude: 1, currentLongitude: 1, locationUpdatedAt: 1 }).lean() : [];
     const byId = new Map(partners.map((p: any) => [String(p._id), p]));
 
     res.json(
@@ -1480,7 +1480,7 @@ adminRouter.get("/orders/live", async (req: AuthedRequest, res) => {
           partner: o.partnerId
             ? {
                 id: String(o.partnerId),
-                name: o.partnerName,
+                name: o.partnerName || byId.get(String(o.partnerId))?.name || "Assigned partner",
                 latitude: byId.get(String(o.partnerId))?.currentLatitude ?? null,
                 longitude: byId.get(String(o.partnerId))?.currentLongitude ?? null,
                 locationUpdatedAt: byId.get(String(o.partnerId))?.locationUpdatedAt ?? null,
@@ -1933,10 +1933,31 @@ adminRouter.post("/orders/:id/assign-partner", async (req: AuthedRequest, res) =
     const partnerId = String(req.body?.partnerId ?? "");
     if (!partnerId) return res.status(400).json(fail("PARTNER_REQUIRED", "Choose a delivery partner."));
 
-    const order: any = await Order.findById(req.params.id).lean();
+    let order: any = await Order.findById(req.params.id).lean();
     if (!order) return res.status(404).json(fail("ORDER_NOT_FOUND", "Order not found"));
     if (TERMINAL_STATUSES.includes(order.status)) return res.status(409).json(fail("ORDER_TERMINAL", "This order is already finished."));
-    if (order.partnerId) return res.status(409).json(fail("ORDER_ALREADY_ASSIGNED", "This order already has a delivery partner."));
+    // Assignment is idempotent for the same rider. A double click, retry, or
+    // realtime refresh can legitimately repeat the request after the first
+    // write succeeded; returning 409 here made the Admin console look broken.
+    if (order.partnerId) {
+      if (String(order.partnerId) === partnerId) {
+        const current: any = await Order.findById(order._id).lean();
+        return res.json(ok({ order: toOrderDTO(current ?? order, req.user!) }, "Delivery partner already assigned"));
+      }
+      return res.status(409).json(fail("ORDER_ALREADY_ASSIGNED", "This order already has a delivery partner."));
+    }
+    // Repair older inconsistent records where status says assigned but the
+    // partner reference is empty. Return them to the ready state atomically
+    // before using the normal guarded assignment path below.
+    if (order.status === "DELIVERY_PARTNER_ASSIGNED") {
+      order = await Order.findOneAndUpdate(
+        { _id: order._id, partnerId: null, status: "DELIVERY_PARTNER_ASSIGNED" },
+        { $set: { status: "READY_FOR_PICKUP", deliveryOfferStatus: "NONE", deliveryOfferExpiresAt: null, deliveryOfferedPartnerIds: [] },
+          $push: { events: { event: "ASSIGNMENT_RECOVERY", actorType: "admin", actorId: req.user!._id, at: new Date(), metadata: { reason: "ASSIGNED_STATUS_WITHOUT_PARTNER" } } } },
+        { new: true },
+      ).lean();
+      if (!order) return res.status(409).json(fail("ORDER_CHANGED", "This order changed while recovering its assignment. Refresh and try again."));
+    }
     if (order.status !== "READY_FOR_PICKUP") {
       return res.status(409).json(fail("ORDER_NOT_READY", "Order must be ready for pickup before assigning a rider."));
     }
@@ -1946,6 +1967,12 @@ adminRouter.post("/orders/:id/assign-partner", async (req: AuthedRequest, res) =
 
     const result = await adminAssignPartner(String(order._id), partner, req.user!._id);
     if (!result.ok) {
+      if (result.code === "ORDER_ALREADY_ASSIGNED") {
+        const current: any = await Order.findById(order._id).lean();
+        if (current?.partnerId && String(current.partnerId) === partnerId) {
+          return res.json(ok({ order: toOrderDTO(current, req.user!) }, "Delivery partner already assigned"));
+        }
+      }
       const messages: Record<string, string> = {
         PARTNER_NOT_ELIGIBLE: "That partner is offline, busy, or not approved.",
         PARTNER_HAS_ACTIVE_TASK: "That partner already has an active delivery.",
@@ -2171,6 +2198,15 @@ adminRouter.post("/orders/:id/reassign-partner", async (req: AuthedRequest, res)
     if (order.partnerId) {
       await unassignPartner(order._id, "ADMIN_REASSIGN");
       await refreshPartnerBusy(order.partnerId);
+    } else if (order.status === "DELIVERY_PARTNER_ASSIGNED") {
+      const recovered = await Order.findOneAndUpdate(
+        { _id: order._id, partnerId: null, status: "DELIVERY_PARTNER_ASSIGNED" },
+        { $set: { status: "READY_FOR_PICKUP", deliveryOfferStatus: "NONE", deliveryOfferExpiresAt: null, deliveryOfferedPartnerIds: [] },
+          $push: { events: { event: "ASSIGNMENT_RECOVERY", actorType: "admin", actorId: req.user!._id, at: new Date(), metadata: { reason: "ASSIGNED_STATUS_WITHOUT_PARTNER" } } } },
+        { new: true },
+      ).lean();
+      if (!recovered) return res.status(409).json(fail("ORDER_CHANGED", "This order changed while recovering its assignment. Refresh and try again."));
+      await broadcastDeliveryOffer(recovered._id);
     } else {
       const { broadcastDeliveryOffer } = await import("../lib/delivery.js");
       await broadcastDeliveryOffer(order._id);
