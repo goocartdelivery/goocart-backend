@@ -571,9 +571,18 @@ async function adminAssignPartnerForPartner(
 
   await User.updateOne({ _id: partner._id }, { $set: { partnerBusy: true, partnerLastAssignedAt: now } });
   emitOrderUpdate(assigned, "order:update", { orderId: String(assigned._id), status: assigned.status });
-  emitToPartner(partner._id, "delivery:assigned", { orderId: String(assigned._id) });
+  const assignmentPayload = {
+    type: "ADMIN_ASSIGNED",
+    orderId: String(assigned._id),
+    orderNumber: assigned.orderNumber,
+    status: assigned.status,
+    partnerId: String(partner._id),
+    partnerName: partner.name,
+    order: assigned,
+  };
+  emitToPartner(partner._id, "delivery:assigned", assignmentPayload);
   void notifyUser(assigned.customerId, "Driver assigned", `${partner.name} will deliver your order.`, { type: "PARTNER_ASSIGNED", orderId: String(assigned._id) }, "ORDER");
-  void notifyUser(partner._id, "New delivery assigned", `Admin assigned you order ${assigned.orderNumber}.`, { type: "ADMIN_ASSIGNED", orderId: String(assigned._id) }, "DELIVERY");
+  void notifyUser(partner._id, "New delivery assigned", `Admin assigned you order ${assigned.orderNumber}.`, assignmentPayload, "DELIVERY");
   return { ok: true, order: assigned };
 }
 

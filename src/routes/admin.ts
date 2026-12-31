@@ -19,9 +19,9 @@ import { toOrderDTO } from "./orders.js";
 import { VENDOR_PERMISSIONS, TERMINAL_STATUSES, generateOrderNumber, generateOtp, type OrderStatus } from "../lib/orderState.js";
 import { haversineKm, isValidCoordinate, parseCoordinate } from "../lib/geo.js";
 import { resolveVendorLocation, reverseGeocodeCoordinates } from "../lib/geocode.js";
-import { emitToAdmin, emitOrderUpdate } from "../lib/realtime.js";
+import { emitToAdmin, emitOrderUpdate, emitToPartner } from "../lib/realtime.js";
 import { notifyUser, notifyUsers } from "../lib/push.js";
-import { unassignPartner, broadcastDeliveryOffer, adminAssignPartner } from "../lib/delivery.js";
+import { unassignPartner, broadcastDeliveryOffer, adminAssignPartner, notifyNearbyPartnersServiceJob } from "../lib/delivery.js";
 import { calculateBill } from "../lib/pricing.js";
 import { COUPON_SERVICES, COUPON_TYPES, RIDE_COUPON_SERVICES, STORE_COUPON_SERVICES, type CouponService, type CouponType } from "../lib/coupons.js";
 import { applyRideCouponFare, assertCouponEligible, computeAmountDiscount, loadActiveCoupon, toCouponRule, CouponError } from "../lib/coupons.js";
@@ -2058,7 +2058,11 @@ adminRouter.post("/service-orders/place", async (req: AuthedRequest, res) => {
     if (body.partnerId && !storeService) {
       const partner: any = await User.findOne({ _id: body.partnerId, role: "DELIVERY_PARTNER" });
       if (partner) await adminAssignPartner(String(order._id), partner, req.user!._id);
-    } else if (!storeService) await broadcastDeliveryOffer(order._id);
+    } else if (!storeService) {
+      // Match customer-created ride/parcel dispatch: emit a realtime offer and
+      // send the Partner push fallback after the phone order has been saved.
+      void notifyNearbyPartnersServiceJob(order.toObject()).catch((error) => console.error("[delivery] admin phone service notification failed", error));
+    }
     res.json(ok({ order: order.toObject(), customer: { id: String(customer._id), name: customer.name, phone: customer.phone ?? null, created: customerCreated } }, `${service} phone order placed`));
   } catch (e: any) {
     if (e?.code && e?.status) return res.status(e.status).json(fail(e.code, e.message));
@@ -2099,7 +2103,18 @@ adminRouter.post("/service-orders/:id/assign-partner", async (req: AuthedRequest
     const { partner, assigned } = reservation.value;
 
     await writeAuditLog({ actorId: req.user!._id, actorRole: req.user!.role, action: "service_order.assign_partner", entityType: job.service, entityId: String(job._id), before: { partnerId: null, status: job.status }, after: { partnerId: String(partner._id), partnerName: partner.name, status: assigned.status } });
-    void notifyUser(partner._id, `New ${job.service} assignment`, `${job.reference} has been assigned to you.`, { type: "SERVICE_JOB_ASSIGNED", jobId: String(job._id), service: job.service });
+    const assignmentPayload = {
+      type: "SERVICE_JOB_ASSIGNED",
+      jobId: String(job._id),
+      reference: job.reference,
+      service: job.service,
+      status: assigned.status,
+      partnerId: String(partner._id),
+      partnerName: partner.name,
+      job: assigned,
+    };
+    emitToPartner(partner._id, "delivery:assigned", assignmentPayload);
+    void notifyUser(partner._id, `New ${job.service} assignment`, `${job.reference} has been assigned to you.`, assignmentPayload, "DELIVERY");
     res.json(ok({ job: assigned, partner: { id: String(partner._id), name: partner.name } }, "Rider assigned"));
   } catch (e) {
     res.status(500).json(fail("SERVICE_PARTNER_ASSIGN_FAILED", e instanceof Error ? e.message : "Could not assign rider"));
