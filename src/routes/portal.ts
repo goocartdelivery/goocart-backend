@@ -22,6 +22,7 @@ import { claimDelivery } from "../lib/delivery.js";
 import { isValidCoordinate } from "../lib/geo.js";
 import { getAutomationSettings } from "../lib/automationSettings.js";
 import { getPartnerWorkload, hasPartnerCapacity, refreshPartnerBusy, withPartnerCapacityLock } from "../lib/partnerCapacity.js";
+import { emitOrderUpdate, emitToAdmin, emitToCustomer, emitToPartner, emitToVendor } from "../lib/realtime.js";
 
 export const portalRouter = Router();
 
@@ -782,7 +783,7 @@ async function transitionDoc(
       ).lean();
       if (!claimed) return { code: "CONFLICT" as const };
       await User.updateOne({ _id: user._id }, { $set: { partnerBusy: true, partnerLastAssignedAt: new Date() } });
-      return { code: "OK" as const };
+      return { code: "OK" as const, claimed };
     });
     if (!reservation.acquired) return { ok: false, status: 409, code: "PARTNER_CAPACITY_BUSY", message: "Another assignment is being processed. Refresh and try again." };
     if (reservation.value.code !== "OK") return {
@@ -792,6 +793,13 @@ async function transitionDoc(
       message: reservation.value.code === "PARTNER_CAPACITY_REACHED" ? "You have reached the active job limit for this service." : "That order was just updated. Refresh and try again.",
     };
     await audit(user, "order.transition", "service_order", String(doc._id), { status: from }, { status: to });
+    const claimed = reservation.value.claimed;
+    if (claimed) {
+      const payload = { orderId: String(claimed._id), jobId: String(claimed._id), service: claimed.service, status: claimed.status, job: claimed };
+      emitToCustomer(claimed.customerId, "service-order:update", payload);
+      emitToPartner(user._id, "delivery:assigned", { ...payload, type: "SERVICE_JOB_ASSIGNED" });
+      emitToAdmin("service-order:update", payload);
+    }
     return { ok: true };
   }
 
@@ -814,5 +822,14 @@ async function transitionDoc(
   if (group === "partner" && ["DELIVERED", "COMPLETED"].includes(to)) await refreshPartnerBusy(user._id);
 
   await audit(user, "order.transition", Model === Order ? "food_order" : "service_order", String(doc._id), { status: from }, { status: to });
+  if (Model === Order) {
+    emitOrderUpdate(updated as any, "order:update", { order: updated, orderId: String(updated._id), status: updated.status, eventType: "ORDER_STATUS_UPDATED" });
+  } else {
+    const payload = { orderId: String(updated._id), jobId: String(updated._id), service: updated.service, status: updated.status, job: updated };
+    emitToCustomer(updated.customerId, "service-order:update", payload);
+    if (updated.partnerId) emitToPartner(updated.partnerId, "service-order:update", payload);
+    if (updated.vendorId) emitToVendor(updated.vendorId, "service-order:update", payload);
+    emitToAdmin("service-order:update", payload);
+  }
   return { ok: true };
 }
