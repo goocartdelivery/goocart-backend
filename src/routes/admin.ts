@@ -3075,7 +3075,7 @@ adminRouter.post("/coupons", async (req: AuthedRequest, res) => {
     } catch (error) {
       return res.status(400).json(fail("INVALID_TYPE", error instanceof Error ? error.message : "Invalid coupon type."));
     }
-    if (type === "FREE_DELIVERY" || type === "FREE_ITEM") {
+    if (type === "FREE_DELIVERY" || type === "FREE_ITEM" || type === "FREE_SUBSCRIPTION") {
       // value unused / optional
     } else if (!Number.isFinite(value) || value <= 0) {
       return res.status(400).json(fail("INVALID_VALUE", "Enter a discount value greater than 0."));
@@ -3108,7 +3108,7 @@ adminRouter.post("/coupons", async (req: AuthedRequest, res) => {
       description: body.description ?? "",
       service,
       type,
-      value: type === "FREE_DELIVERY" || type === "FREE_ITEM" ? 0 : value,
+      value: type === "FREE_DELIVERY" || type === "FREE_ITEM" || type === "FREE_SUBSCRIPTION" ? 0 : value,
       minOrder: Number(body.minOrder) || 0,
       maxDiscount: body.maxDiscount !== undefined && body.maxDiscount !== null && body.maxDiscount !== "" ? Number(body.maxDiscount) : null,
       active: body.active !== false,
