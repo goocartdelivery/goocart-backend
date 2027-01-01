@@ -23,8 +23,15 @@ const oid = (value: unknown): Types.ObjectId | null => Types.ObjectId.isValid(St
 const tenantFor = (req: AuthedRequest): string | null => {
   const scopedTenant = currentTenantScope()?.tenantId;
   if (req.user?.role === "CUSTOMER" && scopedTenant) return scopedTenant;
+  // Super Admin may operate on an explicitly selected franchise. Prefer the
+  // requested scope over the account's optional tenantId, which may belong to
+  // the admin's home franchise and previously caused Fresh365 to show zero
+  // plans for another selected franchise.
+  if (req.user?.role === "SUPER_ADMIN") {
+    const requestedTenant = String(req.query?.tenantId ?? req.body?.tenantId ?? "").trim().toLowerCase();
+    if (requestedTenant) return requestedTenant;
+  }
   if (req.user?.tenantId) return String(req.user.tenantId);
-  if (req.user?.role === "SUPER_ADMIN") return String(req.query?.tenantId ?? req.body?.tenantId ?? "").trim().toLowerCase() || null;
   return scopedTenant ?? null;
 };
 const fresh365Date = (value: unknown): Date | null => {
@@ -311,8 +318,9 @@ fresh365Router.post("/subscriptions", requireAuth, async (req: AuthedRequest, re
   const members = Array.isArray(req.body?.members) ? req.body.members : []; if (members.length > Number(plan.memberLimit)) return res.status(409).json(fail("MEMBER_LIMIT", "Too many family members for this package."));
   const now = new Date();
   const originalAmountPaise = Number(plan.pricePaise);
+  const couponType = freeCoupon ? String(freeCoupon.type ?? "").trim().toUpperCase() : "";
   const discountPaise = freeCoupon
-    ? freeCoupon.type === "FREE_SUBSCRIPTION"
+    ? couponType === "FREE_SUBSCRIPTION"
       ? originalAmountPaise
       : Math.min(originalAmountPaise, Math.round(computeAmountDiscount(freeCoupon, originalAmountPaise / 100) * 100))
     : 0;
@@ -438,7 +446,7 @@ fresh365Router.post("/admin/plans/seed-defaults", requireAuth, adminOnly, async 
     const code = `FRESH365_${tier}_${pkg}`; const existing = await Fresh365PlanVersion.findOne({ tenantId, code, lifecycle: "PUBLISHED" }).lean();
     if (existing) { created.push(existing); continue; }
     const previous: any = await Fresh365PlanVersion.findOne({ tenantId, code }).sort({ version: -1 }).lean();
-    created.push(await Fresh365PlanVersion.create({ tenantId, code, package: pkg, tier, memberLimit: packageLimits[pkg], pricePaise: prices[tier][pkg], validityDays: 28, version: Number(previous?.version ?? 0) + 1, lifecycle: "PUBLISHED", active: true, publishedAt: new Date(), createdBy: req.user?._id, benefits: { dietary: tier === "GOLD" ? "VEGETARIAN" : "VEGETARIAN_AND_NON_VEGETARIAN", entitlements: { mainVegetable: { grams: ({ DUO: 350, FAMILY: 700, PLUS: 1050, GRAND: 1400 } as any)[pkg], incrementGrams: 50, maxVarieties: 3 }, dailyFixed: [{ name: "Tomatoes", quantitiesGrams: ({ DUO: 150, FAMILY: 250, PLUS: 350, GRAND: 450 } as any)[pkg] }, { name: "Green chillies", quantitiesGrams: ({ DUO: 70, FAMILY: 140, PLUS: 210, GRAND: 280 } as any)[pkg] }], weeklyFixed: [{ name: "Onions", quantityGrams: ({ DUO: 1000, FAMILY: 2000, PLUS: 3000, GRAND: 4000 } as any)[pkg] }, { name: "Potatoes", quantityGrams: ({ DUO: 500, FAMILY: 1000, PLUS: 1500, GRAND: 2000 } as any)[pkg] }, { name: "Ginger", quantityGrams: ({ DUO: 100, FAMILY: 200, PLUS: 300, GRAND: 400 } as any)[pkg] }, { name: "Garlic", quantityGrams: ({ DUO: 100, FAMILY: 200, PLUS: 300, GRAND: 400 } as any)[pkg] }], complimentary: tier === "PLATINUM" ? [{ name: "Eggs", quantityPerMember: 1, frequency: "WEEKLY" }, { name: "Chicken", quantitiesGrams: ({ DUO: 500, FAMILY: 1000, PLUS: 1500, GRAND: 2000 } as any)[pkg], frequency: "WEEKLY" }] : [], selectionCutoffTime: "20:00" } } }));
+    created.push(await Fresh365PlanVersion.create({ tenantId, code, package: pkg, tier, memberLimit: packageLimits[pkg], pricePaise: prices[tier][pkg], validityDays: 28, version: Number(previous?.version ?? 0) + 1, lifecycle: "PUBLISHED", active: true, publishedAt: new Date(), createdBy: req.user?._id, benefits: { dietary: tier === "GOLD" ? "VEGETARIAN" : "VEGETARIAN_AND_NON_VEGETARIAN", entitlements: { mainVegetable: { grams: ({ DUO: 400, FAMILY: 600, PLUS: 800, GRAND: 1000 } as any)[pkg], incrementGrams: 50, maxVarieties: 2 }, dailyFixed: [{ name: "Tomatoes", quantitiesGrams: ({ DUO: 150, FAMILY: 250, PLUS: 350, GRAND: 450 } as any)[pkg] }, { name: "Green chillies", quantitiesGrams: ({ DUO: 50, FAMILY: 100, PLUS: 150, GRAND: 200 } as any)[pkg] }], weeklyFixed: [{ name: "Onions", quantityGrams: ({ DUO: 1000, FAMILY: 2000, PLUS: 3000, GRAND: 4000 } as any)[pkg] }, { name: "Potatoes", quantityGrams: ({ DUO: 500, FAMILY: 1000, PLUS: 1500, GRAND: 2000 } as any)[pkg] }, { name: "Ginger", quantityGrams: ({ DUO: 100, FAMILY: 200, PLUS: 300, GRAND: 400 } as any)[pkg] }, { name: "Garlic", quantityGrams: ({ DUO: 100, FAMILY: 200, PLUS: 300, GRAND: 400 } as any)[pkg] }], complimentary: tier === "PLATINUM" ? [{ name: "Eggs", quantityPerMember: 1, frequency: "WEEKLY" }, { name: "Chicken", quantitiesGrams: ({ DUO: 500, FAMILY: 1000, PLUS: 1500, GRAND: 2000 } as any)[pkg], frequency: "WEEKLY" }] : [], selectionCutoffTime: "20:00" } } }));
   }
   await auditFresh365(req, "fresh365.plans.seed_defaults", tenantId, tenantId); res.status(201).json(ok({ plans: created }, "Fresh365 defaults are ready"));
 });
@@ -462,7 +470,26 @@ fresh365Router.post("/subscriptions/quote", requireAuth, async (req: AuthedReque
   const plan: any = await Fresh365PlanVersion.findOne({ _id: planId, tenantId, lifecycle: "PUBLISHED", active: true }).lean(); if (!plan) return res.status(404).json(fail("PLAN_NOT_FOUND", "Published Fresh365 plan not found."));
   const resolved = await resolveFresh365Branch(tenantId, req.body?.address, req.body?.branchId); if (!resolved) return res.status(409).json(fail("OUT_OF_ZONE", "Fresh365 is not available at this address."));
   const memberCount = Array.isArray(req.body?.members) ? req.body.members.length : 0; if (memberCount > Number(plan.memberLimit)) return res.status(409).json(fail("MEMBER_LIMIT", "The selected family package cannot include that many members."));
-  res.json(ok({ quote: { tenantId, branchId: String(resolved.branch._id), planVersionId: String(plan._id), amountPaise: plan.pricePaise, currency: "INR", validityDays: plan.validityDays, memberLimit: plan.memberLimit, expiresAt: new Date(Date.now() + 10 * 60_000) }, plan }));
+  let coupon: any = null;
+  if (req.body?.couponCode) {
+    try {
+      coupon = await loadActiveCoupon(String(req.body.couponCode));
+      if (coupon.tenantId && coupon.tenantId !== tenantId) throw new CouponError("COUPON_NOT_APPLICABLE", "This coupon is not valid for this franchise.");
+      await assertCouponEligible(coupon, { service: "Fresh365", userId: String(req.user!._id), subtotal: Number(plan.pricePaise) / 100 });
+    } catch (error) {
+      if (error instanceof CouponError) return res.status(error.status).json(fail(error.code, error.message));
+      throw error;
+    }
+  }
+  const originalAmountPaise = Number(plan.pricePaise);
+  const couponType = coupon ? String(coupon.type ?? "").trim().toUpperCase() : "";
+  const discountPaise = coupon
+    ? couponType === "FREE_SUBSCRIPTION"
+      ? originalAmountPaise
+      : Math.min(originalAmountPaise, Math.round(computeAmountDiscount(coupon, originalAmountPaise / 100) * 100))
+    : 0;
+  const amountPaise = Math.max(0, originalAmountPaise - discountPaise);
+  res.json(ok({ quote: { tenantId, branchId: String(resolved.branch._id), planVersionId: String(plan._id), amountPaise, originalAmountPaise, discountPaise, couponCode: coupon?.code ?? null, currency: "INR", validityDays: plan.validityDays, memberLimit: plan.memberLimit, expiresAt: new Date(Date.now() + 10 * 60_000) }, coupon: coupon ? { code: coupon.code, type: coupon.type, discountPaise } : null, plan }));
 });
 
 fresh365Router.post("/subscriptions/:id/payment-order", requireAuth, async (req: AuthedRequest, res) => {
@@ -504,7 +531,14 @@ fresh365Router.post("/subscriptions/:id/selections", requireAuth, async (req: Au
   if (!subscription || !deliveryDate) return res.status(400).json(fail("INVALID_SELECTION", "An active subscription and YYYY-MM-DD deliveryDate are required."));
   if (deliveryDate < new Date(dateKey(new Date())) || new Date(subscription.endsAt) < deliveryDate) return res.status(409).json(fail("INVALID_DELIVERY_DATE", "Delivery date is outside the subscription."));
   const cutoffAt = cutoffFor(deliveryDate, subscription.planSnapshot); if (Date.now() >= cutoffAt.getTime()) return res.status(409).json(fail("SELECTION_CUTOFF_PASSED", "The selection cutoff has passed."));
-  const items = Array.isArray(req.body?.items) ? req.body.items : []; const main = items.filter((item: any) => !item.isFixed && !item.isComplimentary); const rule = subscription.planSnapshot?.benefits?.entitlements?.mainVegetable ?? { grams: 0, incrementGrams: 50, maxVarieties: 3 };
+  const items = Array.isArray(req.body?.items) ? req.body.items : []; const main = items.filter((item: any) => !item.isFixed && !item.isComplimentary);
+  // Keep older memberships on the current published package rules. This
+  // avoids rejecting a 400/600/800/1000 g selection merely because the
+  // membership snapshot was created before the latest Fresh365 quantities.
+  const packageName = String(subscription.planSnapshot?.package ?? "").toUpperCase();
+  const packageGrams: Record<string, number> = { DUO: 400, FAMILY: 600, PLUS: 800, GRAND: 1000 };
+  const publishedRule = subscription.planSnapshot?.benefits?.entitlements?.mainVegetable ?? {};
+  const rule = { ...publishedRule, grams: packageGrams[packageName] ?? Number(publishedRule.grams ?? 0), incrementGrams: Number(publishedRule.incrementGrams ?? 50), maxVarieties: Math.min(2, Number(publishedRule.maxVarieties ?? 2)) };
   const total = main.reduce((sum: number, item: any) => sum + Number(item.quantityGrams ?? 0), 0); const uniqueProducts = new Set(main.map((item: any) => String(item.productId)));
   if (total !== Number(rule.grams) || total % Number(rule.incrementGrams) !== 0 || uniqueProducts.size > Number(rule.maxVarieties) || main.some((item: any) => !Types.ObjectId.isValid(String(item.productId)) || !Number.isSafeInteger(Number(item.quantityGrams)) || Number(item.quantityGrams) <= 0)) return res.status(400).json(fail("INVALID_SELECTION", "Selection does not match the purchased plan quantity, increment or variety limit."));
   const products = await Product.find({ _id: { $in: [...uniqueProducts] }, tenantId: subscription.tenantId, branchId: subscription.branchId, service: "Vegetables", stock: { $gt: 0 } }).lean(); if (products.length !== uniqueProducts.size) return res.status(409).json(fail("PRODUCT_UNAVAILABLE", "One or more selected vegetables are unavailable for this branch."));
