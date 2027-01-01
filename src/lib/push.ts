@@ -63,6 +63,7 @@ export async function notifyUser(userId: unknown, title: string, body: string, d
       messagesByToken.set(t.token, {
         to: t.token,
         sound: "default",
+        priority: "high",
         title,
         body,
         data,

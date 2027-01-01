@@ -1,7 +1,7 @@
 import { Router } from "express";
 import { notifyUser } from "../lib/push.js";
 import { randomInt } from "node:crypto";
-import { Order, PartnerSettlement, ServiceOrder, User } from "../models.js";
+import { Fresh365Delivery, Order, OrderRating, PartnerSettlement, Review, ServiceOrder, User } from "../models.js";
 import { requireRole, canPartner, type AuthedRequest } from "../lib/auth.js";
 import { ok, fail } from "../lib/http.js";
 import { estimateTravelMinutes, haversineKm, isValidCoordinate, ORDER_PREPARATION_MINUTES } from "../lib/geo.js";
@@ -63,6 +63,55 @@ partnerRouter.get("/profile", async (req: AuthedRequest, res) => {
     res.json(ok({ partner: publicProfile(req.user!, rating) }));
   } catch (e) {
     res.status(500).json(fail("PROFILE_UNAVAILABLE", e instanceof Error ? e.message : "Could not load partner profile"));
+  }
+});
+
+// Partner-owned, read-only feedback. Customer identifiers, names, contact
+// details, comments, photos and order addresses are deliberately omitted.
+partnerRouter.get("/ratings", async (req: AuthedRequest, res) => {
+  try {
+    const partnerId = req.user!._id;
+    const [foodRatings, serviceJobs, freshDeliveries] = await Promise.all([
+      OrderRating.find({ partnerId, deliveryPartnerStars: { $gte: 1 } }, { deliveryPartnerStars: 1, createdAt: 1 }).sort({ createdAt: -1 }).lean(),
+      ServiceOrder.find({ partnerId, status: { $in: ["DELIVERED", "COMPLETED"] } }, { _id: 1, service: 1 }).lean(),
+      Fresh365Delivery.find({ partnerId, status: "DELIVERED" }, { _id: 1 }).lean(),
+    ]);
+    const serviceByOrder = new Map(serviceJobs.map((job: any) => [String(job._id), String(job.service ?? "Other delivery")]));
+    const freshIds = new Set(freshDeliveries.map((delivery: any) => String(delivery._id)));
+    const [serviceReviews, freshReviews] = await Promise.all([
+      serviceByOrder.size ? Review.find({ subjectType: "SERVICE_ORDER", subjectId: { $in: [...serviceByOrder.keys()] }, status: "APPROVED" }, { stars: 1, tags: 1, createdAt: 1, subjectId: 1 }).sort({ createdAt: -1 }).lean() : [],
+      freshIds.size ? Review.find({ subjectType: "FRESH365_DELIVERY", subjectId: { $in: [...freshIds] }, status: "APPROVED" }, { stars: 1, tags: 1, createdAt: 1, subjectId: 1 }).sort({ createdAt: -1 }).lean() : [],
+    ]);
+    const permittedTags = new Set(["ON_TIME", "POLITE", "PROFESSIONAL", "CAREFUL_HANDLING", "GOOD_COMMUNICATION", "FRIENDLY"]);
+    const records = [
+      ...foodRatings.map((row: any) => ({ id: String(row._id), service: "Food", stars: Number(row.deliveryPartnerStars), createdAt: row.createdAt, tags: [] as string[] })),
+      ...serviceReviews.map((row: any) => ({ id: String(row._id), service: serviceByOrder.get(String(row.subjectId)) ?? "Other delivery", stars: Number(row.stars), createdAt: row.createdAt, tags: (row.tags ?? []).map((tag: unknown) => String(tag).trim().toUpperCase()).filter((tag: string) => permittedTags.has(tag)) })),
+      ...freshReviews.map((row: any) => ({ id: String(row._id), service: "Fresh365", stars: Number(row.stars), createdAt: row.createdAt, tags: (row.tags ?? []).map((tag: unknown) => String(tag).trim().toUpperCase()).filter((tag: string) => permittedTags.has(tag)) })),
+    ].filter((row) => Number.isInteger(row.stars) && row.stars >= 1 && row.stars <= 5).sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+    const average = (rows: typeof records) => rows.length ? Math.round(rows.reduce((sum, row) => sum + row.stars, 0) / rows.length * 10) / 10 : null;
+    const services = [...new Set(records.map((row) => row.service))].sort().map((service) => {
+      const rows = records.filter((row) => row.service === service);
+      return { service, rating: average(rows), count: rows.length };
+    });
+    const monthKey = (value: Date | string) => new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Kolkata", year: "numeric", month: "2-digit" }).format(new Date(value));
+    const monthly = new Map<string, typeof records>();
+    for (const row of records) {
+      const key = monthKey(row.createdAt);
+      const values = monthly.get(key) ?? [];
+      values.push(row);
+      monthly.set(key, values);
+    }
+    const limit = Math.min(100, Math.max(1, Number(req.query.limit) || 50));
+    const page = Math.max(1, Number(req.query.page) || 1);
+    res.json(ok({
+      summary: { rating: average(records), count: records.length },
+      services,
+      trend: [...monthly.entries()].sort(([a], [b]) => a.localeCompare(b)).slice(-6).map(([month, rows]) => ({ month, rating: average(rows), count: rows.length })),
+      history: records.slice((page - 1) * limit, page * limit),
+      pagination: { page, limit, total: records.length, pages: Math.ceil(records.length / limit) },
+    }));
+  } catch (e) {
+    res.status(500).json(fail("PARTNER_RATINGS_UNAVAILABLE", e instanceof Error ? e.message : "Could not load delivery feedback"));
   }
 });
 
@@ -238,6 +287,7 @@ const serviceJobDTO = (o: any, pickupDistanceKm: number | null = null) => {
   return {
     id: String(o._id), reference: o.reference, service: o.service, vendorName: o.vendorName, customerName: o.customerName,
     status: o.status, total: o.total, details, partnerId: o.partnerId ? String(o.partnerId) : null, partnerName: o.partnerName ?? null,
+    phoneOrder: details.source === "ADMIN_PHONE_ORDER",
     requiredCodeStep, pickupDistanceKm, createdAt: o.createdAt, updatedAt: o.updatedAt,
   };
 };

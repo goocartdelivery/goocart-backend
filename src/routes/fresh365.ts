@@ -154,16 +154,19 @@ fresh365Router.get("/products", requireAuth, async (req: AuthedRequest, res) => 
   if (!tenantId || !branchId) return res.status(400).json(fail("BRANCH_REQUIRED", "A branch is required."));
   const filter: any = { tenantId, branchId, service: "Vegetables", available: { $ne: false }, stock: { $gt: 0 } };
   if (req.query.category) filter.category = String(req.query.category);
-  const productIds = planVersionId ? (await Fresh365ProductRule.find({ tenantId, branchId, planVersionId, active: true }).distinct("productId")) : null;
+  const productRules = planVersionId ? await Fresh365ProductRule.find({ tenantId, branchId, planVersionId, active: true }).select("productId quantityGrams").lean() : [];
+  const productIds = planVersionId ? productRules.map((rule: any) => rule.productId) : null;
   if (productIds) filter._id = { $in: productIds };
   const products = await Product.find(filter).select("_id name description imageUrl price mrp unit variants category stock vendorId vendorName").sort({ name: 1 }).limit(200).lean();
+  const allowanceByProduct = new Map(productRules.map((rule: any) => [String(rule.productId), Number(rule.quantityGrams)]));
+  const enrichedProducts = products.map((product: any) => ({ ...product, entitlementGrams: allowanceByProduct.get(String(product._id)) ?? null }));
   res.setHeader("Cache-Control", "private, max-age=15, stale-while-revalidate=45");
-  res.json(ok({ products }));
+  res.json(ok({ products: enrichedProducts }));
 });
 
 fresh365Router.post("/admin/product-rules", requireAuth, adminOnly, async (req: AuthedRequest, res) => {
   const tenantId = tenantFor(req); const branchId = oid(req.body?.branchId); const planVersionId = oid(req.body?.planVersionId); const productId = oid(req.body?.productId);
-  if (!tenantId || !branchId || !planVersionId || !productId || !["DUO", "FAMILY", "PLUS", "GRAND"].includes(req.body?.package) || !["GOLD", "PLATINUM"].includes(req.body?.tier) || !Number.isSafeInteger(Number(req.body?.quantityGrams)) || Number(req.body.quantityGrams) < 1) return res.status(400).json(fail("INVALID_PRODUCT_RULE", "Branch, plan, product, package, tier and positive quantityGrams are required."));
+  if (!tenantId || !branchId || !planVersionId || !productId || !["DUO", "FAMILY", "PLUS", "GRAND"].includes(req.body?.package) || !["GOLD", "PLATINUM"].includes(req.body?.tier) || !Number.isSafeInteger(Number(req.body?.quantityGrams)) || Number(req.body.quantityGrams) < 1 || Number(req.body.quantityGrams) > 400) return res.status(400).json(fail("INVALID_PRODUCT_RULE", "Branch, plan, product, package, tier and quantityGrams from 1 to 400 are required."));
   const [branch, plan, product] = await Promise.all([Branch.exists({ _id: branchId, tenantId, status: "ACTIVE" }), Fresh365PlanVersion.exists({ _id: planVersionId, tenantId }), Product.exists({ _id: productId, tenantId, branchId, service: "Vegetables" })]);
   if (!branch) return res.status(404).json(fail("BRANCH_NOT_FOUND", "Active branch not found."));
   if (!plan) return res.status(404).json(fail("PLAN_NOT_FOUND", "Fresh365 plan not found."));
@@ -540,8 +543,13 @@ fresh365Router.post("/subscriptions/:id/selections", requireAuth, async (req: Au
   const publishedRule = subscription.planSnapshot?.benefits?.entitlements?.mainVegetable ?? {};
   const rule = { ...publishedRule, grams: packageGrams[packageName] ?? Number(publishedRule.grams ?? 0), incrementGrams: Number(publishedRule.incrementGrams ?? 50), maxVarieties: Math.min(2, Number(publishedRule.maxVarieties ?? 2)) };
   const total = main.reduce((sum: number, item: any) => sum + Number(item.quantityGrams ?? 0), 0); const uniqueProducts = new Set(main.map((item: any) => String(item.productId)));
-  if (total !== Number(rule.grams) || total % Number(rule.incrementGrams) !== 0 || uniqueProducts.size > Number(rule.maxVarieties) || main.some((item: any) => !Types.ObjectId.isValid(String(item.productId)) || !Number.isSafeInteger(Number(item.quantityGrams)) || Number(item.quantityGrams) <= 0)) return res.status(400).json(fail("INVALID_SELECTION", "Selection does not match the purchased plan quantity, increment or variety limit."));
+  if (total !== Number(rule.grams) || total % Number(rule.incrementGrams) !== 0 || uniqueProducts.size > Number(rule.maxVarieties) || main.some((item: any) => !Types.ObjectId.isValid(String(item.productId)) || !Number.isSafeInteger(Number(item.quantityGrams)) || Number(item.quantityGrams) <= 0 || Number(item.quantityGrams) > 400)) return res.status(400).json(fail("INVALID_SELECTION", "Selection must use published quantities, total plan allowance, variety limit and no more than 400g per vegetable."));
   const products = await Product.find({ _id: { $in: [...uniqueProducts] }, tenantId: subscription.tenantId, branchId: subscription.branchId, service: "Vegetables", stock: { $gt: 0 } }).lean(); if (products.length !== uniqueProducts.size) return res.status(409).json(fail("PRODUCT_UNAVAILABLE", "One or more selected vegetables are unavailable for this branch."));
+  const configuredRules = await Fresh365ProductRule.find({ tenantId: subscription.tenantId, branchId: subscription.branchId, planVersionId: subscription.planVersionId, active: true, productId: { $in: [...uniqueProducts] } }).select("productId quantityGrams").lean();
+  if (configuredRules.length > 0) {
+    const allowanceByProduct = new Map(configuredRules.map((item: any) => [String(item.productId), Number(item.quantityGrams)]));
+    if (main.some((item: any) => !allowanceByProduct.has(String(item.productId)) || Number(item.quantityGrams) > Number(allowanceByProduct.get(String(item.productId))))) return res.status(400).json(fail("INVALID_SELECTION", "One or more vegetables exceed the quantity configured for this plan."));
+  }
   const selection = await Fresh365Selection.findOneAndUpdate({ subscriptionId: subscription._id, deliveryDate }, { $set: { tenantId: subscription.tenantId, branchId: subscription.branchId, customerId: req.user!._id, cutoffAt, items, mainVegetableGrams: total, varietyCount: uniqueProducts.size, isDefault: false, status: "DRAFT" } }, { upsert: true, new: true, setDefaultsOnInsert: true }); res.json(ok({ selection }, "Fresh365 selection saved"));
 });
 

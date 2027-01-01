@@ -2194,7 +2194,7 @@ const fresh365ProductRuleSchema = new Schema({
   package: { type: String, enum: ["DUO", "FAMILY", "PLUS", "GRAND"], required: true },
   tier: { type: String, enum: ["GOLD", "PLATINUM"], required: true },
   dayOfWeek: { type: Number, min: 0, max: 6, default: null },
-  quantityGrams: { type: Number, required: true, min: 1 },
+  quantityGrams: { type: Number, required: true, min: 1, max: 400 },
   complimentary: { type: Boolean, default: false },
   active: { type: Boolean, default: true, index: true },
   effectiveFrom: { type: Date, default: Date.now },

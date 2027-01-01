@@ -35,6 +35,7 @@ import { customerLocationFromQuery } from "./catalog.js";
 import { currentTenantScope, runWithTenantScope, type TenantRequestScope } from "../lib/tenantContext.js";
 import { resolveNearestCustomerBranch } from "../lib/customerLocationScope.js";
 import { notifyNearbyPartnersServiceJob } from "../lib/delivery.js";
+import { notifyUser } from "../lib/push.js";
 import { completeRazorpayIntent, createRazorpayPaymentIntent, findCompletedRazorpayIntent, findRazorpayIntent, findRazorpayIntentByKey, paymentIdempotencyKey, PAYMENT_RESERVATION_TTL_MS, RazorpayError, refundRazorpayPayment, verifyRazorpayPayment } from "../lib/razorpay.js";
 
 export const customerRouter = Router();
@@ -200,6 +201,7 @@ customerRouter.post("/ratings", requireAuth, async (req: AuthedRequest, res) => 
       return res.status(400).json(fail("INVALID_RATING", "Ratings must be between 1 and 5 stars."));
     }
 
+    const priorPartnerFeedback = order.partnerId ? await OrderRating.exists({ orderId: order._id, customerId: req.user!._id, deliveryPartnerStars: { $gte: 1 } }) : null;
     const rating: any = await OrderRating.findOneAndUpdate(
       { orderId: order._id, customerId: req.user!._id },
       {
@@ -255,6 +257,7 @@ customerRouter.post("/ratings", requireAuth, async (req: AuthedRequest, res) => 
         partnerRatingSummary = { rating: 0, ratingCount: 0 };
         await User.updateOne({ _id: order.partnerId }, { $set: { partnerRating: 0, partnerRatingCount: 0 } });
       }
+      if (!priorPartnerFeedback && deliveryPartnerStars >= 1) void notifyUser(order.partnerId, "New delivery feedback", "A customer rated your completed delivery.", { type: "DELIVERY_RATING_RECEIVED" }, "PARTNER");
     }
 
     res.json(

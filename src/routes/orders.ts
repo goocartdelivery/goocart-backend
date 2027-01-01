@@ -944,6 +944,7 @@ export function toOrderDTO(o: any, viewer: any, vendorCommissionFallback?: numbe
     restaurantLatitude: o.restaurantLatitude,
     restaurantLongitude: o.restaurantLongitude,
     status: o.status,
+    phoneOrder: (o.events ?? []).some((event: any) => event?.metadata?.source === "ADMIN_PHONE_ORDER"),
     requiredCodeStep,
     manualAcceptanceRequired: o.manualAcceptanceRequired ?? true,
     manualAcceptanceDeadlineAt: o.manualAcceptanceDeadlineAt ?? null,

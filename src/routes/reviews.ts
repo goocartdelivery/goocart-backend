@@ -8,6 +8,7 @@ import { currentTenantScope } from "../lib/tenantContext.js";
 import { recalculateProductRating, reviewDTO } from "../lib/reviews.js";
 import { writeAuditLog } from "../lib/audit.js";
 import { uploadCatalogImage } from "../lib/s3.js";
+import { notifyUser } from "../lib/push.js";
 
 export const reviewsRouter = Router();
 export const adminReviewsRouter = Router();
@@ -60,8 +61,8 @@ async function verifyPurchase(input: { customerId: unknown; subjectType: string;
   }
 
   if (subjectType === "SERVICE_ORDER") {
-    const order: any = await ServiceOrder.findOne({ _id: subjectId, customerId, status: "DELIVERED" }).lean();
-    if (!order || !["Bike Taxi", "Parcel"].includes(order.service)) throw new Error("A delivered Bike Taxi or Parcel order is required.");
+    const order: any = await ServiceOrder.findOne({ _id: subjectId, customerId, status: { $in: ["DELIVERED", "COMPLETED"] } }).lean();
+    if (!order) throw new Error("A completed service order is required.");
     return { orderId: order._id, tenantId: order.tenantId, branchId: order.branchId, service: order.service, vendorId: order.vendorId ?? null };
   }
 
@@ -210,6 +211,12 @@ adminReviewsRouter.patch("/:id/moderation", async (req: AuthedRequest, res) => {
   if (!review) return res.status(404).json(fail("REVIEW_NOT_FOUND", "Review not found."));
   const before = review.toObject(); review.status = status; review.moderatedBy = req.user!._id; review.moderatedAt = new Date(); review.moderationReason = String(req.body?.reason ?? "").trim().slice(0, 500); await review.save();
   if (review.subjectType === "PRODUCT") await recalculateProductRating(review.subjectId, review.productId ?? undefined);
+  if (status === "APPROVED" && before.status !== "APPROVED" && ["SERVICE_ORDER", "FRESH365_DELIVERY"].includes(review.subjectType)) {
+    const assigned: any = review.subjectType === "SERVICE_ORDER"
+      ? await ServiceOrder.findOne({ _id: review.subjectId }, { partnerId: 1 }).lean()
+      : await Fresh365Delivery.findOne({ _id: review.subjectId }, { partnerId: 1 }).lean();
+    if (assigned?.partnerId) void notifyUser(assigned.partnerId, "New delivery feedback", "A customer left feedback for one of your completed deliveries.", { type: "DELIVERY_RATING_RECEIVED" }, "PARTNER");
+  }
   await writeAuditLog({ actor: req.user, action: "review.moderate", entityType: "Review", entityId: String(review._id), before, after: review.toObject(), requestId: req.header("x-request-id") });
   res.json(ok({ review: reviewDTO(review.toObject()) }));
 });

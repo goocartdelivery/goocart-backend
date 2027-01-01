@@ -7,7 +7,11 @@ const batchSize = 100;
 
 export async function audienceUsers(campaign: {audience:string,tenantId?:string,branchId?:unknown,appType?:string,cooldownHours?:number}): Promise<any[]> {
   const {audience,tenantId,branchId,appType="customer",cooldownHours}=campaign;
-  const base:Record<string,unknown>={role:"CUSTOMER",status:"ACTIVE",promotionsEnabled:{$ne:false}};
+  // Keep campaign eligibility aligned with the admin audience count and with
+  // the rest of the notification system. Some legacy accounts use a status
+  // other than ACTIVE (for example VERIFIED/ONBOARDING) but are still valid
+  // recipients; only suspended accounts must be excluded.
+  const base:Record<string,unknown>={role:"CUSTOMER",status:{$ne:"SUSPENDED"},promotionsEnabled:{$ne:false}};
   if (!["customer","vendor","partner"].includes(appType) || (branchId && !tenantId)) return [];
   if (tenantId && !await Tenant.exists({tenantId,status:"ACTIVE"})) return [];
   if (branchId && !await Branch.exists({tenantId,_id:branchId,status:"ACTIVE"})) return [];
@@ -37,6 +41,7 @@ export async function audienceUsers(campaign: {audience:string,tenantId?:string,
     }
   } else {
     base.role=appType==="vendor"?{$in:["VENDOR_OWNER","VENDOR_MANAGER","VENDOR_STAFF"]}:"DELIVERY_PARTNER";
+    base.status={$ne:"SUSPENDED"};
     if (tenantId) base.tenantId=tenantId;
     if (branchId) base.$or=[{branchId},{assignedBranchIds:branchId}];
   }
@@ -96,6 +101,7 @@ export async function sendPushCampaign(campaignId: unknown, alreadyClaimed = fal
       const messages: ExpoPushMessage[] = current.map((token) => ({
         to: token.token,
         sound: "default",
+        priority: "high",
         title: campaign.title,
         body: campaign.body,
         data,
