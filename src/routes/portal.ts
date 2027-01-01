@@ -723,8 +723,13 @@ async function transitionDoc(
       DELIVERY_FAILED: ["IN_TRANSIT", "RETURNING"], RETURNING: ["RETURNED"],
     },
   };
+  const serviceCancellationStatuses = new Set([
+    "PARTNER_ASSIGNED", "ARRIVING", "IN_PROGRESS", "PICKED_UP", "IN_TRANSIT",
+    "DELIVERY_FAILED", "RETURNING", "READY_FOR_PICKUP", "PLACED", "PREPARING",
+  ]);
+  const adminServiceCancellation = group === "admin" && Model === ServiceOrder && to === "CANCELLED_BY_ADMIN" && serviceCancellationStatuses.has(from);
   const serviceAllowed = group === "admin" && Model === ServiceOrder
-    ? (serviceTransitions[service]?.[from] ?? []).includes(String(to))
+    ? (adminServiceCancellation || (serviceTransitions[service]?.[from] ?? []).includes(String(to)))
     : canTransition(group, from as OrderStatus, to);
   if (!serviceAllowed) {
     return { ok: false, status: 409, code: "INVALID_TRANSITION", message: `${from} cannot move to ${to}` };
@@ -819,6 +824,7 @@ async function transitionDoc(
   if (!updated) return { ok: false, status: 409, code: "CONFLICT", message: "That order was just updated. Refresh and try again." };
 
   if (group === "partner" && claiming) await User.updateOne({ _id: user._id }, { $set: { partnerBusy: true, partnerLastAssignedAt: new Date() } });
+  if (adminServiceCancellation && doc.partnerId) await refreshPartnerBusy(doc.partnerId);
   if (group === "partner" && ["DELIVERED", "COMPLETED"].includes(to)) await refreshPartnerBusy(user._id);
 
   await audit(user, "order.transition", Model === Order ? "food_order" : "service_order", String(doc._id), { status: from }, { status: to });
