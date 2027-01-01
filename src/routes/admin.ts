@@ -2071,16 +2071,19 @@ adminRouter.post("/service-orders/place", async (req: AuthedRequest, res) => {
     const storeService = ["Grocery", "Vegetables", "Mart", "Medicine", "Meat"].includes(service);
     const order = await ServiceOrder.create({ tenantId, branchId: branch._id, reference, service, vendorId, vendorName, customerId: customer._id, customerName: customer.name, status: storeService ? "PLACED" : "READY_FOR_PICKUP", total: Math.round(total), paymentMethod, paymentStatus: paymentMethod === "COD" ? "NOT_APPLICABLE" : "PAID", details });
     await audit(req, "service_order.phone_place", "service_order", String(order._id), null, { reference, service, total });
+    void notifyUser(customer._id, "Order placed", `Your ${service} order ${reference} has been placed by Goocart support.`, { type: "SERVICE_ORDER_NEW", service, orderId: String(order._id), reference, phoneOrder: true, source: "ADMIN_PHONE_ORDER" }, "ORDER");
     if (storeService && vendorId) {
-      // Store-service phone orders are also vendor work. Without this
-      // notification they were visible only after a manual portal refresh.
-      void notifyUser(
-        vendorId,
-        "New phone order — Accept required",
-        `${reference} • ₹${Math.round(total)} • ${service}`,
-        { type: "SERVICE_ORDER_NEW", service, orderId: String(order._id), reference, phoneOrder: true, actionable: true, source: "ADMIN_PHONE_ORDER" },
-        "VENDOR",
-      );
+      // vendorId is the store id, not a vendor user id. Notify the owner and staff accounts.
+      const vendorUsers: any[] = await User.find({ vendorId }, { _id: 1, vendorPermissions: 1 }).lean();
+      const restaurant: any = await Restaurant.findById(vendorId, { ownerUserId: 1 }).lean().catch(() => null);
+      if (restaurant?.ownerUserId && !vendorUsers.some((u) => String(u._id) === String(restaurant.ownerUserId))) {
+        const owner = await User.findById(restaurant.ownerUserId, { _id: 1, vendorPermissions: 1 }).lean();
+        if (owner) vendorUsers.push(owner);
+      }
+      const actionable = vendorUsers.filter((u) => hasVendorPermission(u, "CAN_ACCEPT_ORDER"));
+      const viewOnly = vendorUsers.filter((u) => !hasVendorPermission(u, "CAN_ACCEPT_ORDER"));
+      void notifyUsers(actionable.map((u) => u._id), "New phone order — Accept required", `${reference} • ₹${Math.round(total)} • ${service}`, { type: "SERVICE_ORDER_NEW", service, orderId: String(order._id), reference, phoneOrder: true, actionable: true, source: "ADMIN_PHONE_ORDER" }, "VENDOR");
+      void notifyUsers(viewOnly.map((u) => u._id), "New phone order received", `${reference} • ₹${Math.round(total)} • ${service}`, { type: "SERVICE_ORDER_NEW", service, orderId: String(order._id), reference, phoneOrder: true, actionable: false, source: "ADMIN_PHONE_ORDER" }, "VENDOR");
     }
     if (body.partnerId && !storeService) {
       const partner: any = await User.findOne({ _id: body.partnerId, role: "DELIVERY_PARTNER" });
