@@ -155,8 +155,11 @@ fresh365Router.get("/products", requireAuth, async (req: AuthedRequest, res) => 
   const filter: any = { tenantId, branchId, service: "Vegetables", available: { $ne: false }, stock: { $gt: 0 } };
   if (req.query.category) filter.category = String(req.query.category);
   const productRules = planVersionId ? await Fresh365ProductRule.find({ tenantId, branchId, planVersionId, active: true }).select("productId quantityGrams").lean() : [];
-  const productIds = planVersionId ? productRules.map((rule: any) => rule.productId) : null;
-  if (productIds) filter._id = { $in: productIds };
+  const productIds = planVersionId ? productRules.map((rule: any) => rule.productId) : [];
+  // A new branch may have no custom Fresh365 rules yet. Keep the customer
+  // flow usable by exposing the branch's live vegetables until Admin saves a
+  // rule set; once rules exist, they become the authoritative product list.
+  if (productIds.length > 0) filter._id = { $in: productIds };
   const products = await Product.find(filter).select("_id name description imageUrl price mrp unit variants category stock vendorId vendorName").sort({ name: 1 }).limit(200).lean();
   const allowanceByProduct = new Map(productRules.map((rule: any) => [String(rule.productId), Number(rule.quantityGrams)]));
   const enrichedProducts = products.map((product: any) => ({ ...product, entitlementGrams: allowanceByProduct.get(String(product._id)) ?? null }));
